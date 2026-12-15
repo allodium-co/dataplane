@@ -114,6 +114,8 @@ type ReleaseApprovalSpec struct {
 	SkipSoak    bool   `json:"skipSoak,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 	Cosignature string `json:"cosignature,omitempty"`
+
+	PinnedRootFingerprint string `json:"pinnedRootFingerprint"`
 }
 
 type PolicyGateStatus struct {

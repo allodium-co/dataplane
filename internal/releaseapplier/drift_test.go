@@ -110,3 +110,18 @@ func TestDriftIsSkippedQuietly(t *testing.T) {
 		})
 	}
 }
+
+func TestDriftIsCheckedBehindABlockedRelease(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.publish("1.0.0", 1)
+	h.wantApplied("1.0.0")
+	h.cfg.Policy = releaseverifier.UpdatePolicyApprove
+	h.restart()
+	h.publish("1.1.0", 2)
+	h.api.drop(settingsPath)
+	status := h.wantBlocked(ReasonApprovalMissing)
+	if status.Drift == nil || !status.Drift.Drifted || status.Drift.Version != "1.0.0" {
+		t.Errorf("drift = %+v, want the missing object of the installed release", status.Drift)
+	}
+}

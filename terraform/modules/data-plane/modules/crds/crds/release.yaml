@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "4"
+    lakehouse.allodium.dev/schema-revision: "5"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced

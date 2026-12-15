@@ -207,7 +207,7 @@ func (h *applierHarness) shippedSteps(m release.Manifest) ([]release.Step, []rel
 		}
 		plans = append(plans, plan)
 	}
-	steps, migrations, err := releasesteps.AssemblePlan(plans, 0)
+	steps, migrations, err := releasesteps.AssemblePlan(plans)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -251,6 +251,9 @@ func (h *applierHarness) publishShippedUmbrellas(version string, sequence int64)
 	}
 	h.feed.mu.Unlock()
 	m.Steps, m.Migrations = h.shippedSteps(m)
+	if !slices.ContainsFunc(m.Migrations, func(migration release.Migration) bool { return migration.Class == release.MigrationIrreversible }) {
+		h.t.Fatalf("migrations = %+v, want the irreversible one that makes the approval necessary", m.Migrations)
+	}
 	h.feed.mu.Lock()
 	defer h.feed.mu.Unlock()
 	target := h.repo.publishRelease(m, h.repo.targetKeys[:2], true)

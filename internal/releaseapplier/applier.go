@@ -264,7 +264,11 @@ func (s *session) executeUnlessRefused(ctx context.Context, next work, refusal e
 
 func (s *session) applyFactsBehind(ctx context.Context, blockedRelease outcome) (outcome, error) {
 	facts, needed := s.factsWork()
-	if _, partial := s.partlyAppliedRelease(); partial || !needed {
+	if _, partial := s.partlyAppliedRelease(); partial {
+		return blockedRelease, nil
+	}
+	if !needed {
+		s.reportDrift(ctx)
 		return blockedRelease, nil
 	}
 	if s.alreadyFailed(facts) {
@@ -297,6 +301,7 @@ func (s *session) releaseFilter() releaseFilter {
 		channel:        s.cfg.Channel,
 		policy:         s.cfg.Policy,
 		releaseVersion: s.cfg.ReleaseVersion,
+		pinned:         s.pinned,
 		maxAge:         s.cfg.ReleaseMaxAge,
 		now:            s.cfg.Now(),
 	}

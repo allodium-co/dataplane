@@ -27,12 +27,14 @@ func (w work) target() *Target {
 type selection struct {
 	fresh []work
 	stale []work
+	other []work
 }
 
 type releaseFilter struct {
 	channel        release.Channel
 	policy         releaseverifier.UpdatePolicy
 	releaseVersion string
+	pinned         string
 	maxAge         time.Duration
 	now            time.Time
 }
@@ -49,14 +51,18 @@ func (f releaseFilter) choose(releases []releaseverifier.Release) selection {
 			sequence: rel.Status.Sequence,
 			digest:   rel.Status.Digest,
 		}
-		if f.isFresh(rel.Status) {
+		switch {
+		case rel.Status.PinnedRootFingerprint != f.pinned:
+			sel.other = append(sel.other, candidate)
+		case f.isFresh(rel.Status):
 			sel.fresh = append(sel.fresh, candidate)
-		} else {
+		default:
 			sel.stale = append(sel.stale, candidate)
 		}
 	}
 	slices.SortFunc(sel.fresh, newestFirst)
 	slices.SortFunc(sel.stale, newestFirst)
+	slices.SortFunc(sel.other, newestFirst)
 	return sel
 }
 
@@ -104,6 +110,14 @@ func (s selection) staleSuccessor(applied *AppliedRelease, floor int64, manual b
 	return candidate, manual || candidate.sequence > floor
 }
 
+func (s selection) onlyUnderAnotherRoot(applied *AppliedRelease) (work, bool) {
+	if len(s.fresh)+len(s.stale) > 0 || len(s.other) == 0 {
+		return work{}, false
+	}
+	candidate := s.other[0]
+	return candidate, applied == nil || candidate.digest != applied.Digest
+}
+
 func (s *session) chooseWork(sel selection) (work, bool, error) {
 	applied := s.state.Status.Applied
 	if len(sel.fresh) > 0 && (applied == nil || sel.fresh[0].digest != applied.Digest) {
@@ -112,6 +126,9 @@ func (s *session) chooseWork(sel selection) (work, bool, error) {
 	manual := s.cfg.Policy == releaseverifier.UpdatePolicyManual
 	if stale, found := sel.staleSuccessor(applied, s.appliedSequence(), manual); found {
 		return stale, false, blocked(ReasonReleaseStale, "release %s was last checked more than %s ago or in the future", stale.version, s.cfg.ReleaseMaxAge)
+	}
+	if other, found := sel.onlyUnderAnotherRoot(applied); found {
+		return other, false, blocked(ReasonOtherPinnedRoot, "release %s was verified under another pinned root", other.version)
 	}
 	if op, found := s.partlyAppliedRelease(); found {
 		return operationWork(op), false, blocked(ReasonOperationIncomplete, "release %s is only partly applied and no promoted release can replace it", op.Version)

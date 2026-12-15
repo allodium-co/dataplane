@@ -286,3 +286,31 @@ func TestApplierDoesNotRetryAFailedJobUntilAsked(t *testing.T) {
 		t.Error("the failed Job was not re-created")
 	}
 }
+
+func TestApplierRefusesAReleaseVerifiedUnderAnotherPinnedRoot(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	underOldRoot := h.offer("1.0.0", 1)
+	h.switchPinnedRoot()
+	if underNewRoot := h.publish("1.0.0", 1); underNewRoot != underOldRoot {
+		t.Fatalf("digest = %s then %s, want the same manifest under both roots", underOldRoot, underNewRoot)
+	}
+	h.wantRefused(releaseapplier.ReasonOtherPinnedRoot)
+	h.patch(h.releasePath("1.0.0")+"/status", `{"status":{"pinnedRootFingerprint":null}}`)
+	h.wantRefused(releaseapplier.ReasonOtherPinnedRoot)
+	h.wantEmptyPlatform()
+	h.verifierPoll()
+	h.wantApplied("1.0.0")
+}
+
+func TestApplierIgnoresAnApprovalGivenUnderAnotherPinnedRoot(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t, func(cfg *releaseapplier.Config) { cfg.Policy = releaseverifier.UpdatePolicyApprove })
+	h.approve("1.0.0", h.offer("1.0.0", 1), "")
+	h.switchPinnedRoot()
+	digest := h.offer("1.0.0", 1)
+	h.wantRefused(releaseapplier.ReasonApprovalMissing)
+	h.wantEmptyPlatform()
+	h.approve("1.0.0", digest, "")
+	h.wantApplied("1.0.0")
+}

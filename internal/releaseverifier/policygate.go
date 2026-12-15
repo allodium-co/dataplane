@@ -221,6 +221,8 @@ func signECDSACosign(payload []byte, pub *ecdsa.PublicKey, signer crypto.Signer)
 }
 
 type U2PolicyGateConfig struct {
+	PinnedRootFingerprint string
+
 	Approvals         ReleaseApprovalReader
 	ServerClock       ServerClock
 	Ring              release.Ring
@@ -235,6 +237,8 @@ type U2PolicyGateConfig struct {
 }
 
 type U2PolicyGate struct {
+	pinnedFingerprint string
+
 	approvals         ReleaseApprovalReader
 	serverClock       ServerClock
 	ring              release.Ring
@@ -272,6 +276,7 @@ func NewU2PolicyGate(cfg U2PolicyGateConfig) (*U2PolicyGate, error) {
 		return nil, err
 	}
 	return &U2PolicyGate{
+		pinnedFingerprint: cfg.PinnedRootFingerprint,
 		approvals:         cfg.Approvals,
 		serverClock:       cfg.ServerClock,
 		ring:              ring,
@@ -503,6 +508,7 @@ func (g *U2PolicyGate) lookupApprovals(ctx context.Context, digest release.Diges
 	if err != nil {
 		return approvalLookup{loadErr: true}
 	}
+	list = ApprovalsUnderPinnedRoot(list, g.pinnedFingerprint)
 	matched, found := FindMatchingApproval(list, digest)
 	return approvalLookup{
 		approvals: list,

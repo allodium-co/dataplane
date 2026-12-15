@@ -127,6 +127,8 @@ func resolvePolicyGate(cfg Config) (PolicyGate, error) {
 		return cfg.PolicyGate, nil
 	}
 	return NewU2PolicyGate(U2PolicyGateConfig{
+		PinnedRootFingerprint: pinnedRootFingerprint(cfg.PinnedRoot),
+
 		Approvals:         cfg.Approvals,
 		ServerClock:       cfg.ServerClock,
 		Ring:              cfg.Ring,

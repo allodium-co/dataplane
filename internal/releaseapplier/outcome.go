@@ -8,6 +8,7 @@ import (
 const (
 	ReasonInstallConfigInvalid = "install_config_invalid"
 	ReasonHandoffNotReady      = "handoff_not_ready"
+	ReasonOtherPinnedRoot      = "other_pinned_root"
 	ReasonReleaseStale         = "release_stale"
 	ReasonOperationIncomplete  = "operation_incomplete"
 	ReasonVerificationFailed   = "verification_failed"

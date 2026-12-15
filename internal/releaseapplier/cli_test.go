@@ -40,6 +40,7 @@ func newCLIHarness(t *testing.T) (*harness, map[string]string) {
 	h := newHarness(t)
 	h.clock.now = time.Now()
 	h.feed = newSignedFeed(t, h.clock.Now(), "required")
+	h.cfg.PinnedRoot = h.feed.pinnedRoot
 	dir := t.TempDir()
 	return h, map[string]string{
 		"VERIFIER_PINNED_ROOT":    writeTestFile(t, filepath.Join(dir, "pinned.json"), h.feed.pinnedRoot),

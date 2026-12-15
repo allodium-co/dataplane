@@ -98,6 +98,7 @@ func (s *session) checkApproval(ctx context.Context, w work, verified verifiedRe
 	if err != nil {
 		return fmt.Errorf("read release approvals: %w", err)
 	}
+	approvals = releaseverifier.ApprovalsUnderPinnedRoot(approvals, s.pinned)
 	if needsApproval {
 		if err := requireApproval(approvals, verified); err != nil {
 			return err
@@ -111,7 +112,7 @@ func (s *session) checkApproval(ctx context.Context, w work, verified verifiedRe
 
 func requireApproval(approvals []releaseverifier.ReleaseApproval, verified verifiedRelease) error {
 	if _, found := releaseverifier.FindMatchingApproval(approvals, release.Digest(verified.digest)); !found {
-		return blocked(ReasonApprovalMissing, "release %s (%s) needs a ReleaseApproval", verified.manifest.Version, verified.digest)
+		return blocked(ReasonApprovalMissing, "release %s (%s) needs a ReleaseApproval given under the pinned root", verified.manifest.Version, verified.digest)
 	}
 	return nil
 }

@@ -392,11 +392,7 @@ func newApplierHarnessOnRoot(t *testing.T, mode releasetrust.LogProofMode, confi
 	h.facts = sampleInstallConfig(h.issuerNS, h.storageNS, h.computeNS)
 	upsertInstallConfigMap(t, h.updaterNS, h.facts, true)
 
-	h.repo = newTestReleaseRepo(t, time.Now())
-	h.repo.logMode = mode
-	h.repo.writeRoot(1, h.repo.now.Add(365*24*time.Hour), h.repo.rootKeys[:2])
-	h.repo.pinnedRoot = slices.Clone(h.repo.files["metadata/1.root.json"])
-	h.feed, h.httpRepo = newLiveFeedServer(t, h.repo)
+	h.serveNewRoot(mode)
 	h.kubelet = &fakeKubelet{cluster: h.cluster, namespaces: h.platformNamespaces(), firstSeen: map[string]time.Time{}, migrateFate: "Complete"}
 
 	h.cfg = releaseapplier.Config{
@@ -411,6 +407,25 @@ func newApplierHarnessOnRoot(t *testing.T, mode releasetrust.LogProofMode, confi
 	}
 	h.restart(configure...)
 	return h
+}
+
+func (h *applierHarness) serveNewRoot(mode releasetrust.LogProofMode) {
+	h.t.Helper()
+	h.repo = newTestReleaseRepo(h.t, time.Now())
+	h.repo.logMode = mode
+	h.repo.writeRoot(1, h.repo.now.Add(365*24*time.Hour), h.repo.rootKeys[:2])
+	h.repo.pinnedRoot = slices.Clone(h.repo.files["metadata/1.root.json"])
+	h.feed, h.httpRepo = newLiveFeedServer(h.t, h.repo)
+}
+
+func (h *applierHarness) switchPinnedRoot() {
+	h.t.Helper()
+	h.serveNewRoot(releasetrust.LogProofRequired)
+	h.restart(func(cfg *releaseapplier.Config) { cfg.PinnedRoot = h.repo.pinnedRoot })
+}
+
+func (h *applierHarness) pinnedFingerprint() string {
+	return string(release.DigestBytes(h.repo.pinnedRoot))
 }
 
 func (h *applierHarness) grantApplierRBAC() {
@@ -688,6 +703,8 @@ func (h *applierHarness) forgePromotion(version string, sequence int64, digest r
 			Digest:        string(digest),
 			LastCheckedAt: h.clock.Now().Format(time.RFC3339),
 			Gate:          &releaseverifier.PolicyGateStatus{Promoted: true},
+
+			PinnedRootFingerprint: h.pinnedFingerprint(),
 		},
 	}); err != nil {
 		h.t.Fatalf("forge promotion of %s: %v", version, err)
@@ -713,8 +730,8 @@ func (h *applierHarness) approve(version string, digest release.Digest, cosignat
 	h.t.Helper()
 	store := releaseverifier.NewK8sReleaseApprovalStore(h.admin, h.updaterNS)
 	if _, err := store.Create(timeout(h.t, 15*time.Second), releaseverifier.ReleaseApproval{
-		Metadata: releaseverifier.ObjectMeta{Name: releaseverifier.ReleaseApprovalObjectName(version) + "-" + strings.TrimPrefix(string(digest), "sha256:")[:8]},
-		Spec:     releaseverifier.ReleaseApprovalSpec{Version: version, Digest: string(digest), Cosignature: cosignature},
+		Metadata: releaseverifier.ObjectMeta{Name: releaseverifier.ReleaseApprovalObjectName(version) + "-" + strings.TrimPrefix(string(digest), "sha256:")[:8] + "-" + strings.TrimPrefix(h.pinnedFingerprint(), "sha256:")[:8]},
+		Spec:     releaseverifier.ReleaseApprovalSpec{Version: version, Digest: string(digest), Cosignature: cosignature, PinnedRootFingerprint: h.pinnedFingerprint()},
 	}); err != nil {
 		h.t.Fatalf("create ReleaseApproval for %s: %v", version, err)
 	}

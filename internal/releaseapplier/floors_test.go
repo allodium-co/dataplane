@@ -111,6 +111,7 @@ func TestRootChangeKeepsTheFloor(t *testing.T) {
 
 	h.cfg.PinnedRoot = h.feed.files["metadata/2.root.json"]
 	h.restart()
+	h.publish("1.0.0", 1)
 	h.api.drop(releasePath("1.1.0"))
 	h.api.forgetWrites()
 	h.wantBlocked(string(releasetrust.ReasonRollback))

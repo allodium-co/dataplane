@@ -289,6 +289,8 @@ func (h *harness) promote(version string, sequence int64, digest string) {
 			Digest:        digest,
 			LastCheckedAt: h.clock.Now().Format(time.RFC3339),
 			Gate:          &releaseverifier.PolicyGateStatus{Promoted: true},
+
+			PinnedRootFingerprint: string(release.DigestBytes(h.cfg.PinnedRoot)),
 		},
 	})
 }
@@ -299,7 +301,7 @@ func (h *harness) approve(digest string) {
 	name := releaseverifier.ReleaseApprovalObjectName(version)
 	h.api.put(h.t, approvalsPath+"/"+name, releaseverifier.ReleaseApproval{
 		Metadata: releaseverifier.ObjectMeta{Name: name},
-		Spec:     releaseverifier.ReleaseApprovalSpec{Version: version, Digest: digest},
+		Spec:     releaseverifier.ReleaseApprovalSpec{Version: version, Digest: digest, PinnedRootFingerprint: string(release.DigestBytes(h.cfg.PinnedRoot))},
 	})
 }
 
