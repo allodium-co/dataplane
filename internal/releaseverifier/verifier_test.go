@@ -1153,6 +1153,7 @@ func twoMinorTestManifest(version string, seq int64, kind release.Kind, crdRev i
 	m := sampleManifest(version, seq, nil)
 	m.Kind = kind
 	m.Requires.CRDRevision = crdRev
+	m.Components[0].Images[0].Name = "trino"
 	m.Components[0].Images[0].Digest = release.Digest("sha256:" + strings.Repeat(digestChar, 64))
 	return m
 }
@@ -1293,7 +1294,7 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 		t.Error("unexpected feed-stable refusal")
 	}
 
-	key := AllowListKey("tenant-compute", "agent")
+	key := AllowListKey("tenant-compute", "trino-coordinator")
 	allowed := allowStore.spec.Components[key]
 	if !slices.Contains(allowed, d142) || !slices.Contains(allowed, d143) {
 		t.Errorf("allowlist[%s] = %v, want baseline %s and promoted %s", key, allowed, d142, d143)
@@ -1597,7 +1598,7 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 
 		dInstalled := string(installed.Components[0].Images[0].Digest)
 		dSec := string(secRelease.Components[0].Images[0].Digest)
-		key := AllowListKey("tenant-compute", "agent")
+		key := AllowListKey("tenant-compute", "trino-coordinator")
 
 		store := newMemReleaseStore()
 		allowStore := newMemAllowListStore(ImageAllowListSpec{})
@@ -1839,7 +1840,7 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 
 		d142 := string(m142.Components[0].Images[0].Digest)
 		d150 := string(m150.Components[0].Images[0].Digest)
-		key := AllowListKey("tenant-compute", "agent")
+		key := AllowListKey("tenant-compute", "trino-coordinator")
 
 		store := newMemReleaseStore()
 		allowStore := newMemAllowListStore(ImageAllowListSpec{})

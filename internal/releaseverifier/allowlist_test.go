@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -230,6 +231,9 @@ func TestMergeManifestDigests(t *testing.T) {
 
 	d1 := testDigest("1")
 	d2 := testDigest("2")
+	d3 := testDigest("3")
+	d4 := testDigest("4")
+	dUnlisted := testDigest("5")
 	validMap := map[string]string{
 		NamespaceRoleIssuer:  "tenant-issuer",
 		NamespaceRoleStorage: "tenant-storage",
@@ -238,19 +242,24 @@ func TestMergeManifestDigests(t *testing.T) {
 	manifest := release.Manifest{
 		Components: []release.Component{
 			{
-				Name:      "agent",
+				Name:      "compute",
 				Namespace: NamespaceRoleCompute,
 				Images: []release.Image{
-					{Name: "img-b", Digest: release.Digest(d2)},
-					{Name: "img-a", Digest: release.Digest(d1)},
-					{Name: "img-dup", Digest: release.Digest(d1)},
-					{Name: "img-bad", Digest: "not-a-digest"},
+					{Name: "trino-opa", Digest: release.Digest(d2)},
+					{Name: "trino", Digest: release.Digest(d1)},
+					{Name: "spark-connect", Digest: release.Digest(d3)},
+					{Name: "envoy", Digest: release.Digest(d4)},
+					{Name: "marimo", Digest: "not-a-digest"},
+					{Name: "valkey", Digest: release.Digest(dUnlisted)},
 				},
 			},
 			{
-				Name:      "",
+				Name:      "issuer",
 				Namespace: NamespaceRoleIssuer,
-				Images:    []release.Image{{Name: "img", Digest: release.Digest(d1)}},
+				Images: []release.Image{
+					{Name: "issuer", Digest: release.Digest(dUnlisted)},
+					{Name: "trino", Digest: release.Digest(dUnlisted)},
+				},
 			},
 		},
 	}
@@ -263,14 +272,14 @@ func TestMergeManifestDigests(t *testing.T) {
 	if err := MergeManifestDigests(allow, manifest, validMap); err != nil {
 		t.Fatalf("MergeManifestDigests(valid) = %v", err)
 	}
-	if !slices.Equal(allow["tenant-compute__agent"], []string{d1, d2}) {
-		t.Errorf("tenant-compute__agent = %v, want [%s %s]", allow["tenant-compute__agent"], d1, d2)
+	want := map[string][]string{
+		"tenant-compute__trino-coordinator": {d1, d2},
+		"tenant-compute__driver":            {d3, d4},
+		"tenant-compute__executor":          {d3},
+		"tenant-compute__default":           {d1, d2, d3, d4},
 	}
-	if !slices.Equal(allow["tenant-issuer__default"], []string{d1}) {
-		t.Errorf("tenant-issuer__default = %v, want [%s]", allow["tenant-issuer__default"], d1)
-	}
-	if len(allow) != 2 {
-		t.Errorf("allow map len = %d, want 2 (%v)", len(allow), allow)
+	if !maps.EqualFunc(allow, want, slices.Equal) {
+		t.Errorf("allow map = %v, want only the pods the agent starts %v", allow, want)
 	}
 
 	badManifest := release.Manifest{
@@ -278,7 +287,7 @@ func TestMergeManifestDigests(t *testing.T) {
 			{
 				Name:      "agent",
 				Namespace: NamespaceRoleCompute,
-				Images:    []release.Image{{Name: "img", Digest: release.Digest(d1)}},
+				Images:    []release.Image{{Name: "trino", Digest: release.Digest(d1)}},
 			},
 			{
 				Name:      "rogue",
@@ -747,6 +756,57 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	}
 }
 
+func TestBaselineCaptureNeverTurnsAnExtraDigestIntoAComponentDigest(t *testing.T) {
+	t.Parallel()
+
+	dGateway := testDigest("a")
+	dExtra := testDigest("e")
+	allowStore := newMemAllowListStore(ImageAllowListSpec{})
+	v, err := NewVerifier(Config{
+		RunningVersion:     "1.0.0",
+		PlatformNamespaces: []string{"tenant-compute"},
+		Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
+		AllowList:          allowStore,
+		ExtraAllowedDigests: []string{
+			" " + dExtra + " ",
+		},
+		Pods: &memPodReader{pods: map[string][]PodSummary{"tenant-compute": {
+			{
+				Namespace:  "tenant-compute",
+				Name:       "gateway-0",
+				Labels:     map[string]string{"app.kubernetes.io/component": "gateway"},
+				Phase:      "Running",
+				Containers: []PodContainerSummary{{Kind: "containers", Name: "gateway", Image: "envoyproxy/envoy@" + dGateway}},
+			},
+			{
+				Namespace:  "tenant-compute",
+				Name:       "customer-pod-claiming-to-be-gateway",
+				Labels:     map[string]string{"app.kubernetes.io/component": "gateway"},
+				Phase:      "Running",
+				Containers: []PodContainerSummary{{Kind: "containers", Name: "scanner", Image: "example.com/scanner@" + dExtra}},
+			},
+		}}},
+	}, nil, nil, newMemReleaseStore(), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+	rel, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	want := ImageAllowListSpec{
+		BaselineVersion: "1.0.0",
+		Components:      map[string][]string{"tenant-compute__gateway": {dGateway}},
+		Extra:           []string{dExtra},
+	}
+	if !equalAllowListSpec(allowStore.spec, want) {
+		t.Errorf("allowlist = %+v, want %+v", allowStore.spec, want)
+	}
+	if rel.Status.Drift == nil || rel.Status.Drift.Drifted {
+		t.Errorf("drift = %+v, want none: the extra digest stays admitted through spec.extra", rel.Status.Drift)
+	}
+}
+
 func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 	t.Parallel()
 
@@ -756,6 +816,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 
 	feed := newTestFeedRepo(t, now)
 	manifest := sampleManifest("2.0.0", 2, nil)
+	manifest.Components[0].Images[0].Name = "trino"
 	feed.publish(manifest, true, feed.targetKeys[:2])
 
 	t.Run("U1PolicyGate never promotes verified feed digests", func(t *testing.T) {
@@ -797,7 +858,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		if err != nil || rel.Status.Phase != PhaseAvailable {
 			t.Fatalf("PollOnce = %+v, %v", rel, err)
 		}
-		if !slices.Equal(allowStore.spec.Components["tenant-platform__agent"], []string{dBase}) {
+		if !maps.EqualFunc(allowStore.spec.Components, map[string][]string{"tenant-platform__agent": {dBase}}, slices.Equal) {
 			t.Errorf("allowlist = %+v, want only baseline %s (no verified feed digest %s)", allowStore.spec, dBase, dNew)
 		}
 	})
@@ -845,9 +906,11 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		if gate.calls != 1 {
 			t.Errorf("gate calls = %d, want 1", gate.calls)
 		}
-		want := []string{dNew, dBase}
-		if !slices.Equal(allowStore.spec.Components["tenant-platform__agent"], want) {
-			t.Errorf("promoted allowlist = %v, want %v", allowStore.spec.Components["tenant-platform__agent"], want)
+		if got := allowStore.spec.Components["tenant-platform__agent"]; !slices.Equal(got, []string{dBase}) {
+			t.Errorf("running agent allowlist = %v, want baseline [%s]", got, dBase)
+		}
+		if got := allowStore.spec.Components["tenant-platform__trino-coordinator"]; !slices.Equal(got, []string{dNew}) {
+			t.Errorf("promoted allowlist = %v, want [%s]", got, dNew)
 		}
 	})
 
@@ -1095,7 +1158,7 @@ func TestAllowListRollbackRetentionFloorAndUnmetRequirements(t *testing.T) {
 		if _, err := v.PollOnce(context.Background()); err != nil {
 			t.Fatalf("PollOnce 1: %v", err)
 		}
-		key := AllowListKey("tenant-compute", "agent")
+		key := AllowListKey("tenant-compute", "trino-coordinator")
 		wantAll := []string{dPrev, dInstalled, dPromoted}
 		if !slices.Equal(allowStore.spec.Components[key], wantAll) {
 			t.Fatalf("allowlist after capture+promote = %v, want %v", allowStore.spec.Components[key], wantAll)
@@ -1153,7 +1216,7 @@ func TestAllowListRollbackRetentionFloorAndUnmetRequirements(t *testing.T) {
 		if !slices.Contains(rel.Status.Gate.WaitingFor, WaitReasonRequirements) {
 			t.Errorf("gate waitingFor = %v, want %q", rel.Status.Gate.WaitingFor, WaitReasonRequirements)
 		}
-		key := AllowListKey("tenant-compute", "agent")
+		key := AllowListKey("tenant-compute", "trino-coordinator")
 		if slices.Contains(allowStore.spec.Components[key], dBlocked) {
 			t.Errorf("blocked release digest %s must not be promoted: %v", dBlocked, allowStore.spec.Components[key])
 		}

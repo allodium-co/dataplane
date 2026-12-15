@@ -907,9 +907,9 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 	repo.files["charts/allodium-dataplane-compute-1.2.0.tgz"] = chartRaw
 	newerManifest := verifierManifest("1.2.0", 10, chartMeta)
 	newerManifest.Components[0].Images = []release.Image{{
-		Name:   "allodium-agent",
+		Name:   "trino",
 		Digest: release.Digest(newerDigest),
-		Origin: release.OriginFirstParty,
+		Origin: release.OriginThirdParty,
 	}}
 	repo.publishRelease(newerManifest, repo.targetKeys[:2], true)
 
@@ -945,6 +945,9 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 	spec1 := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
 	if !slices.Equal(spec1.Components[key], []string{baselineDigest}) {
 		t.Fatalf("allowlist.spec.components[%s] = %v, want ONLY baseline digest %q (newer feed digest %q must not be promoted in U1)", key, spec1.Components[key], baselineDigest, newerDigest)
+	}
+	if promoted, listed := spec1.Components[releaseverifier.AllowListKey(computeNS, "trino-coordinator")]; listed {
+		t.Fatalf("allowlist lists %v for warehouses, want nothing from an unpromoted release", promoted)
 	}
 	if spec1.BaselineVersion != "1.1.0" {
 		t.Fatalf("allowlist.spec.baselineVersion = %q, want 1.1.0", spec1.BaselineVersion)
@@ -1516,9 +1519,9 @@ func twoMinorVerifierManifest(version string, seq int64, kind release.Kind, crdR
 	m.Requires.CRDRevision = crdRev
 	m.Components[0].Chart = nil
 	m.Components[0].Images = []release.Image{{
-		Name:   "allodium-agent",
+		Name:   "trino",
 		Digest: release.Digest(imageDigest),
-		Origin: release.OriginFirstParty,
+		Origin: release.OriginThirdParty,
 	}}
 	return m
 }
@@ -1633,7 +1636,7 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	assertEnvtestReleaseAvailable(t, ns142, "release-1.5.1", string(release.KindFeature), string(release.KindFeature))
 	assertEnvtestReleaseAbsent(t, "1.4.2 dual candidates", listEnvtestReleases(t, store142), "feed-stable")
 
-	allowKey := releaseverifier.AllowListKey(comp142, "agent")
+	allowKey := releaseverifier.AllowListKey(comp142, "trino-coordinator")
 	ialSpec := getEnvtestImageAllowListSpec(t, ns142, releaseverifier.AllowListObjectName)
 	if !slices.Contains(ialSpec.Components[allowKey], img143) {
 		t.Fatalf("allowlist[%s] = %v, want promoted 1.4.3 digest %s", allowKey, ialSpec.Components[allowKey], img143)
