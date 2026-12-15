@@ -3,6 +3,8 @@ package releasetrust
 import (
 	"errors"
 	"fmt"
+
+	"github.com/allodium-co/contract/release"
 )
 
 type Reason string
@@ -18,6 +20,7 @@ const (
 	ReasonRevoked                Reason = "revoked"
 	ReasonInvalidRevocationList  Reason = "invalid_revocation_list"
 	ReasonHeld                   Reason = "held"
+	ReasonInvalidHoldsIndex      Reason = "invalid_holds_index"
 	ReasonUpdaterTooOld          Reason = "updater_too_old"
 	ReasonInvalidManifest        Reason = "invalid_manifest"
 	ReasonUnmappedNamespace      Reason = "unmapped_namespace"
@@ -29,6 +32,7 @@ type RefusalError struct {
 	Reason Reason
 	Detail string
 	Hold   *Hold
+	Digest release.Digest
 	Cause  error
 }
 

@@ -97,22 +97,37 @@ func SignHold(h Hold, signer signature.Signer) ([]byte, error) {
 	return SignEnvelope(h, signer)
 }
 
+type holdStatus int
+
+const (
+	holdUnverifiable holdStatus = iota
+	holdExpired
+	holdActive
+)
+
 func VerifyHold(raw []byte, expected release.Digest, root *metadata.Metadata[metadata.RootType], now time.Time) (*Hold, bool) {
-	if root == nil || !expected.Valid() {
-		return nil, false
-	}
-	env, hold, ok := parseActiveHold(raw, expected, now)
-	if !ok {
-		return nil, false
-	}
-	allowed := holdAllowedKeyIDs(root)
-	if err := VerifyEnvelopeSignatures(env.Signed, env.Signatures, root.Signed.Keys, allowed, 1); err != nil {
+	hold, status := verifySignedHold(raw, expected, root, now)
+	if status != holdActive {
 		return nil, false
 	}
 	return &hold, true
 }
 
-func parseActiveHold(raw []byte, expected release.Digest, now time.Time) (SignedEnvelope, Hold, bool) {
+func verifySignedHold(raw []byte, expected release.Digest, root *metadata.Metadata[metadata.RootType], now time.Time) (Hold, holdStatus) {
+	if root == nil || !expected.Valid() {
+		return Hold{}, holdUnverifiable
+	}
+	env, hold, ok := parseHoldFor(raw, expected)
+	if !ok {
+		return Hold{}, holdUnverifiable
+	}
+	if err := VerifyEnvelopeSignatures(env.Signed, env.Signatures, root.Signed.Keys, holdAllowedKeyIDs(root), 1); err != nil {
+		return Hold{}, holdUnverifiable
+	}
+	return hold, holdWindowStatus(hold, now)
+}
+
+func parseHoldFor(raw []byte, expected release.Digest) (SignedEnvelope, Hold, bool) {
 	env, err := ParseSignedEnvelope(raw)
 	if err != nil {
 		return SignedEnvelope{}, Hold{}, false
@@ -121,11 +136,18 @@ func parseActiveHold(raw []byte, expected release.Digest, now time.Time) (Signed
 	if err != nil || hold.Digest != expected {
 		return SignedEnvelope{}, Hold{}, false
 	}
-	active, err := hold.IsActive(now)
-	if err != nil || !active {
-		return SignedEnvelope{}, Hold{}, false
-	}
 	return env, hold, true
+}
+
+func holdWindowStatus(h Hold, now time.Time) holdStatus {
+	issuedAt, expiresAt, err := h.validateWindow()
+	if err != nil || issuedAt.After(now.Add(MaxHoldClockSkew)) {
+		return holdUnverifiable
+	}
+	if !now.Before(expiresAt) {
+		return holdExpired
+	}
+	return holdActive
 }
 
 func holdAllowedKeyIDs(root *metadata.Metadata[metadata.RootType]) []string {

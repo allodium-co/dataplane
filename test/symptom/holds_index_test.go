@@ -95,18 +95,37 @@ func verifyLegacySnapshotUpgradeToHoldsIndex(t *testing.T, now time.Time) {
 	addSymptomReleaseOnly(t, legacy, m2)
 
 	writeLegacySnapshotV1(t, legacy)
-	legacyRes := legacy.verifyOK(legacy.requestFor("1.4.0", &m1, releasetrust.State{}))
-	assertCandidateSlot(t, "legacy snapshot v1", legacyRes.SameMinor, "1.4.1", 11)
+	persistedAtLegacySnapshot := stateVerifierPersistedAtLegacySnapshotV1(t, legacy)
+	_, legacyErr := releasetrust.Verify(context.Background(), legacy.fsRepo(), legacy.requestFor("1.4.0", &m1, persistedAtLegacySnapshot))
+	assertRefusal(t, legacyErr, releasetrust.ReasonInvalidHoldsIndex)
 
 	signSymptomOnlineRoles(t, legacy)
 	assertHoldsIndexSnapshotFile(t, legacy.repoDir, 2, []byte(`{"schema":1,"holds":{}}`))
-	upgradedRes := legacy.verifyOK(legacy.requestFor("1.4.0", &m1, legacyRes.State))
+	upgradedRes := legacy.verifyOK(legacy.requestFor("1.4.0", &m1, persistedAtLegacySnapshot))
 	assertCandidateSlot(t, "stateful upgrade v1 -> v2 with holds-index.json", upgradedRes.SameMinor, "1.4.1", 11)
 
 	signSymptomHold(t, legacy, d1, "hold previous release")
 	signSymptomOnlineRoles(t, legacy)
 	nextRes := legacy.verifyOK(legacy.requestFor("1.4.0", &m1, upgradedRes.State))
 	assertCandidateSlot(t, "stateful update v2 -> v3 with holds-index.json", nextRes.SameMinor, "1.4.1", 11)
+}
+
+func stateVerifierPersistedAtLegacySnapshotV1(t *testing.T, h *cliFeedHarness) releasetrust.State {
+	t.Helper()
+	read := func(name string) []byte {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(h.repoDir, "metadata", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return raw
+	}
+	return releasetrust.State{
+		Root:      read("1.root.json"),
+		Timestamp: read("timestamp.json"),
+		Snapshot:  read("1.snapshot.json"),
+		Targets:   read("2.targets.json"),
+	}
 }
 
 func writeLegacySnapshotV1(t *testing.T, h *cliFeedHarness) {

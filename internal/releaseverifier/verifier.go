@@ -436,8 +436,8 @@ func (v *Verifier) handleRefusal(ctx context.Context, verifyErr error) (Release,
 	if err != nil {
 		return Release{}, err
 	}
-	if reason == releasetrust.ReasonHeld && holdInfo != nil {
-		v.markHeldReleases(ctx, holdInfo, verifyErr.Error(), now)
+	if heldDigest := extractHeldDigest(verifyErr); reason == releasetrust.ReasonHeld && heldDigest != "" {
+		v.markHeldReleases(ctx, heldDigest, holdInfo, verifyErr.Error(), now)
 	}
 	v.metrics.ObserveRefused(reason, stale)
 	v.emitRefusalEvent(ctx, stale, saved.Metadata.Name, verifyErr.Error())
@@ -476,7 +476,7 @@ func (v *Verifier) buildRefusedRelease(
 	}
 }
 
-func (v *Verifier) markHeldReleases(ctx context.Context, holdInfo *HoldInfo, msg string, now time.Time) {
+func (v *Verifier) markHeldReleases(ctx context.Context, heldDigest string, holdInfo *HoldInfo, msg string, now time.Time) {
 	if v.store == nil {
 		return
 	}
@@ -486,18 +486,24 @@ func (v *Verifier) markHeldReleases(ctx context.Context, holdInfo *HoldInfo, msg
 	}
 	feedName := FeedStatusObjectName(string(v.cfg.Channel))
 	for _, item := range items {
-		if item.Metadata.Name == feedName || item.Status.Digest != holdInfo.Digest {
+		if item.Metadata.Name == feedName || item.Status.Digest != heldDigest {
 			continue
 		}
-		item.Status.Phase = PhaseRefused
-		item.Status.Verified = false
-		item.Status.Reason = string(releasetrust.ReasonHeld)
-		item.Status.Message = msg
-		item.Status.Hold = holdInfo
-		item.Status.LastCheckedAt = now.Format(time.RFC3339)
-		item.Status.Checks = buildRefusalChecks(releasetrust.ReasonHeld, msg)
-		_, _ = v.store.Upsert(ctx, item)
+		_, _ = v.store.Upsert(ctx, markReleaseHeld(item, holdInfo, msg, now))
 	}
+}
+
+func markReleaseHeld(item Release, holdInfo *HoldInfo, msg string, now time.Time) Release {
+	item.Status.Phase = PhaseRefused
+	item.Status.Verified = false
+	item.Status.Reason = string(releasetrust.ReasonHeld)
+	item.Status.Message = msg
+	if holdInfo != nil {
+		item.Status.Hold = holdInfo
+	}
+	item.Status.LastCheckedAt = now.Format(time.RFC3339)
+	item.Status.Checks = buildRefusalChecks(releasetrust.ReasonHeld, msg)
+	return item
 }
 
 func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, currentRel Release, podDriftCount int) (Release, error) {
@@ -1054,6 +1060,20 @@ func (v *Verifier) emitVerifiedEvents(ctx context.Context, rel Release) {
 	}
 }
 
+func extractHeldDigest(err error) string {
+	var ref *releasetrust.RefusalError
+	if !errors.As(err, &ref) {
+		return ""
+	}
+	if ref.Digest != "" {
+		return string(ref.Digest)
+	}
+	if ref.Hold != nil {
+		return string(ref.Hold.Digest)
+	}
+	return ""
+}
+
 func extractHoldInfo(err error) *HoldInfo {
 	var ref *releasetrust.RefusalError
 	if !errors.As(err, &ref) || ref.Hold == nil {
@@ -1073,6 +1093,7 @@ var reasonCheckMap = map[releasetrust.Reason]string{
 	releasetrust.ReasonMissingLogProof:       "sigsum_log_proof",
 	releasetrust.ReasonInvalidLogProof:       "sigsum_log_proof",
 	releasetrust.ReasonHeld:                  "hold",
+	releasetrust.ReasonInvalidHoldsIndex:     "hold",
 	releasetrust.ReasonUnmappedNamespace:     "namespaces",
 	releasetrust.ReasonUpdaterTooOld:         "requirements",
 }

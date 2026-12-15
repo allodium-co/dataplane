@@ -194,6 +194,7 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
     1.root.json, 2.root.json, ..., root.json
     1.targets.json, ..., targets.json
     1.snapshot.json, ..., snapshot.json
+    1.holds-index.json, ..., <n>.holds-index.json
     timestamp.json
   targets/
     releases/<channel>/<version>.json
@@ -206,3 +207,25 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
 `holds/<sha256>.json`, `revocations.json`, and the root `x-allodium-sigsum`
 extension (`{mode, policy, submit_keys}`) match the verification package in
 `internal/releasetrust`.
+
+`<n>.holds-index.json` is written each time the snapshot is signed, next to
+`<n>.snapshot.json`, and has no unversioned copy. It maps each held manifest
+digest to the SHA-256 of its hold file:
+`{"schema":1,"holds":{"sha256:<manifest>":"sha256:<hold file>"}}`. Snapshot
+`<n>` lists it under `holds-index.json` with its length and SHA-256, so
+anything that removes or alters a hold must also forge the snapshot signature.
+Keep `<n>.holds-index.json` published for as long as `<n>.snapshot.json` is:
+a verifier that reads snapshot `<n>` needs the index of the same version.
+
+The in-cluster verifier enforces this:
+
+- A feed whose snapshot does not list `holds-index.json`, or whose index file
+  is missing, oversized, does not match the snapshot's length or hash, or is
+  malformed, is refused with reason `invalid_holds_index`.
+- A release whose digest the index lists is refused as `held` when its hold
+  file is missing, oversized, does not match the hash in the index, or fails
+  signature verification. A listed hold that verifies but has expired no
+  longer blocks.
+- A valid, active, signed hold file for a release the index does not list
+  still refuses that release as `held`, and an oversized hold file refuses it
+  too.

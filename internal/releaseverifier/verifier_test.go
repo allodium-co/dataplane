@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -62,6 +63,7 @@ type testFeedRepo struct {
 	pinnedRoot  []byte
 	files       map[string][]byte
 	targets     map[string]*metadata.TargetFiles
+	listedHolds map[release.Digest]release.Digest
 }
 
 func makeTestECDSAKey(t *testing.T) testKey {
@@ -174,15 +176,16 @@ func newTestFeedRepo(t *testing.T, now time.Time) *testFeedRepo {
 func newTestFeedRepoWithMode(t *testing.T, now time.Time, mode releasetrust.LogProofMode) *testFeedRepo {
 	t.Helper()
 	r := &testFeedRepo{
-		t:          t,
-		now:        now.UTC().Truncate(time.Second),
-		rootKeys:   []testKey{makeTestECDSAKey(t), makeTestECDSAKey(t), makeTestECDSAKey(t)},
-		targetKeys: []testKey{makeTestECDSAKey(t), makeTestECDSAKey(t), makeTestECDSAKey(t)},
-		snapKey:    makeTestEd25519Key(t),
-		tsKey:      makeTestEd25519Key(t),
-		sigsum:     makeTestSigsum(t),
-		files:      make(map[string][]byte),
-		targets:    make(map[string]*metadata.TargetFiles),
+		t:           t,
+		now:         now.UTC().Truncate(time.Second),
+		rootKeys:    []testKey{makeTestECDSAKey(t), makeTestECDSAKey(t), makeTestECDSAKey(t)},
+		targetKeys:  []testKey{makeTestECDSAKey(t), makeTestECDSAKey(t), makeTestECDSAKey(t)},
+		snapKey:     makeTestEd25519Key(t),
+		tsKey:       makeTestEd25519Key(t),
+		sigsum:      makeTestSigsum(t),
+		files:       make(map[string][]byte),
+		targets:     make(map[string]*metadata.TargetFiles),
+		listedHolds: make(map[release.Digest]release.Digest),
 	}
 	r.writeRoot(1, r.now.Add(365*24*time.Hour), mode)
 	r.pinnedRoot = append([]byte(nil), r.files["metadata/1.root.json"]...)
@@ -258,6 +261,9 @@ func (r *testFeedRepo) writeHold(d release.Digest, reason string) {
 		r.t.Fatal(err)
 	}
 	r.files[p] = raw
+	r.listedHolds[d] = release.DigestBytes(raw)
+	r.writeSnapshot()
+	r.writeTimestamp(r.now.Add(24 * time.Hour))
 }
 
 func (r *testFeedRepo) publish(m release.Manifest, includeProof bool, targetSigners []testKey) release.Target {
@@ -317,11 +323,27 @@ func (r *testFeedRepo) resignOnline(targetSigners []testKey, tsExp time.Time) {
 		r.t.Fatal(err)
 	}
 	r.files[fmt.Sprintf("metadata/%d.targets.json", r.tgtVersion)] = tgtRaw
+	r.writeSnapshot()
+	r.writeTimestamp(tsExp)
+}
 
+func (r *testFeedRepo) writeSnapshot() {
+	r.t.Helper()
 	r.snapVersion++
 	snap := metadata.Snapshot(r.now.Add(30 * 24 * time.Hour))
 	snap.Signed.Version = r.snapVersion
 	snap.Signed.Meta["targets.json"] = metadata.MetaFile(r.tgtVersion)
+	indexRaw, err := json.Marshal(releasetrust.HoldsIndex{Schema: releasetrust.CurrentHoldsIndexSchemaVersion, Holds: r.listedHolds})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	indexSum := sha256.Sum256(indexRaw)
+	snap.Signed.Meta[releasetrust.HoldsIndexMetaKey] = &metadata.MetaFiles{
+		Version: r.snapVersion,
+		Length:  int64(len(indexRaw)),
+		Hashes:  metadata.Hashes{release.HashSHA256: indexSum[:]},
+	}
+	r.files[releasetrust.HoldsIndexPath(r.snapVersion)] = indexRaw
 	if _, err := snap.Sign(r.snapKey.signer); err != nil {
 		r.t.Fatal(err)
 	}
@@ -330,7 +352,6 @@ func (r *testFeedRepo) resignOnline(targetSigners []testKey, tsExp time.Time) {
 		r.t.Fatal(err)
 	}
 	r.files[fmt.Sprintf("metadata/%d.snapshot.json", r.snapVersion)] = snapRaw
-	r.writeTimestamp(tsExp)
 }
 
 func (r *testFeedRepo) writeTimestamp(exp time.Time) {

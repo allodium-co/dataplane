@@ -2,6 +2,7 @@ package releasetrust
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -122,6 +123,7 @@ type trustContext struct {
 	store       *memoryMetadataStore
 	revocations release.RevocationList
 	sigsum      resolvedSigsum
+	holds       HoldsIndex
 }
 
 func Verify(ctx context.Context, repo Repository, req Request) (Result, error) {
@@ -150,6 +152,10 @@ func refreshTrustContext(ctx context.Context, repo Repository, vreq validatedReq
 		return trustContext{}, err
 	}
 	trusted := upd.GetTrustedMetadataSet()
+	holds, err := loadHoldsIndex(ctx, repo, trusted.Snapshot)
+	if err != nil {
+		return trustContext{}, err
+	}
 	revocations, err := loadRevocationList(ctx, repo, trusted.Root, vreq.state.RevocationList, vreq.now)
 	if err != nil {
 		return trustContext{}, err
@@ -164,6 +170,7 @@ func refreshTrustContext(ctx context.Context, repo Repository, vreq validatedReq
 		store:       store,
 		revocations: revocations,
 		sigsum:      sigsumPolicy,
+		holds:       holds,
 	}, nil
 }
 
@@ -226,7 +233,7 @@ func verifySingleCandidate(
 	if err != nil {
 		return Candidate{}, err
 	}
-	if err := checkHold(ctx, repo, cand.target.Digest(), tc.root, vreq.now); err != nil {
+	if err := checkHold(ctx, repo, cand.target.Digest(), tc.root, tc.holds, vreq.now); err != nil {
 		return Candidate{}, err
 	}
 	return Candidate{
@@ -1173,31 +1180,99 @@ func checkHold(
 	repo Repository,
 	digest release.Digest,
 	root *metadata.Metadata[metadata.RootType],
+	index HoldsIndex,
 	now time.Time,
 ) error {
 	holdPath, err := HoldPath(digest)
 	if err != nil {
 		return refuse(ReasonInvalidManifest, "invalid manifest digest for hold lookup", err)
 	}
-	raw, err := repo.Fetch(ctx, holdPath, maxHoldBytes)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if errors.Is(err, errResponseTooLarge) {
-			return nil
-		}
-		return refuse(ReasonRepositoryUnavailable, "fetch hold status", err)
+	raw, fetchErr := repo.Fetch(ctx, holdPath, maxHoldBytes)
+	if listedSum, listed := index.Holds[digest]; listed {
+		return checkListedHold(digest, listedSum, raw, fetchErr, root, now)
 	}
-	hold, active := VerifyHold(raw, digest, root, now)
-	if active {
-		return &RefusalError{
-			Reason: ReasonHeld,
-			Detail: fmt.Sprintf("release %s is held until %s: %s", digest, hold.Expires, hold.Reason),
-			Hold:   hold,
-		}
+	return checkUnlistedHold(digest, raw, fetchErr, root, now)
+}
+
+func checkListedHold(
+	digest release.Digest,
+	listedSum release.Digest,
+	raw []byte,
+	fetchErr error,
+	root *metadata.Metadata[metadata.RootType],
+	now time.Time,
+) error {
+	if fetchErr != nil {
+		return classifyListedHoldFetchError(digest, fetchErr)
+	}
+	if subtle.ConstantTimeCompare([]byte(release.DigestBytes(raw)), []byte(listedSum)) != 1 {
+		return unverifiableListedHold(digest, "hold file does not match the sha256 the index lists", nil)
+	}
+	hold, status := verifySignedHold(raw, digest, root, now)
+	switch status {
+	case holdActive:
+		return heldRefusal(digest, hold)
+	case holdExpired:
+		return nil
+	default:
+		return unverifiableListedHold(digest, "hold file fails signature or content verification", nil)
+	}
+}
+
+func classifyListedHoldFetchError(digest release.Digest, err error) error {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errResponseTooLarge) {
+		return unverifiableListedHold(digest, "hold file is missing or oversized", err)
+	}
+	return refuse(ReasonRepositoryUnavailable, "fetch hold status", err)
+}
+
+func unverifiableListedHold(digest release.Digest, why string, cause error) error {
+	return heldWithoutVerifiedHold(digest, fmt.Sprintf("holds index lists a hold for release %s that could not be verified: %s", digest, why), cause)
+}
+
+func heldWithoutVerifiedHold(digest release.Digest, detail string, cause error) error {
+	return &RefusalError{
+		Reason: ReasonHeld,
+		Detail: detail,
+		Digest: digest,
+		Cause:  cause,
+	}
+}
+
+func checkUnlistedHold(
+	digest release.Digest,
+	raw []byte,
+	fetchErr error,
+	root *metadata.Metadata[metadata.RootType],
+	now time.Time,
+) error {
+	if fetchErr != nil {
+		return classifyUnlistedHoldFetchError(digest, fetchErr)
+	}
+	hold, status := verifySignedHold(raw, digest, root, now)
+	if status == holdActive {
+		return heldRefusal(digest, hold)
 	}
 	return nil
+}
+
+func classifyUnlistedHoldFetchError(digest release.Digest, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if errors.Is(err, errResponseTooLarge) {
+		return heldWithoutVerifiedHold(digest, fmt.Sprintf("hold file for release %s exceeds the size limit and cannot be verified", digest), err)
+	}
+	return refuse(ReasonRepositoryUnavailable, "fetch hold status", err)
+}
+
+func heldRefusal(digest release.Digest, hold Hold) error {
+	return &RefusalError{
+		Reason: ReasonHeld,
+		Detail: fmt.Sprintf("release %s is held until %s: %s", digest, hold.Expires, hold.Reason),
+		Hold:   &hold,
+		Digest: digest,
+	}
 }
 
 func buildResult(
