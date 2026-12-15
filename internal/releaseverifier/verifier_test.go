@@ -924,6 +924,7 @@ func TestVerifier_BlockedRequirementsSigsumWarnAndRun(t *testing.T) {
 		Channel:              release.ChannelStable,
 		CurrentCRDRevision:   2,
 		CurrentConfigSchema:  1,
+		RunningVersion:       "0.9.0",
 		CurrentSequence:      1,
 		CurrentModuleVersion: "1.5.0",
 		CurrentKubeVersion:   "1.30.0",

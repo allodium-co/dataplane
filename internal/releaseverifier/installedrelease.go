@@ -3,6 +3,7 @@ package releaseverifier
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -17,6 +18,8 @@ const (
 	PlatformStateResource   = "platformstates"
 	PlatformStateObjectName = "platform"
 )
+
+var ErrInstalledReleaseForbidden = errors.New("reading the platform state is not permitted")
 
 type InstalledReleaseReader interface {
 	InstalledRelease(ctx context.Context) (InstalledRelease, bool, error)
@@ -40,8 +43,10 @@ func (r *K8sInstalledReleaseReader) InstalledRelease(ctx context.Context) (Insta
 	switch status {
 	case http.StatusOK:
 		return decodeInstalledRelease(body)
-	case http.StatusNotFound, http.StatusForbidden:
+	case http.StatusNotFound:
 		return InstalledRelease{}, false, nil
+	case http.StatusForbidden:
+		return InstalledRelease{}, false, fmt.Errorf("get platform state: %w", ErrInstalledReleaseForbidden)
 	default:
 		return InstalledRelease{}, false, fmt.Errorf("get platform state: HTTP %d", status)
 	}
@@ -63,19 +68,12 @@ func decodeInstalledRelease(body []byte) (InstalledRelease, bool, error) {
 }
 
 func (v *Verifier) installedPromotions(ctx context.Context) []verifiedReleasePromotion {
-	if v.cfg.Installed == nil || v.repo == nil {
+	if v.status.applied == nil || v.repo == nil {
 		return nil
 	}
-	installed, found, err := v.cfg.Installed.InstalledRelease(ctx)
+	promotion, err := v.verifyInstalled(ctx, *v.status.applied)
 	if err != nil {
-		slog.Warn("release verifier could not read the installed release", "err", err)
-	}
-	if err != nil || !found {
-		return nil
-	}
-	promotion, err := v.verifyInstalled(ctx, installed)
-	if err != nil {
-		slog.Warn("release verifier does not list the images of the installed release", "version", installed.Version, "err", err)
+		slog.Warn("release verifier does not list the images of the installed release", "version", v.status.applied.Version, "err", err)
 		return nil
 	}
 	return []verifiedReleasePromotion{promotion}
@@ -86,10 +84,11 @@ func (v *Verifier) verifyInstalled(ctx context.Context, installed InstalledRelea
 	if err != nil {
 		return verifiedReleasePromotion{}, err
 	}
-	req := v.buildTrustRequest()
+	req := v.buildTrustRequest(ctx)
 	req.TargetPath = path
 	req.RunningVersion = installed.Version
 	req.RunningSequence = installed.Sequence
+	req.RunningDigest = installed.Digest
 	req.State.LastSeenSequence = 0
 	req.State.LastSeenDigest = ""
 	res, err := releasetrust.Verify(ctx, v.repo, req)

@@ -238,6 +238,9 @@ func loadVerifiedRelease(ctx context.Context, releases ReleaseStore, version str
 }
 
 func validateVerifiedRelease(rel Release, version string) error {
+	if rel.Status.Phase == PhaseReplaced {
+		return replacedRefusal(rel)
+	}
 	if !rel.Status.Verified {
 		return fmt.Errorf("release %s is not verified (phase=%s reason=%s)", rel.Metadata.Name, rel.Status.Phase, rel.Status.Reason)
 	}

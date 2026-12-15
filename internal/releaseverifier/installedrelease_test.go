@@ -31,11 +31,13 @@ func TestK8sInstalledReleaseReader(t *testing.T) {
 		want    InstalledRelease
 		found   bool
 		wantErr bool
+
+		forbidden bool
 	}{
 		"applied":         {status: http.StatusOK, body: `{"status":{"applied":{"version":"1.4.2","sequence":8,"digest":"` + testDigest("a") + `"}}}`, want: applied, found: true},
 		"nothing applied": {status: http.StatusOK, body: `{"status":{"phase":"Idle"}}`},
 		"no state":        {status: http.StatusNotFound},
-		"not readable":    {status: http.StatusForbidden},
+		"not readable":    {status: http.StatusForbidden, wantErr: true, forbidden: true},
 		"server error":    {status: http.StatusInternalServerError, wantErr: true},
 		"garbage":         {status: http.StatusOK, body: "{", wantErr: true},
 	}
@@ -53,6 +55,9 @@ func TestK8sInstalledReleaseReader(t *testing.T) {
 			got, found, err := NewK8sInstalledReleaseReader(newTestK8sClient(srv), "allodium-updater").InstalledRelease(context.Background())
 			if got != tc.want || found != tc.found || (err != nil) != tc.wantErr {
 				t.Errorf("InstalledRelease = (%+v, %v, %v), want (%+v, %v, error %v)", got, found, err, tc.want, tc.found, tc.wantErr)
+			}
+			if errors.Is(err, ErrInstalledReleaseForbidden) != tc.forbidden {
+				t.Errorf("err = %v, want forbidden: %v", err, tc.forbidden)
 			}
 		})
 	}

@@ -11,6 +11,8 @@ type InstalledRelease struct {
 	Version  string         `json:"version"`
 	Sequence int64          `json:"sequence"`
 	Digest   release.Digest `json:"digest"`
+
+	RootFingerprint string `json:"rootFingerprint,omitempty"`
 }
 
 type Install struct {
@@ -32,6 +34,13 @@ func KnownInstall(rel InstalledRelease, manifest *release.Manifest) Install {
 		return Install{known: &rel, migrations: release.UnknownInstall()}
 	}
 	return Install{known: &rel, migrations: release.KnownInstall(*manifest)}
+}
+
+func (i Install) withManifest(manifest *release.Manifest) Install {
+	if i.known == nil {
+		return i
+	}
+	return KnownInstall(*i.known, manifest)
 }
 
 func (i Install) Fresh() bool {

@@ -613,7 +613,8 @@ func TestU2PolicyGateRingDelaysAndFreshInstall(t *testing.T) {
 	})
 
 	freshGate, err := NewU2PolicyGate(U2PolicyGateConfig{
-		Ring: release.RingLate,
+		Ring:           release.RingLate,
+		ReleaseVersion: "1.5.0",
 	})
 	if err != nil {
 		t.Fatal(err)

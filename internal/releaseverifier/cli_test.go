@@ -863,6 +863,9 @@ func TestCLI_DaemonPolicyGateFlagsAndWiring(t *testing.T) {
 		if _, ok := v.cfg.ServerClock.(*K8sServerClock); !ok {
 			t.Errorf("ServerClock = %T, want *K8sServerClock", v.cfg.ServerClock)
 		}
+		if _, ok := v.cfg.Installed.(*K8sInstalledReleaseReader); !ok || v.cfg.AllowList != nil {
+			t.Errorf("Installed = %T without an allow-list, want *K8sInstalledReleaseReader", v.cfg.Installed)
+		}
 	})
 
 	t.Run("run --once with manual release_version promotes release", func(t *testing.T) {

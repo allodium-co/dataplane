@@ -355,6 +355,7 @@ func wireDaemonConfig(
 	cfg.MinorSoak = gateCfg.minorSoak
 	cfg.CosignPublicKeys = gateCfg.cosignPublicKeys
 	cfg.Approvals = NewK8sReleaseApprovalStore(k8sClient, f.namespace)
+	cfg.Installed = NewK8sInstalledReleaseReader(k8sClient, f.namespace)
 	cfg.ServerClock = NewK8sServerClock(k8sClient, f.namespace)
 	wireDaemonAllowList(cfg, k8sClient, f.namespace, f.allowListName, policy, platformNS, extraDigests)
 }
@@ -496,7 +497,6 @@ func wireDaemonAllowList(
 	if allowListName != "" {
 		cfg.AllowList = NewK8sAllowListStore(k8sClient, namespace, allowListName)
 		cfg.Pods = NewK8sPodReader(k8sClient)
-		cfg.Installed = NewK8sInstalledReleaseReader(k8sClient, namespace)
 	}
 }
 

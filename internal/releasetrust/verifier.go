@@ -43,6 +43,7 @@ type Request struct {
 	RunningVersion  string
 	RunningSequence int64
 	RunningDigest   release.Digest
+	Approved        []release.Digest
 	TargetPath      string
 	Sigsum          *SigsumConfig
 	State           State
@@ -78,6 +79,7 @@ type Result struct {
 	State       State
 
 	InstalledManifest *release.Manifest
+	RunningSequence   int64
 }
 
 type validatedRequest struct {
@@ -89,6 +91,7 @@ type validatedRequest struct {
 	hasRunningVer  bool
 	runningSeq     int64
 	runningDigest  release.Digest
+	approved       []release.Digest
 	targetPath     string
 	sigsum         *SigsumConfig
 	state          State
@@ -113,10 +116,9 @@ type targetCandidate struct {
 }
 
 type selectionPlan struct {
-	candidates       []targetCandidate
-	installedRevoked bool
-	revEntry         release.Revocation
-	runningSeq       int64
+	candidates []targetCandidate
+	newest     targetCandidate
+	runningSeq int64
 }
 
 type verifiedCandidate struct {
@@ -196,9 +198,10 @@ func verifyPlan(
 	if err != nil {
 		return Result{}, err
 	}
-	res := buildResult(verified, refusals, tc.revocations, tc.root.Signed.Version, tc.store, vreq.state, plan.installedRevoked)
+	res := buildResult(verified, refusals, tc.revocations, tc.root.Signed.Version, tc.store, vreq.state, plan.newest)
 	res.SigsumMode = tc.sigsum.rootMode
 	res.InstalledManifest = installed
+	res.RunningSequence = plan.runningSeq
 	return res, nil
 }
 
@@ -237,7 +240,7 @@ func verifySelectedCandidates(
 	var verified []verifiedCandidate
 	var refusals []CandidateRefusal
 	for _, cand := range plan.candidates {
-		vc, err := verifySingleCandidate(ctx, repo, tc, cand, plan, vreq)
+		vc, err := verifySingleCandidate(ctx, repo, tc, cand, vreq)
 		if err != nil {
 			if shouldIsolateCandidateError(len(plan.candidates), err) {
 				refusals = append(refusals, CandidateRefusal{Target: cand.target, Err: err})
@@ -258,10 +261,9 @@ func verifySingleCandidate(
 	repo Repository,
 	tc trustContext,
 	cand targetCandidate,
-	plan selectionPlan,
 	vreq validatedRequest,
 ) (Candidate, error) {
-	if err := checkCandidatePreconditions(cand, plan, tc.revocations, vreq); err != nil {
+	if err := checkCandidatePreconditions(cand, tc.revocations); err != nil {
 		return Candidate{}, err
 	}
 	rawManifest, manifest, err := fetchAndVerifyManifest(ctx, repo, tc.root, cand, vreq)
@@ -284,29 +286,14 @@ func verifySingleCandidate(
 	}, nil
 }
 
-func checkCandidatePreconditions(
-	cand targetCandidate,
-	plan selectionPlan,
-	revocations release.RevocationList,
-	vreq validatedRequest,
-) error {
+func checkCandidatePreconditions(cand targetCandidate, revocations release.RevocationList) error {
 	if cand.updaterErr != nil {
 		return cand.updaterErr
 	}
 	if revocations.IsRevoked(cand.target.Digest()) {
 		return refuse(ReasonRevoked, fmt.Sprintf("release %s (%s) is revoked", cand.target.Custom.Version, cand.target.Digest()), nil)
 	}
-	if plan.installedRevoked {
-		return checkRevocationRecoverySequence(cand.target.Custom.Sequence, plan.revEntry, revocations, vreq.minSequence, vreq.state)
-	}
-	if needsNormalSequenceCheck(vreq) {
-		return checkNormalSequence(cand.target, revocations, max(vreq.minSequence, plan.runningSeq), vreq.state)
-	}
 	return nil
-}
-
-func needsNormalSequenceCheck(vreq validatedRequest) bool {
-	return !vreq.hasRunningVer || vreq.targetPath != ""
 }
 
 func shouldIsolateCandidateError(totalCandidates int, err error) bool {
@@ -354,6 +341,7 @@ func validateRequest(repo Repository, req Request) (validatedRequest, error) {
 		hasRunningVer:  hasRunningVer,
 		runningSeq:     runningSeq,
 		runningDigest:  req.RunningDigest,
+		approved:       req.Approved,
 		targetPath:     req.TargetPath,
 		sigsum:         req.Sigsum,
 		state:          req.State,
@@ -584,19 +572,15 @@ func selectExplicitPlan(
 	if err != nil {
 		return selectionPlan{}, err
 	}
-	runningTargets := findRunningChannelTarget(targets, vreq)
-	revEntry, installedRevoked := detectInstalledRevocation(runningTargets, vreq, revocations)
-	runningSeq := resolveRunningSequence(runningTargets, vreq)
-	if isExplicitVersionRollback(cand.ver, vreq, installedRevoked) {
-		return selectionPlan{}, refuse(ReasonRollback, fmt.Sprintf("target version %s is older than running version %s", cand.ver, vreq.runningVer), nil)
+	feed, err := resolveChannelFeed(targets, vreq, revocations)
+	if err != nil {
+		return selectionPlan{}, err
+	}
+	if err := feed.checkExplicitTarget(cand, vreq); err != nil {
+		return selectionPlan{}, err
 	}
 	cand.slot = slotSingle
-	return selectionPlan{
-		candidates:       []targetCandidate{cand},
-		installedRevoked: installedRevoked,
-		revEntry:         revEntry,
-		runningSeq:       runningSeq,
-	}, nil
+	return feed.plan([]targetCandidate{cand}), nil
 }
 
 func findRunningChannelTarget(targets map[string]*metadata.TargetFiles, vreq validatedRequest) []targetCandidate {
@@ -616,10 +600,6 @@ func findRunningChannelTarget(targets map[string]*metadata.TargetFiles, vreq val
 		return nil
 	}
 	return []targetCandidate{cand}
-}
-
-func isExplicitVersionRollback(targetVer SemVer, vreq validatedRequest, installedRevoked bool) bool {
-	return !installedRevoked && vreq.hasRunningVer && CompareSemVer(targetVer, vreq.runningVer) < 0
 }
 
 func selectExplicitTarget(
@@ -645,52 +625,17 @@ func selectChannelPlan(
 	vreq validatedRequest,
 	revocations release.RevocationList,
 ) (selectionPlan, error) {
-	candidates, err := parseChannelTargets(targets, vreq.channel, vreq.runningUpdater)
+	feed, err := resolveChannelFeed(targets, vreq, revocations)
 	if err != nil {
 		return selectionPlan{}, err
 	}
-	if len(candidates) == 0 {
-		return selectionPlan{}, refuse(ReasonNoRelease, fmt.Sprintf("no releases found for channel %q", vreq.channel), nil)
+	if feed.floor.revoked {
+		feed.targets = filterNonRevoked(feed.targets, revocations)
+		if err := feed.checkRecoverable(); err != nil {
+			return selectionPlan{}, err
+		}
 	}
-	revEntry, installedRevoked := detectInstalledRevocation(candidates, vreq, revocations)
-	runningSeq := resolveRunningSequence(candidates, vreq)
-	if installedRevoked {
-		return buildRecoveryPlan(candidates, vreq, revocations, revEntry, runningSeq)
-	}
-	return buildNormalPlan(candidates, vreq, runningSeq)
-}
-
-func buildRecoveryPlan(
-	candidates []targetCandidate,
-	vreq validatedRequest,
-	revocations release.RevocationList,
-	revEntry release.Revocation,
-	runningSeq int64,
-) (selectionPlan, error) {
-	selected, err := selectRevocationRecovery(candidates, vreq, revocations, revEntry, runningSeq)
-	if err != nil {
-		return selectionPlan{}, err
-	}
-	return selectionPlan{
-		candidates:       selected,
-		installedRevoked: true,
-		revEntry:         revEntry,
-		runningSeq:       runningSeq,
-	}, nil
-}
-
-func buildNormalPlan(
-	candidates []targetCandidate,
-	vreq validatedRequest,
-	runningSeq int64,
-) (selectionPlan, error) {
-	if err := checkFeedAntiRollback(candidates, vreq, runningSeq); err != nil {
-		return selectionPlan{}, err
-	}
-	return selectionPlan{
-		candidates: selectNormalCandidates(candidates, vreq, runningSeq),
-		runningSeq: runningSeq,
-	}, nil
+	return feed.plan(selectCandidates(feed, vreq, revocations)), nil
 }
 
 func parseChannelTargets(
@@ -727,10 +672,8 @@ func detectInstalledRevocation(
 	vreq validatedRequest,
 	revocations release.RevocationList,
 ) (release.Revocation, bool) {
-	if vreq.state.LastSeenDigest != "" {
-		if entry, ok := revocations.Lookup(vreq.state.LastSeenDigest); ok {
-			return entry, true
-		}
+	if vreq.runningDigest != "" {
+		return revocations.Lookup(vreq.runningDigest)
 	}
 	if !vreq.hasRunningVer {
 		return release.Revocation{}, false
@@ -755,27 +698,32 @@ func findRevokedRunningTarget(
 }
 
 func resolveRunningSequence(candidates []targetCandidate, vreq validatedRequest) int64 {
-	runningSeq := vreq.runningSeq
-	if !vreq.hasRunningVer {
-		return runningSeq
+	if vreq.runningSeq > 0 || !vreq.hasRunningVer {
+		return vreq.runningSeq
 	}
 	for _, c := range candidates {
-		if CompareSemVer(c.ver, vreq.runningVer) == 0 {
-			runningSeq = max(runningSeq, c.target.Custom.Sequence)
+		if CompareSemVer(c.ver, vreq.runningVer) == 0 && isRunningDigest(c, vreq) {
+			return c.target.Custom.Sequence
 		}
 	}
-	return runningSeq
+	return 0
 }
 
-func checkFeedAntiRollback(candidates []targetCandidate, vreq validatedRequest, runningSeq int64) error {
+func checkFeedAntiRollback(
+	candidates []targetCandidate,
+	vreq validatedRequest,
+	runningFloor int64,
+	revocations release.RevocationList,
+) error {
+	seen, seenRevoked := revocations.Lookup(vreq.state.LastSeenDigest)
 	var maxSeq int64
 	for _, c := range candidates {
 		maxSeq = max(maxSeq, c.target.Custom.Sequence)
-		if isEquivocatedTarget(c.target, vreq.state) {
+		if !seenRevoked && isEquivocatedTarget(c.target, vreq.state) {
 			return refuse(ReasonRollback, fmt.Sprintf("sequence %d conflicts with previously seen digest %s", c.target.Custom.Sequence, vreq.state.LastSeenDigest), nil)
 		}
 	}
-	feedFloor := max(vreq.minSequence, vreq.state.LastSeenSequence, runningSeq)
+	feedFloor := max(vreq.minSequence, feedFloorAfter(vreq.state.LastSeenSequence, seen, seenRevoked), runningFloor)
 	if maxSeq < feedFloor {
 		return refuse(ReasonRollback, fmt.Sprintf("channel max sequence %d is below floor %d", maxSeq, feedFloor), nil)
 	}
@@ -789,50 +737,6 @@ func isEquivocatedTarget(target release.Target, state State) bool {
 	return target.Custom.Sequence == state.LastSeenSequence && target.Digest() != state.LastSeenDigest
 }
 
-func selectRevocationRecovery(
-	candidates []targetCandidate,
-	vreq validatedRequest,
-	revocations release.RevocationList,
-	revEntry release.Revocation,
-	runningSeq int64,
-) ([]targetCandidate, error) {
-	nonRevoked := filterNonRevoked(candidates, revocations)
-	if len(nonRevoked) == 0 {
-		return nil, refuse(ReasonRevoked, "all available releases on channel are revoked", nil)
-	}
-	if !vreq.hasRunningVer {
-		best := pickHighestSequence(nonRevoked)
-		best.slot = slotSingle
-		return []targetCandidate{best}, nil
-	}
-	return selectVersionedRevocationRecovery(nonRevoked, vreq, revEntry, runningSeq)
-}
-
-func selectVersionedRevocationRecovery(
-	nonRevoked []targetCandidate,
-	vreq validatedRequest,
-	revEntry release.Revocation,
-	runningSeq int64,
-) ([]targetCandidate, error) {
-	floor := max(vreq.minSequence, revEntry.MinReplacementSequence)
-	if buckets := selectTwoMinorBuckets(nonRevoked, vreq.runningVer, func(c targetCandidate) bool {
-		return CompareSemVer(c.ver, vreq.runningVer) >= 0 && c.target.Custom.Sequence >= floor
-	}); len(buckets) > 0 {
-		return buckets, nil
-	}
-	if allowsSequenceReset(revEntry, runningSeq, vreq.state.LastSeenSequence) {
-		best := pickHighestSequence(nonRevoked)
-		best.slot = slotSingle
-		return []targetCandidate{best}, nil
-	}
-	return nil, refuse(ReasonRollback, fmt.Sprintf("no replacement release >= %s meets minimum sequence %d", vreq.runningVer, floor), nil)
-}
-
-func allowsSequenceReset(revEntry release.Revocation, runningSeq, lastSeenSeq int64) bool {
-	revokedSeq := max(revEntry.Sequence, runningSeq, lastSeenSeq)
-	return revokedSeq > 0 && revEntry.MinReplacementSequence <= revokedSeq
-}
-
 func filterNonRevoked(candidates []targetCandidate, revocations release.RevocationList) []targetCandidate {
 	out := make([]targetCandidate, 0, len(candidates))
 	for _, c := range candidates {
@@ -843,41 +747,13 @@ func filterNonRevoked(candidates []targetCandidate, revocations release.Revocati
 	return out
 }
 
-func selectNormalCandidates(candidates []targetCandidate, vreq validatedRequest, runningSeq int64) []targetCandidate {
-	if !vreq.hasRunningVer {
-		best := pickHighestSequence(candidates)
-		best.slot = slotSingle
-		return []targetCandidate{best}
-	}
-	return selectTwoMinorBuckets(candidates, vreq.runningVer, func(c targetCandidate) bool {
-		return isEligibleNormalCandidate(c, vreq, runningSeq)
-	})
-}
-
-func isEligibleNormalCandidate(c targetCandidate, vreq validatedRequest, runningSeq int64) bool {
-	if CompareSemVer(c.ver, vreq.runningVer) < 0 {
-		return false
-	}
-	if c.target.Custom.Sequence < vreq.minSequence {
-		return false
-	}
-	if runningSeq > 0 {
-		return c.target.Custom.Sequence > runningSeq
-	}
-	return CompareSemVer(c.ver, vreq.runningVer) > 0
-}
-
 func selectTwoMinorBuckets(
 	candidates []targetCandidate,
 	runningVer SemVer,
-	eligible func(targetCandidate) bool,
 ) []targetCandidate {
 	var sameMinor, nextMinor *targetCandidate
 	for _, c := range candidates {
-		if !eligible(c) {
-			continue
-		}
-		if SameMinor(c.ver, runningVer) {
+		if IsPatch(runningVer, c.ver) {
 			sameMinor = pickNewerCandidate(sameMinor, c, slotSameMinor)
 		} else {
 			nextMinor = pickNewerCandidate(nextMinor, c, slotNextMinor)
@@ -988,38 +864,6 @@ func handleTargetParseError(path string, tf *metadata.TargetFiles, raw []byte, c
 		ver:        ver,
 		updaterErr: refuse(ReasonUpdaterTooOld, "target requires newer updater", cause),
 	}, nil
-}
-
-func checkRevocationRecoverySequence(
-	candidateSeq int64,
-	entry release.Revocation,
-	revocations release.RevocationList,
-	minSequence int64,
-	state State,
-) error {
-	revFloor := revocations.MinSequenceFor(entry.Digest, state.LastSeenSequence)
-	floor := max(minSequence, revFloor, entry.MinReplacementSequence)
-	if !entry.AllowsReplacement(candidateSeq) || candidateSeq < floor {
-		return refuse(ReasonRollback, fmt.Sprintf("replacement sequence %d below minimum %d", candidateSeq, floor), nil)
-	}
-	return nil
-}
-
-func checkNormalSequence(
-	target release.Target,
-	revocations release.RevocationList,
-	minSequence int64,
-	state State,
-) error {
-	seqFloor := revocations.MinSequenceFor(state.LastSeenDigest, state.LastSeenSequence)
-	floor := max(minSequence, seqFloor)
-	if target.Custom.Sequence < floor {
-		return refuse(ReasonRollback, fmt.Sprintf("release sequence %d is below floor %d", target.Custom.Sequence, floor), nil)
-	}
-	if isEquivocatedTarget(target, state) {
-		return refuse(ReasonRollback, fmt.Sprintf("sequence %d conflicts with previously seen digest %s", target.Custom.Sequence, state.LastSeenDigest), nil)
-	}
-	return nil
 }
 
 func fetchAndVerifyManifest(
@@ -1264,11 +1108,11 @@ func buildResult(
 	rootVersion int64,
 	store *memoryMetadataStore,
 	prev State,
-	installedRevoked bool,
+	newest targetCandidate,
 ) Result {
 	rlCopy := revocations
 	rlCopy.Revoked = slices.Clone(revocations.Revoked)
-	lastSeq, lastDigest := nextLastSeen(verified, prev, installedRevoked)
+	lastSeq, lastDigest := nextLastSeen(newest, prev, revocations)
 	nextState := State{
 		Root:             store.get(metadata.ROOT),
 		Timestamp:        store.get(metadata.TIMESTAMP),
@@ -1288,25 +1132,11 @@ func buildResult(
 	return res
 }
 
-func nextLastSeen(verified []verifiedCandidate, prev State, installedRevoked bool) (int64, release.Digest) {
-	if len(verified) == 0 {
-		return prev.LastSeenSequence, prev.LastSeenDigest
-	}
-	best := highestSequenceCandidate(verified)
-	if installedRevoked || best.Manifest.Sequence > prev.LastSeenSequence {
-		return best.Manifest.Sequence, best.Digest
+func nextLastSeen(newest targetCandidate, prev State, revocations release.RevocationList) (int64, release.Digest) {
+	if newest.target.Custom.Sequence > prev.LastSeenSequence || revocations.IsRevoked(prev.LastSeenDigest) {
+		return newest.target.Custom.Sequence, newest.target.Digest()
 	}
 	return prev.LastSeenSequence, prev.LastSeenDigest
-}
-
-func highestSequenceCandidate(verified []verifiedCandidate) Candidate {
-	best := verified[0].candidate
-	for _, vc := range verified[1:] {
-		if vc.candidate.Manifest.Sequence > best.Manifest.Sequence {
-			best = vc.candidate
-		}
-	}
-	return best
 }
 
 func populateResultCandidates(res *Result, verified []verifiedCandidate) {

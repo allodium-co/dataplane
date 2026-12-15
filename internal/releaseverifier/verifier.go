@@ -58,6 +58,8 @@ type Config struct {
 
 type Verifier struct {
 	installed []verifiedReleasePromotion
+	install   Install
+	status    installStatus
 
 	cfg     Config
 	repo    releasetrust.Repository
@@ -270,6 +272,7 @@ func (v *Verifier) poll(ctx context.Context) (Release, error) {
 	if err := v.seedStateOnce(ctx); err != nil {
 		return Release{}, err
 	}
+	v.resolveInstall(ctx)
 	currentRel, podDriftCount, err := v.reconcileCurrentState(ctx)
 	if err != nil {
 		return Release{}, err
@@ -279,7 +282,7 @@ func (v *Verifier) poll(ctx context.Context) (Release, error) {
 		v.metrics.ObserveFeedFresh("", v.cfg.Now())
 		return currentRel, nil
 	}
-	res, err := releasetrust.Verify(ctx, v.repo, v.buildTrustRequest())
+	res, err := releasetrust.Verify(ctx, v.repo, v.buildTrustRequest(ctx))
 	if err != nil {
 		return v.handleRefusal(ctx, err)
 	}
@@ -309,35 +312,36 @@ func (v *Verifier) recordCurrentRelease(ctx context.Context, podDrifts []ObjectD
 	if err != nil {
 		return Release{}, 0, err
 	}
-	v.metrics.ObserveCurrentDrift(v.cfg.RunningVersion, len(podDrifts))
+	v.metrics.ObserveCurrentDrift(rel.Status.Version, len(podDrifts))
 	v.emitCurrentDriftEvent(ctx, saved)
 	v.ready.Store(true)
 	return saved, len(podDrifts), nil
 }
 
 func (v *Verifier) buildCurrentRelease(podDrifts []ObjectDiff, now time.Time) Release {
+	installed, _ := v.install.Known()
 	return Release{
 		APIVersion: APIVersion,
 		Kind:       ReleaseKind,
 		Metadata:   ObjectMeta{Name: CurrentReleaseObjectName},
 		Spec: ReleaseSpec{
 			Channel: string(v.cfg.Channel),
-			Version: v.cfg.RunningVersion,
+			Version: installed.Version,
 		},
 		Status: ReleaseStatus{
 			Phase:           PhaseCurrent,
 			Verified:        false,
 			Stale:           false,
-			Version:         v.cfg.RunningVersion,
+			Version:         installed.Version,
 			Channel:         string(v.cfg.Channel),
 			RootFingerprint: rootFingerprint(v.state.Root, v.cfg.PinnedRoot),
-			Message:         currentReleaseMessage(v.cfg.RunningVersion, len(podDrifts)),
+			Message:         currentReleaseMessage(installed.Version, len(podDrifts)),
 			LastCheckedAt:   now.Format(time.RFC3339),
 			Drift: &DriftStatus{
 				Drifted:        len(podDrifts) > 0,
 				DriftedCount:   len(podDrifts),
 				AdoptableCount: 0,
-				CheckedVersion: v.cfg.RunningVersion,
+				CheckedVersion: installed.Version,
 				Objects:        podDrifts,
 			},
 		},
@@ -392,26 +396,29 @@ func seedFromStoredReleases(state *releasetrust.State, channel release.Channel, 
 	}
 }
 
-func (v *Verifier) buildTrustRequest() releasetrust.Request {
+func (v *Verifier) buildTrustRequest(ctx context.Context) releasetrust.Request {
+	installed, _ := v.install.Known()
 	req := releasetrust.Request{
 		PinnedRoot:      v.cfg.PinnedRoot,
 		MinSequence:     v.cfg.MinSequence,
 		Channel:         v.cfg.Channel,
 		RunningUpdater:  v.cfg.RunningUpdater,
-		RunningVersion:  v.cfg.RunningVersion,
-		RunningSequence: v.cfg.CurrentSequence,
+		RunningVersion:  installed.Version,
+		RunningSequence: installed.Sequence,
+		RunningDigest:   installed.Digest,
+		Approved:        v.approvedDigests(ctx),
 		Sigsum:          v.cfg.Sigsum,
 		State:           v.state,
 		Now:             v.cfg.Now,
 	}
-	if targetPath := v.manualTargetPath(); targetPath != "" {
+	if targetPath := v.pinnedTargetPath(); targetPath != "" {
 		req.TargetPath = targetPath
 	}
 	return req
 }
 
-func (v *Verifier) manualTargetPath() string {
-	if v.cfg.UpdatePolicy != UpdatePolicyManual {
+func (v *Verifier) pinnedTargetPath() string {
+	if v.cfg.UpdatePolicy != UpdatePolicyManual && !v.install.Fresh() {
 		return ""
 	}
 	version := strings.TrimSpace(v.cfg.ReleaseVersion)
@@ -441,6 +448,9 @@ func (v *Verifier) handleRefusal(ctx context.Context, verifyErr error) (Release,
 	}
 	if heldDigest := extractHeldDigest(verifyErr); reason == releasetrust.ReasonHeld && heldDigest != "" {
 		v.markHeldReleases(ctx, heldDigest, holdInfo, verifyErr.Error(), now)
+	}
+	if err := v.markReplacedWithoutCandidates(ctx); err != nil {
+		return Release{}, err
 	}
 	v.metrics.ObserveRefused(reason, stale)
 	v.emitRefusalEvent(ctx, stale, saved.Metadata.Name, verifyErr.Error())
@@ -510,6 +520,10 @@ func markReleaseHeld(item Release, holdInfo *HoldInfo, msg string, now time.Time
 }
 
 func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, currentRel Release, podDriftCount int) (Release, error) {
+	res, err := v.withoutSettledReplacements(ctx, res)
+	if err != nil {
+		return Release{}, err
+	}
 	if len(res.Candidates) == 0 {
 		return v.handleUpToDate(ctx, res, currentRel)
 	}
@@ -520,6 +534,7 @@ func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, 
 	if err != nil {
 		return Release{}, err
 	}
+	pollCfg.CurrentSequence = res.RunningSequence
 	rendered, chartErr := v.renderCandidates(ctx, res.Candidates, pollCfg)
 	if chartErr != nil {
 		return v.handleRefusal(ctx, wrapChartRefusal(chartErr))
@@ -546,6 +561,9 @@ func (v *Verifier) commitVerifiedResult(
 	}
 	savedReleases, err := v.persistVerifiedAndRefusals(ctx, prepared, res.Refusals, now)
 	if err != nil {
+		return Release{}, err
+	}
+	if err := v.markReplaced(ctx, res); err != nil {
 		return Release{}, err
 	}
 	return v.finalizeVerified(ctx, savedReleases, now, podDriftCount), nil
@@ -593,6 +611,12 @@ func (v *Verifier) validateCandidateNamespaces(candidates []releasetrust.Candida
 func (v *Verifier) handleUpToDate(ctx context.Context, res releasetrust.Result, currentRel Release) (Release, error) {
 	now := v.cfg.Now().UTC()
 	v.state = res.State
+	if err := v.saveCandidateRefusals(ctx, res.Refusals, now); err != nil {
+		return Release{}, err
+	}
+	if err := v.markReplaced(ctx, res); err != nil {
+		return Release{}, err
+	}
 	v.clearFeedStatus(ctx)
 	v.metrics.ObserveFeedFresh(timestampExpiry(res.State.Timestamp), now)
 	v.ready.Store(true)
@@ -659,7 +683,7 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	serverTime, serverSkewed := v.observeServerClock(ctx, now)
 	evalFirst := selectEvaluationFirstVerifiedAt(existingFirst, hasExistingFirst, serverTime, serverSkewed, now)
 	reqs := evaluateRequirements(cand.Manifest.Requires, pollCfg)
-	installed := v.currentInstall(res)
+	installed := v.install.withManifest(res.InstalledManifest)
 	decision := v.cfg.PolicyGate.Evaluate(ctx, v.cfg.UpdatePolicy, installed, cand.Manifest, cand.Digest, evalFirst, now)
 	decision = applyObservedClockSkew(decision, serverSkewed)
 	firstVerifiedAt := v.recordFirstVerifiedAt(cand.Digest, existingFirst, hasExistingFirst, evalFirst, decision.ClockSkewed)
@@ -685,13 +709,6 @@ func (v *Verifier) evaluateVerifiedCandidate(
 		reqsChecked:     true,
 	}
 	return rel, promo, nil
-}
-
-func (v *Verifier) currentInstall(res releasetrust.Result) Install {
-	if v.cfg.RunningVersion == "" {
-		return FreshInstall()
-	}
-	return KnownInstall(InstalledRelease{Version: v.cfg.RunningVersion}, res.InstalledManifest)
 }
 
 func (v *Verifier) existingFirstVerifiedAt(ctx context.Context, cand releasetrust.Candidate) (time.Time, bool) {

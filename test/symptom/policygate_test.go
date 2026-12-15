@@ -33,6 +33,7 @@ type policyGateHarness struct {
 	saClient  *k8sclient.Client
 	allowKey  string
 	now       time.Time
+	httpRepo  releasetrust.Repository
 	verifier  *releaseverifier.Verifier
 }
 
@@ -63,15 +64,25 @@ func newPolicyGateHarness(
 		now:       initialNow.UTC().Truncate(time.Second),
 
 		pinnedRoot: repo.pinnedRoot,
+		httpRepo:   httpRepo,
 	}
+	h.startVerifier(cfg)
+	return h
+}
 
-	cfg.PinnedRoot = repo.pinnedRoot
+func (h *policyGateHarness) startVerifier(cfg releaseverifier.Config) {
+	h.t.Helper()
+	saClient, updaterNS, computeNS, httpRepo := h.saClient, h.updaterNS, h.computeNS, h.httpRepo
+	cfg.PinnedRoot = h.pinnedRoot
 	cfg.Channel = release.ChannelStable
 	cfg.PlatformNamespaces = []string{computeNS}
 	cfg.Render = releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)}
 	cfg.AllowList = releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListObjectName)
 	cfg.Pods = releaseverifier.NewK8sPodReader(saClient)
 	cfg.Approvals = releaseverifier.NewK8sReleaseApprovalStore(saClient, updaterNS)
+	if cfg.Installed == nil {
+		cfg.Installed = releaseverifier.NewK8sInstalledReleaseReader(saClient, updaterNS)
+	}
 	cfg.PolicyGate = nil
 	cfg.Now = func() time.Time { return h.now }
 
@@ -85,10 +96,9 @@ func newPolicyGateHarness(
 		releaseverifier.NewMetrics(),
 	)
 	if err != nil {
-		t.Fatalf("NewVerifier: %v", err)
+		h.t.Fatalf("NewVerifier: %v", err)
 	}
 	h.verifier = v
-	return h
 }
 
 func (h *policyGateHarness) pollAt(at time.Time) releaseverifier.Release {
@@ -808,7 +818,8 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		lfs, httpRepo := newLiveFeedServer(t, repo)
 
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, "", releaseverifier.Config{
-			UpdatePolicy: releaseverifier.UpdatePolicyAuto,
+			UpdatePolicy:   releaseverifier.UpdatePolicyAuto,
+			ReleaseVersion: "1.5.1",
 		})
 		h.pollAt(t0)
 		assertGate(t, h.release("release-1.5.1"), true)
@@ -822,7 +833,8 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			Expires:  t0.Add(48 * time.Hour).Format(time.RFC3339),
 		}, true)
 		hHeld := newPolicyGateHarness(t, repo, httpRepo, t0, "", releaseverifier.Config{
-			UpdatePolicy: releaseverifier.UpdatePolicyAuto,
+			UpdatePolicy:   releaseverifier.UpdatePolicyAuto,
+			ReleaseVersion: "1.5.1",
 		})
 		refused := hHeld.pollAt(t0)
 		if refused.Status.Phase != releaseverifier.PhaseRefused || refused.Status.Reason != string(releasetrust.ReasonHeld) {

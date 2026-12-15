@@ -1208,7 +1208,7 @@ variable "updater_min_sequence" {
 }
 
 variable "update_policy" {
-  description = "Which verified releases the verifier promotes: manual (default; only release_version, without a soak), approve (every release needs a ReleaseApproval), patch-auto (a patch of the installed version, such as 1.2.5 to 1.2.6, promotes itself after updater_soak; any other release needs a ReleaseApproval), or auto (a patch after updater_soak, any other release after updater_minor_soak plus the ring delay). Under every policy, a release with an irreversible or contract migration that the install does not have yet needs a ReleaseApproval. A release that needs approval also waits updater_soak plus the ring delay, unless the approval sets skipSoak; a patch ignores the ring delay. A first install waits for no soak, and only approve makes it wait for a ReleaseApproval."
+  description = "Which verified releases the verifier promotes: manual (default; only release_version, without a soak), approve (every release needs a ReleaseApproval), patch-auto (a patch of the installed version, such as 1.2.5 to 1.2.6, promotes itself after updater_soak; any other release needs a ReleaseApproval), or auto (a patch after updater_soak, any other release after updater_minor_soak plus the ring delay). Under every policy, a release with an irreversible or contract migration that the install does not have yet needs a ReleaseApproval. A release that needs approval also waits updater_soak plus the ring delay, unless the approval sets skipSoak; a patch ignores the ring delay. A lower version than the installed one is never promoted. A first install takes only release_version, under every policy and without a soak; only approve also makes it wait for a ReleaseApproval."
   type        = string
   default     = "manual"
   nullable    = false
@@ -1220,7 +1220,7 @@ variable "update_policy" {
 }
 
 variable "release_version" {
-  description = "Explicit release semver version to verify and promote when update_policy is \"manual\" (e.g. \"1.2.3\" or \"1.2.3-rc.1\"). Empty (the default) leaves manual mode in verify-only observation without promoting candidates to the image allow-list."
+  description = "Explicit release semver version to verify and promote when update_policy is \"manual\", and for a first install under every policy (e.g. \"1.2.3\" or \"1.2.3-rc.1\"). It cannot be lower than the installed version. Empty (the default) leaves manual mode and a first install in verify-only observation without promoting candidates to the image allow-list."
   type        = string
   default     = ""
   nullable    = false

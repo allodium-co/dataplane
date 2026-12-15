@@ -18,7 +18,8 @@ func TestMissingIsDriftOnlyForRunningRelease(t *testing.T) {
 		"running version unknown": {"1.2.0", "", false},
 		"both unparsable":         {"dev", "dev", false},
 	} {
-		v := &Verifier{cfg: Config{RunningVersion: tc.running, Diff: DiffOptions{ExcludedConfigMaps: []string{"keep"}}}}
+		v := &Verifier{cfg: Config{RunningVersion: tc.running, Diff: DiffOptions{ExcludedConfigMaps: []string{"keep"}}}, metrics: NewMetrics()}
+		v.resolveInstall(t.Context())
 		got := v.diffOptionsFor(tc.candidate)
 		if got.MissingIsDrift != tc.want || len(got.ExcludedConfigMaps) != 1 {
 			t.Errorf("%s: options = %+v, want MissingIsDrift=%v and configured exclusions kept", name, got, tc.want)

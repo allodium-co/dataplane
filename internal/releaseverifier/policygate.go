@@ -36,6 +36,8 @@ const (
 	WaitReasonClockSkew     = "clock_skew"
 	WaitReasonManualVersion = "manual_version"
 	WaitReasonRequirements  = "requirements"
+
+	WaitReasonInstalledUnknown = "installed_unknown"
 )
 
 type ReleaseApprovalReader interface {
@@ -341,9 +343,13 @@ func (g *U2PolicyGate) Evaluate(
 		ClockSkewed:  clockSkewed,
 		ApprovalName: matchedApprovalName(lookup),
 	}
+	if reason := g.refusesInstall(policy, installed, manifest.Version); reason != "" {
+		decision.WaitingFor = appendCommonWaitReasons([]string{reason}, decision)
+		return decision
+	}
 	needsApproval := ReleaseNeedsApproval(policy, installed, manifest)
 	if policy == UpdatePolicyManual {
-		return g.evaluateManual(decision, manifest, needsApproval, lookup)
+		return evaluateManual(decision, needsApproval, lookup)
 	}
 	decision.Approved = approvalSatisfied(needsApproval, lookup)
 	g.applySoak(&decision, manifest, installed, needsApproval, lookup, firstVerifiedAt, evalNow)
@@ -351,16 +357,23 @@ func (g *U2PolicyGate) Evaluate(
 	return decision
 }
 
-func (g *U2PolicyGate) evaluateManual(
+func (g *U2PolicyGate) refusesInstall(policy UpdatePolicy, installed Install, version string) string {
+	_, known := installed.Known()
+	if !known && !installed.Fresh() {
+		return WaitReasonInstalledUnknown
+	}
+	onlyPinned := policy == UpdatePolicyManual || installed.Fresh()
+	if onlyPinned && (g.releaseVersion == "" || version != g.releaseVersion) {
+		return WaitReasonManualVersion
+	}
+	return ""
+}
+
+func evaluateManual(
 	decision PolicyGateDecision,
-	manifest release.Manifest,
 	needsApproval bool,
 	lookup approvalLookup,
 ) PolicyGateDecision {
-	if g.releaseVersion == "" || manifest.Version != g.releaseVersion {
-		decision.WaitingFor = appendCommonWaitReasons([]string{WaitReasonManualVersion}, decision)
-		return decision
-	}
 	decision.SoakSatisfied = true
 	decision.Approved = approvalSatisfied(needsApproval, lookup)
 	decision.WaitingFor = buildWaitingFor(decision)

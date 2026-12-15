@@ -1205,25 +1205,6 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 			t.Fatal("expected invalid digest error in checkHold")
 		}
 
-		revList := release.RevocationList{
-			Schema:  release.CurrentSchemaVersion,
-			Version: 2,
-			Expires: now.Add(time.Hour).Format(time.RFC3339),
-			Revoked: []release.Revocation{{
-				Digest:                 t1.Digest(),
-				MinReplacementSequence: 15,
-				Reason:                 "compromised",
-				RevokedAt:              now.Format(time.RFC3339),
-			}},
-		}
-		revState := State{LastSeenSequence: 999, LastSeenDigest: t1.Digest()}
-		if err := checkRevocationRecoverySequence(14, revList.Revoked[0], revList, 1, revState); err == nil {
-			t.Fatal("expected rollback refusal below min_replacement_sequence")
-		}
-		if err := checkRevocationRecoverySequence(15, revList.Revoked[0], revList, 1, revState); err != nil {
-			t.Fatalf("expected recovery allowed at min_replacement_sequence: %v", err)
-		}
-
 		if r, _ := ReasonOf(classifyTargetFetchError(errResponseTooLarge)); r != ReasonTampered {
 			t.Fatalf("oversized target should be tampered, got %q", r)
 		}
@@ -1457,8 +1438,8 @@ func TestTwoMinorReleaseSelectionAndRePolling(t *testing.T) {
 		if len(res.State.Root) == 0 || len(res.State.Targets) == 0 || res.State.RevocationList == nil {
 			t.Fatalf("expected updated TUF and revocation state")
 		}
-		if res.State.LastSeenSequence != 10 {
-			t.Fatalf("expected preserved last seen sequence, got seq=%d", res.State.LastSeenSequence)
+		if res.State.LastSeenSequence != 11 || res.State.LastSeenDigest != t143.Digest() {
+			t.Fatalf("expected last seen to advance to the channel's newest sequence, got seq=%d", res.State.LastSeenSequence)
 		}
 	})
 
@@ -1780,7 +1761,7 @@ func TestTwoMinorCandidateIsolation(t *testing.T) {
 func TestTwoMinorRevocationRecovery(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 
-	t.Run("poisoned 9.9.9 recovers to 1.4.3", func(t *testing.T) {
+	t.Run("poisoned 9.9.9 refuses the lower 1.4.3 where it runs and offers it where it was only seen", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
 		m999 := unitManifest(release.ChannelStable, "9.9.9", 999)
 		t999 := repo.publish(m999, true)
@@ -1820,17 +1801,23 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 		}
 
 		t143 := repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
-		rec, err := Verify(context.Background(), repo.fsRepo(), Request{
+		request := Request{
 			PinnedRoot:     repo.pinnedRoot,
 			Channel:        release.ChannelStable,
 			RunningVersion: "9.9.9",
 			State:          st,
 			Now:            func() time.Time { return now },
-		})
-		if err != nil {
-			t.Fatalf("recovery failed: %v", err)
 		}
-		if rec.Manifest.Version != "1.4.3" || rec.Digest != t143.Digest() || rec.State.LastSeenSequence != 11 {
+		_, err = Verify(context.Background(), repo.fsRepo(), request)
+		if reason, _ := ReasonOf(err); reason != ReasonRollback {
+			t.Fatalf("expected ReasonRollback for a lower version than the revoked running one, got %v", err)
+		}
+		request.RunningVersion = "1.4.2"
+		rec, err := Verify(context.Background(), repo.fsRepo(), request)
+		if err != nil {
+			t.Fatalf("a release that was only seen blocks 1.4.3: %v", err)
+		}
+		if rec.Manifest.Version != "1.4.3" || rec.Digest != t143.Digest() || rec.State.LastSeenSequence != 999 {
 			t.Fatalf("unexpected recovery result: ver=%q seq=%d", rec.Manifest.Version, rec.State.LastSeenSequence)
 		}
 	})

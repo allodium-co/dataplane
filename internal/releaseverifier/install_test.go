@@ -1,6 +1,7 @@
 package releaseverifier
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -106,6 +107,35 @@ func TestInstallSaysWhatIsInstalled(t *testing.T) {
 	}
 }
 
+func TestOnlyThePinnedVersionInstallsWithoutAKnownRelease(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	digest := release.Digest("sha256:" + strings.Repeat("7", 64))
+	approvals := stubApprovalReader{items: []ReleaseApproval{{Spec: ReleaseApprovalSpec{Digest: string(digest), SkipSoak: true}}}}
+	candidate := testPolicyManifest("1.4.1", 10)
+	for name, tc := range map[string]struct {
+		install Install
+		pinned  string
+		want    []string
+	}{
+		"unknown":               {UnknownInstall(), "1.4.1", []string{WaitReasonInstalledUnknown}},
+		"fresh":                 {FreshInstall(), "1.4.1", nil},
+		"fresh without a pin":   {FreshInstall(), "", []string{WaitReasonManualVersion}},
+		"fresh pinned to other": {FreshInstall(), "1.4.0", []string{WaitReasonManualVersion}},
+	} {
+		gate, err := NewU2PolicyGate(U2PolicyGateConfig{ReleaseVersion: tc.pinned, Approvals: approvals})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, policy := range []UpdatePolicy{UpdatePolicyManual, UpdatePolicyApprove, UpdatePolicyPatchAuto, UpdatePolicyAuto} {
+			d := gate.Evaluate(t.Context(), policy, tc.install, candidate, digest, now, now)
+			if d.Satisfied() != (tc.want == nil) || !slices.Equal(d.WaitingFor, tc.want) {
+				t.Errorf("%s under %s: %+v, want waiting for %v", name, policy, d, tc.want)
+			}
+		}
+	}
+}
+
 func TestSoakAndRingDelayFollowTheVersion(t *testing.T) {
 	t.Parallel()
 
@@ -122,13 +152,12 @@ func TestSoakAndRingDelayFollowTheVersion(t *testing.T) {
 		candidate release.Manifest
 		want      time.Duration
 	}{
-		"patch that installs itself":       {UpdatePolicyPatchAuto, installedAt("1.4.0"), manifestWithMigrations("1.4.1"), soak},
-		"patch that needs approval":        {UpdatePolicyApprove, installedAt("1.4.0"), manifestWithMigrations("1.4.1"), soak},
-		"patch that cannot be undone":      {UpdatePolicyAuto, installedAt("1.4.0"), manifestWithMigrations("1.4.1", release.MigrationIrreversible), soak},
-		"minor that needs approval":        {UpdatePolicyPatchAuto, installedAt("1.4.0"), manifestWithMigrations("1.5.0"), soak + ringDelay},
-		"minor that installs itself":       {UpdatePolicyAuto, installedAt("1.4.0"), manifestWithMigrations("1.5.0"), minorSoak + ringDelay},
-		"minor that cannot be undone":      {UpdatePolicyAuto, installedAt("1.4.0"), manifestWithMigrations("1.5.0", release.MigrationContract), soak + ringDelay},
-		"anything over an unknown install": {UpdatePolicyAuto, UnknownInstall(), manifestWithMigrations("1.4.1"), minorSoak + ringDelay},
+		"patch that installs itself":  {UpdatePolicyPatchAuto, installedAt("1.4.0"), manifestWithMigrations("1.4.1"), soak},
+		"patch that needs approval":   {UpdatePolicyApprove, installedAt("1.4.0"), manifestWithMigrations("1.4.1"), soak},
+		"patch that cannot be undone": {UpdatePolicyAuto, installedAt("1.4.0"), manifestWithMigrations("1.4.1", release.MigrationIrreversible), soak},
+		"minor that needs approval":   {UpdatePolicyPatchAuto, installedAt("1.4.0"), manifestWithMigrations("1.5.0"), soak + ringDelay},
+		"minor that installs itself":  {UpdatePolicyAuto, installedAt("1.4.0"), manifestWithMigrations("1.5.0"), minorSoak + ringDelay},
+		"minor that cannot be undone": {UpdatePolicyAuto, installedAt("1.4.0"), manifestWithMigrations("1.5.0", release.MigrationContract), soak + ringDelay},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
