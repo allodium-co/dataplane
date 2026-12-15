@@ -110,7 +110,7 @@ func TestApplierRefusesAReleaseBelowItsFloor(t *testing.T) {
 	for name, hideNewer := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			h := newApplierHarness(t)
+			h := newApplierHarness(t, func(cfg *releaseapplier.Config) { cfg.ReleaseVersion = "1.0.1" })
 			old := h.publish("1.0.0", 1)
 			h.offer("1.0.1", 2)
 			h.wantApplied("1.0.1")
@@ -118,6 +118,12 @@ func TestApplierRefusesAReleaseBelowItsFloor(t *testing.T) {
 			hideNewer(h)
 			h.forgePromotion("1.0.0", 1, old)
 			h.forgeAllowList(appDigest)
+			h.wantApplied("1.0.1")
+			h.wantPlatform(before)
+			h.restart(func(cfg *releaseapplier.Config) {
+				cfg.Policy = releaseverifier.UpdatePolicyManual
+				cfg.ReleaseVersion = "1.0.0"
+			})
 			if status := h.wantRefused(string(releasetrust.ReasonRollback)); status.Target.Version != "1.0.0" || status.Applied.Version != "1.0.1" {
 				t.Errorf("target = %+v applied = %+v", status.Target, status.Applied)
 			}
@@ -202,19 +208,7 @@ func TestApplierRefusesAHeldRelease(t *testing.T) {
 	t.Parallel()
 	h := newApplierHarness(t)
 	digest := h.offer("1.0.0", 1)
-	raw, err := releasetrust.SignHold(releasetrust.Hold{
-		Schema:   release.CurrentSchemaVersion,
-		Digest:   digest,
-		Reason:   "halt rollout",
-		IssuedAt: h.repo.now.Add(-time.Minute).Format(time.RFC3339),
-		Expires:  h.repo.now.Add(24 * time.Hour).Format(time.RFC3339),
-	}, h.repo.targetKeys[0].signer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.feed.mu.Lock()
-	h.repo.placeListedHold(digest, raw)
-	h.feed.mu.Unlock()
+	h.hold(digest)
 	h.wantRefused(string(releasetrust.ReasonHeld))
 	h.wantEmptyPlatform()
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/allodium-co/dataplane/internal/releasetrust"
+	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
 func TestFloorFor(t *testing.T) {
@@ -86,19 +87,20 @@ func TestRaiseFloorMovesTheWholeRootLineage(t *testing.T) {
 
 func TestLowerSequenceIsARollback(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t)
+	h := newHarness(t, installing("1.1.0"))
 	h.publish("1.0.0", 1)
 	h.publish("1.1.0", 2)
 	h.wantApplied("1.1.0")
 	h.api.drop(releasePath("1.1.0"))
 	h.api.forgetWrites()
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.0.0")
 	h.wantBlocked(string(releasetrust.ReasonRollback))
 	h.wantNoPlatformWrites()
 }
 
 func TestRootChangeKeepsTheFloor(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t)
+	h := newHarness(t, installing("1.1.0"))
 	h.publish("1.0.0", 1)
 	h.publish("1.1.0", 2)
 	h.wantApplied("1.1.0")
@@ -110,13 +112,14 @@ func TestRootChangeKeepsTheFloor(t *testing.T) {
 	}
 
 	h.cfg.PinnedRoot = h.feed.files["metadata/2.root.json"]
-	h.restart()
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.0.0")
 	h.publish("1.0.0", 1)
 	h.api.drop(releasePath("1.1.0"))
 	h.api.forgetWrites()
 	h.wantBlocked(string(releasetrust.ReasonRollback))
 	h.wantNoPlatformWrites()
 
+	h.reconfigure(releaseverifier.UpdatePolicyAuto, "")
 	h.publish("1.2.0", 3)
 	status := h.wantApplied("1.2.0")
 	if len(status.Floors) != 2 || status.Floors[0].Sequence != 3 || status.Floors[1].Sequence != 3 {
@@ -126,7 +129,7 @@ func TestRootChangeKeepsTheFloor(t *testing.T) {
 
 func TestPinnedAncestorCannotPassTheActiveRootFloor(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t)
+	h := newHarness(t, installing("1.1.0"))
 	h.publish("1.0.0", 1)
 	h.feed.writeRoot(2, releasetrust.LogProofRequired)
 	ancestor := h.cfg.PinnedRoot
@@ -147,7 +150,7 @@ func TestPinnedAncestorCannotPassTheActiveRootFloor(t *testing.T) {
 
 func TestUnrelatedRootStartsWithoutAFloor(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t)
+	h := newHarness(t, installing("1.1.0"))
 	h.publish("1.0.0", 1)
 	h.publish("1.1.0", 5)
 	h.wantApplied("1.1.0")
@@ -161,4 +164,30 @@ func TestUnrelatedRootStartsWithoutAFloor(t *testing.T) {
 		t.Errorf("floors = %+v, want one for each root", status.Floors)
 	}
 	h.wantWritten(http.MethodPatch+" "+webPath, true)
+}
+
+func TestReturningToAnEarlierRootKeepsItsFloor(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, installing("1.1.0"))
+	firstFeed := h.feed
+	h.publish("1.1.0", 5)
+	h.wantApplied("1.1.0")
+
+	h.feed = newSignedFeed(t, h.clock.Now(), releasetrust.LogProofRequired)
+	h.cfg.PinnedRoot = h.feed.pinnedRoot
+	h.restart()
+	h.api.drop(releasePath("1.1.0"))
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.0.0")
+	h.publish("1.0.0", 1)
+	h.wantApplied("1.0.0")
+
+	h.feed = firstFeed
+	h.cfg.PinnedRoot = firstFeed.pinnedRoot
+	h.restart()
+	h.api.drop(releasePath("1.0.0"))
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.0.5")
+	h.publish("1.0.5", 4)
+	h.api.forgetWrites()
+	h.wantBlocked(string(releasetrust.ReasonRollback))
+	h.wantNoPlatformWrites()
 }

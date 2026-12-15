@@ -3,6 +3,7 @@ package releaseapplier
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 const (
@@ -34,6 +35,8 @@ type outcome struct {
 	reason  string
 	message string
 	target  *Target
+
+	refusesOneRelease bool
 }
 
 type blockedError struct {
@@ -72,4 +75,10 @@ func blockedOutcome(err error, target *Target) (outcome, error) {
 		return outcome{phase: PhaseBlocked, reason: ReasonWriteRefused, message: truncateMessage(refused.Error()), target: target}, nil
 	}
 	return outcome{}, err
+}
+
+func refusedBeforeBegin(err error, target *Target) (outcome, error) {
+	result, err := blockedOutcome(err, target)
+	result.refusesOneRelease = slices.Contains(reasonsAboutOneRelease, result.reason)
+	return result, err
 }

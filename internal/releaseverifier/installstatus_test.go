@@ -34,6 +34,7 @@ func TestInstalledReleaseIsResolvedFromTheStatusFirst(t *testing.T) {
 		"forbidden, configured":            {[]InstalledReleaseReader{forbidden}, "1.2.5", false, &InstalledRelease{Version: "1.2.5"}},
 		"forbidden":                        {[]InstalledReleaseReader{forbidden}, "", false, nil},
 		"forbidden after a status":         {[]InstalledReleaseReader{stubInstalledRelease{installed: applied, found: true}, forbidden}, "1.2.5", false, nil},
+		"status gone after it was read":    {[]InstalledReleaseReader{stubInstalledRelease{installed: applied, found: true}, stubInstalledRelease{}}, "1.2.5", false, nil},
 		"unreadable, configured":           {[]InstalledReleaseReader{stubInstalledRelease{err: errors.New("HTTP 500")}}, "1.2.5", false, nil},
 		"readable again after a failure":   {[]InstalledReleaseReader{stubInstalledRelease{err: errors.New("HTTP 500")}, stubInstalledRelease{installed: applied, found: true}}, "", false, &applied},
 		"no reader, configured":            {[]InstalledReleaseReader{nil}, "1.2.5", false, &InstalledRelease{Version: "1.2.5"}},

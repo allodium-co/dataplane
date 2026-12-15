@@ -32,6 +32,9 @@ func (v *Verifier) readInstall(ctx context.Context) Install {
 	case err != nil:
 		slog.Warn("release verifier could not read the installed release", "err", err)
 		return UnknownInstall()
+	case !found && v.status.everRead:
+		slog.Warn("release verifier no longer finds the installed release in the platform state")
+		return UnknownInstall()
 	case !found:
 		return v.configuredInstall(FreshInstall())
 	}

@@ -154,8 +154,12 @@ func TestUnclearInputsBlockWithoutWriting(t *testing.T) {
 			h.publish("1.0.0", 1)
 			h.api.edit(releasePath("1.0.0"), func(o map[string]any) { delete(child(o, "status"), "lastCheckedAt") })
 		}, ReasonReleaseStale, "1.0.0"},
-		{"version is not semantic", func(h *harness) { h.promote("latest", 1, appImage) }, ReasonVerificationFailed, "latest"},
-		{"version is not in the feed", func(h *harness) { h.publish("1.0.0", 1); h.promote("1.5.0", 5, appImage) }, string(releasetrust.ReasonNoRelease), "1.5.0"},
+		{"version is not semantic", func(h *harness) { h.promote("latest", 1, appImage); h.applier.cfg.ReleaseVersion = "latest" }, ReasonVerificationFailed, "latest"},
+		{"version is not in the feed", func(h *harness) {
+			h.reconfigure(releaseverifier.UpdatePolicyAuto, "1.5.0")
+			h.publish("1.0.0", 1)
+			h.promote("1.5.0", 5, appImage)
+		}, string(releasetrust.ReasonNoRelease), "1.5.0"},
 		{"digest differs from the feed", func(h *harness) { h.publish("1.0.0", 1); h.promote("1.0.0", 1, otherDigest) }, ReasonDigestMismatch, otherDigest},
 		{"feed unreachable", func(h *harness) { h.publish("1.0.0", 1); h.feed.unreachable = true }, string(releasetrust.ReasonRepositoryUnavailable), "connection refused"},
 		{"release held", func(h *harness) { h.feed.writeHold(release.Digest(h.publish("1.0.0", 1))) }, string(releasetrust.ReasonHeld), ""},
@@ -323,7 +327,7 @@ func TestMigrationBaseMustBeAppliedFirst(t *testing.T) {
 	})
 	t.Run("nothing applied", func(t *testing.T) {
 		t.Parallel()
-		h := newHarness(t)
+		h := newHarness(t, installing("2.0.0"))
 		h.publish("2.0.0", 3, fromVersion)
 		h.wantApplied("2.0.0")
 	})
@@ -482,6 +486,8 @@ func TestRefusedOperationGivesWayToANewerRelease(t *testing.T) {
 		t.Fatal("the operation was dropped without a replacement")
 	}
 	h.publish("1.0.1", 2)
+	h.wantBlocked(string(releasetrust.ReasonRevoked))
+	h.reconfigure(releaseverifier.UpdatePolicyAuto, "1.0.1")
 	h.wantApplied("1.0.1")
 }
 
@@ -522,7 +528,10 @@ func TestFailedReleaseWaitsForAChange(t *testing.T) {
 			})
 		}, "1.0.0"},
 		{"changed facts", func(h *harness) { h.writeFacts("two.example.com", "1") }, "1.0.0"},
-		{"newer release", func(h *harness) { h.publish("1.0.1", 2) }, "1.0.1"},
+		{"newer release", func(h *harness) {
+			h.publish("1.0.1", 2)
+			h.reconfigure(releaseverifier.UpdatePolicyAuto, "1.0.1")
+		}, "1.0.1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -399,6 +399,7 @@ func newApplierHarnessOnRoot(t *testing.T, mode releasetrust.LogProofMode, confi
 		PinnedRoot:       h.repo.pinnedRoot,
 		Channel:          release.ChannelStable,
 		Policy:           releaseverifier.UpdatePolicyAuto,
+		ReleaseVersion:   "1.0.0",
 		Namespace:        h.updaterNS,
 		Render:           releaseverifier.RenderOptions{NamespaceMap: h.namespaceMap()},
 		Holder:           applierHolder,
@@ -669,6 +670,23 @@ func (h *applierHarness) offer(version string, sequence int64, changes ...func(*
 		h.t.Fatalf("the verifier did not promote %s: %+v", version, rel.Status)
 	}
 	return digest
+}
+
+func (h *applierHarness) hold(digest release.Digest) {
+	h.t.Helper()
+	raw, err := releasetrust.SignHold(releasetrust.Hold{
+		Schema:   release.CurrentSchemaVersion,
+		Digest:   digest,
+		Reason:   "halt rollout",
+		IssuedAt: h.repo.now.Add(-time.Minute).Format(time.RFC3339),
+		Expires:  h.repo.now.Add(24 * time.Hour).Format(time.RFC3339),
+	}, h.repo.targetKeys[0].signer)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.feed.mu.Lock()
+	defer h.feed.mu.Unlock()
+	h.repo.placeListedHold(digest, raw)
 }
 
 func (h *applierHarness) updaterPath(resource, name string) string {

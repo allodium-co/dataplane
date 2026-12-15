@@ -43,16 +43,17 @@ func newCLIHarness(t *testing.T) (*harness, map[string]string) {
 	h.cfg.PinnedRoot = h.feed.pinnedRoot
 	dir := t.TempDir()
 	return h, map[string]string{
-		"VERIFIER_PINNED_ROOT":    writeTestFile(t, filepath.Join(dir, "pinned.json"), h.feed.pinnedRoot),
-		"VERIFIER_K8S_TOKEN_FILE": writeTestFile(t, filepath.Join(dir, "token"), []byte("updater-token")),
-		"VERIFIER_K8S_CA_FILE":    writeTestFile(t, filepath.Join(dir, "ca.crt"), testCACertificate(t)),
-		"VERIFIER_NAMESPACE":      updaterNamespace,
-		"VERIFIER_NAMESPACE_MAP":  "issuer=tenant-issuer,storage=tenant-storage,compute=" + computeNamespace,
-		"VERIFIER_UPDATE_POLICY":  "auto",
-		"VERIFIER_K8S_API_SERVER": h.api.srv.URL,
-		"APPLIER_POD_NAME":        "applier-0",
-		"APPLIER_METRICS_ADDR":    "127.0.0.1:0",
-		"FEED_DIR":                dir,
+		"VERIFIER_PINNED_ROOT":     writeTestFile(t, filepath.Join(dir, "pinned.json"), h.feed.pinnedRoot),
+		"VERIFIER_K8S_TOKEN_FILE":  writeTestFile(t, filepath.Join(dir, "token"), []byte("updater-token")),
+		"VERIFIER_K8S_CA_FILE":     writeTestFile(t, filepath.Join(dir, "ca.crt"), testCACertificate(t)),
+		"VERIFIER_NAMESPACE":       updaterNamespace,
+		"VERIFIER_NAMESPACE_MAP":   "issuer=tenant-issuer,storage=tenant-storage,compute=" + computeNamespace,
+		"VERIFIER_UPDATE_POLICY":   "auto",
+		"VERIFIER_RELEASE_VERSION": "1.0.0",
+		"VERIFIER_K8S_API_SERVER":  h.api.srv.URL,
+		"APPLIER_POD_NAME":         "applier-0",
+		"APPLIER_METRICS_ADDR":     "127.0.0.1:0",
+		"FEED_DIR":                 dir,
 	}
 }
 
