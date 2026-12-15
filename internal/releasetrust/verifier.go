@@ -70,6 +70,7 @@ type Result struct {
 	Refusals    []CandidateRefusal
 	Revocations release.RevocationList
 	RootVersion int64
+	SigsumMode  LogProofMode
 	Warnings    []Warning
 	State       State
 }
@@ -185,7 +186,9 @@ func verifyPlan(
 	if err != nil {
 		return Result{}, err
 	}
-	return buildResult(verified, refusals, tc.revocations, tc.root.Signed.Version, tc.store, vreq.state, plan.installedRevoked), nil
+	res := buildResult(verified, refusals, tc.revocations, tc.root.Signed.Version, tc.store, vreq.state, plan.installedRevoked)
+	res.SigsumMode = tc.sigsum.rootMode
+	return res, nil
 }
 
 func verifySelectedCandidates(
@@ -527,6 +530,7 @@ func resolveSigsum(
 		if err != nil {
 			return resolvedSigsum{}, refuse(ReasonBrokenRootChain, "invalid root sigsum policy", err)
 		}
+		rs.rootMode = rs.mode
 		return rs, nil
 	}
 	if fallback == nil {

@@ -395,6 +395,25 @@ func (g *U2PolicyGate) evaluateAutomatic(
 	return decision
 }
 
+type InstalledRelease struct {
+	Version  string
+	Sequence int64
+	Digest   release.Digest
+}
+
+func ReleaseNeedsApproval(policy UpdatePolicy, _ *InstalledRelease, candidate release.Manifest) bool {
+	switch policy {
+	case UpdatePolicyManual, UpdatePolicySecurityAuto, UpdatePolicyAuto:
+		return hasIrreversibleMigration(candidate.Migrations)
+	default:
+		return true
+	}
+}
+
+func EvaluateRequirements(req release.Requirements, running Config) RequirementsStatus {
+	return evaluateRequirements(req, running)
+}
+
 func policyNeedsApproval(policy UpdatePolicy, effKind release.Kind, hasIrreversible bool) (bool, bool) {
 	switch policy {
 	case UpdatePolicyApprove:
@@ -499,10 +518,10 @@ func (g *U2PolicyGate) isCosigned(lookup approvalLookup, digest release.Digest, 
 	if lookup.loadErr {
 		return false
 	}
-	return hasValidCosignature(lookup.approvals, digest, sequence, g.cosignKeys)
+	return HasValidCosignature(lookup.approvals, digest, sequence, g.cosignKeys)
 }
 
-func hasValidCosignature(approvals []ReleaseApproval, digest release.Digest, sequence int64, keys []crypto.PublicKey) bool {
+func HasValidCosignature(approvals []ReleaseApproval, digest release.Digest, sequence int64, keys []crypto.PublicKey) bool {
 	if digest == "" {
 		return false
 	}

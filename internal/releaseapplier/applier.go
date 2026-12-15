@@ -1,0 +1,443 @@
+package releaseapplier
+
+import (
+	"cmp"
+	"context"
+	"crypto"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/installconfig"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
+	"github.com/allodium-co/dataplane/internal/releaseverifier"
+)
+
+const (
+	DefaultInterval      = 30 * time.Second
+	DefaultReleaseMaxAge = 30 * time.Minute
+
+	defaultStepPollInterval  = 2 * time.Second
+	defaultLockRenewInterval = 20 * time.Second
+	lockTTL                  = 2 * time.Minute
+	lockReleaseTimeout       = 5 * time.Second
+	driftInterval            = 5 * time.Minute
+)
+
+type Config struct {
+	PinnedRoot            []byte
+	MinSequence           int64
+	Channel               release.Channel
+	Policy                releaseverifier.UpdatePolicy
+	ReleaseVersion        string
+	Namespace             string
+	InstallConfigName     string
+	Render                releaseverifier.RenderOptions
+	Holder                string
+	Interval              time.Duration
+	ReleaseMaxAge         time.Duration
+	StepPollInterval      time.Duration
+	LockRenewInterval     time.Duration
+	AllowUnenforcedSigsum bool
+	CosignPublicKeys      []crypto.PublicKey
+	Now                   func() time.Time
+}
+
+type FactsReader interface {
+	ReadFacts(ctx context.Context) (installconfig.Facts, error)
+}
+
+type ReleaseLister interface {
+	List(ctx context.Context) ([]releaseverifier.Release, error)
+}
+
+type AllowListReader interface {
+	Get(ctx context.Context) (releaseverifier.ImageAllowListSpec, bool, error)
+}
+
+type Dependencies struct {
+	Repo      releasetrust.Repository
+	Charts    releaseverifier.ChartSource
+	State     StateStore
+	Facts     FactsReader
+	Releases  ReleaseLister
+	Approvals releaseverifier.ReleaseApprovalReader
+	AllowList AllowListReader
+	Cluster   Cluster
+}
+
+type Applier struct {
+	cfg                Config
+	deps               Dependencies
+	pinned             string
+	platformNamespaces []string
+	ready              atomic.Bool
+
+	trusted          releasetrust.State
+	rendered         renderedRelease
+	driftAttemptedAt time.Time
+}
+
+func NewApplier(cfg Config, deps Dependencies) (*Applier, error) {
+	cfg = withDefaults(cfg)
+	if err := validateIdentity(cfg); err != nil {
+		return nil, err
+	}
+	if err := validateTrust(cfg, deps); err != nil {
+		return nil, err
+	}
+	return &Applier{
+		cfg:                cfg,
+		deps:               deps,
+		pinned:             string(release.DigestBytes(cfg.PinnedRoot)),
+		platformNamespaces: platformNamespaces(cfg.Render.NamespaceMap),
+	}, nil
+}
+
+func platformNamespaces(byRole map[string]string) []string {
+	var out []string
+	for _, namespace := range slices.Sorted(maps.Values(byRole)) {
+		out = append(out, strings.TrimSpace(namespace))
+	}
+	return out
+}
+
+func withDefaults(cfg Config) Config {
+	cfg.Namespace = strings.TrimSpace(cfg.Namespace)
+	cfg.ReleaseVersion = strings.TrimSpace(cfg.ReleaseVersion)
+	cfg.InstallConfigName = cmp.Or(strings.TrimSpace(cfg.InstallConfigName), installconfig.ConfigMapName)
+	cfg.Interval = cmp.Or(cfg.Interval, DefaultInterval)
+	cfg.ReleaseMaxAge = cmp.Or(cfg.ReleaseMaxAge, DefaultReleaseMaxAge)
+	cfg.StepPollInterval = cmp.Or(cfg.StepPollInterval, defaultStepPollInterval)
+	cfg.LockRenewInterval = cmp.Or(cfg.LockRenewInterval, defaultLockRenewInterval)
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return cfg
+}
+
+func validateIdentity(cfg Config) error {
+	if cfg.Namespace == "" {
+		return errors.New("updater namespace is required")
+	}
+	if cfg.Holder == "" {
+		return errors.New("lock holder identity is required")
+	}
+	if min(cfg.Interval, cfg.ReleaseMaxAge, cfg.StepPollInterval, cfg.LockRenewInterval) <= 0 {
+		return errors.New("intervals and the release max age must be positive")
+	}
+	if cfg.LockRenewInterval >= lockTTL {
+		return fmt.Errorf("lock renew interval must be below %s", lockTTL)
+	}
+	if err := releaseverifier.ValidateNamespaceMap(cfg.Render.NamespaceMap); err != nil {
+		return err
+	}
+	return releaseverifier.ValidateNamespaceMapExcludesUpdater(cfg.Render.NamespaceMap, cfg.Namespace)
+}
+
+func validateTrust(cfg Config, deps Dependencies) error {
+	if deps.Repo == nil || deps.Charts == nil {
+		return errors.New("release feed repository and chart source are required")
+	}
+	if len(cfg.PinnedRoot) == 0 {
+		return errors.New("pinned root metadata is required")
+	}
+	if !cfg.Channel.Valid() {
+		return fmt.Errorf("%w: %q", release.ErrUnknownChannel, cfg.Channel)
+	}
+	if _, err := releaseverifier.ParseUpdatePolicy(string(cfg.Policy)); err != nil {
+		return err
+	}
+	if cfg.ReleaseVersion == "" {
+		return nil
+	}
+	if _, err := releasetrust.ParseSemVer(cfg.ReleaseVersion); err != nil {
+		return fmt.Errorf("release version: %w", err)
+	}
+	return nil
+}
+
+func (a *Applier) Ready() bool {
+	return a.ready.Load()
+}
+
+func (a *Applier) Run(ctx context.Context) error {
+	ticker := time.NewTicker(a.cfg.Interval)
+	defer ticker.Stop()
+	for {
+		if _, err := a.Tick(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("release applier reconcile failed", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			a.ReleaseLock(context.WithoutCancel(ctx))
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *Applier) ReleaseLock(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, lockReleaseTimeout)
+	defer cancel()
+	state, found, err := a.deps.State.Get(ctx)
+	if err != nil || !found || state.Status.Lock == nil || state.Status.Lock.Holder != a.cfg.Holder {
+		return
+	}
+	state.Status.Lock = nil
+	if _, err := a.deps.State.ReplaceStatus(ctx, state); err != nil {
+		slog.Warn("release applier lock was not released", "err", err)
+	}
+}
+
+func (a *Applier) Tick(ctx context.Context) (PlatformState, error) {
+	s, locked, err := a.openSession(ctx)
+	if err != nil {
+		return PlatformState{}, err
+	}
+	if locked {
+		err = s.reconcileAndSettle(ctx)
+	}
+	if err == nil {
+		a.ready.Store(true)
+	}
+	return s.state, err
+}
+
+func (s *session) reconcileAndSettle(ctx context.Context) error {
+	result, err := s.reconcile(ctx)
+	if err != nil {
+		return err
+	}
+	status := &s.state.Status
+	status.Phase = result.phase
+	status.Reason = result.reason
+	status.Message = result.message
+	status.Target = result.target
+	return s.persistIfChanged(ctx)
+}
+
+func (s *session) reconcile(ctx context.Context) (outcome, error) {
+	if err := s.loadFacts(ctx); err != nil {
+		return blockedOutcome(err, nil)
+	}
+	releases, err := s.deps.Releases.List(ctx)
+	if err != nil {
+		return outcome{}, err
+	}
+	filter := s.releaseFilter()
+	sel := filter.choose(releases)
+	if resumed, ok := s.resumableOperation(); ok {
+		return s.resume(ctx, resumed, sel)
+	}
+	next, found, refusal := s.chooseWork(sel)
+	if s.alreadyFailed(next) {
+		return s.failedOutcome(), nil
+	}
+	if !found && refusal == nil {
+		return s.idle(ctx, filter), nil
+	}
+	return s.attempt(ctx, next, refusal)
+}
+
+func (s *session) attempt(ctx context.Context, next work, refusal error) (outcome, error) {
+	result, err := s.executeUnlessRefused(ctx, next, refusal)
+	if err != nil || result.phase != PhaseBlocked || next.trigger != TriggerRelease {
+		return result, err
+	}
+	return s.applyFactsBehind(ctx, result)
+}
+
+func (s *session) executeUnlessRefused(ctx context.Context, next work, refusal error) (outcome, error) {
+	if refusal != nil {
+		return blockedOutcome(refusal, next.target())
+	}
+	return s.execute(ctx, next)
+}
+
+func (s *session) applyFactsBehind(ctx context.Context, blockedRelease outcome) (outcome, error) {
+	facts, needed := s.factsWork()
+	if _, partial := s.partlyAppliedRelease(); partial || !needed {
+		return blockedRelease, nil
+	}
+	if s.alreadyFailed(facts) {
+		return s.failedOutcome(), nil
+	}
+	result, err := s.execute(ctx, facts)
+	if err != nil || result.phase != PhaseIdle {
+		return result, err
+	}
+	return blockedRelease, nil
+}
+
+func (s *session) loadFacts(ctx context.Context) error {
+	facts, err := s.deps.Facts.ReadFacts(ctx)
+	if errors.Is(err, installconfig.ErrMissingInstallConfig) || errors.Is(err, installconfig.ErrInvalidInstallConfig) {
+		return blocked(ReasonInstallConfigInvalid, "%v", err)
+	}
+	if err != nil {
+		return err
+	}
+	if !facts.HandoffReady {
+		return blocked(ReasonHandoffNotReady, "install-config does not carry %s=%s", installconfig.HandoffReadyKey, installconfig.HandoffReadyValue)
+	}
+	s.facts = facts
+	return nil
+}
+
+func (s *session) releaseFilter() releaseFilter {
+	return releaseFilter{
+		channel:        s.cfg.Channel,
+		policy:         s.cfg.Policy,
+		releaseVersion: s.cfg.ReleaseVersion,
+		maxAge:         s.cfg.ReleaseMaxAge,
+		now:            s.cfg.Now(),
+	}
+}
+
+func (s *session) idle(ctx context.Context, filter releaseFilter) outcome {
+	s.reportDrift(ctx)
+	applied := s.state.Status.Applied
+	result := outcome{phase: PhaseIdle, message: filter.idleMessage(applied)}
+	if applied != nil {
+		result.target = &Target{Version: applied.Version, Digest: applied.Digest}
+	}
+	return result
+}
+
+func (s *session) failedOutcome() outcome {
+	failure := s.state.Status.Failure
+	return outcome{
+		phase:   PhaseFailed,
+		reason:  failure.Reason,
+		message: failure.Message,
+		target:  &Target{Version: failure.Version, Digest: failure.Digest},
+	}
+}
+
+func (s *session) resume(ctx context.Context, unfinished work, sel selection) (outcome, error) {
+	result, err := s.execute(ctx, unfinished)
+	if err != nil || result.phase != PhaseBlocked || result.reason == string(releasetrust.ReasonRepositoryUnavailable) {
+		return result, err
+	}
+	newer, found := sel.newerThan(unfinished.sequence)
+	if !found {
+		return result, nil
+	}
+	return s.execute(ctx, newer)
+}
+
+func (s *session) execute(ctx context.Context, w work) (outcome, error) {
+	plan, err := s.prepare(ctx, w)
+	if err != nil {
+		return blockedOutcome(err, w.target())
+	}
+	if err := s.begin(ctx, w, plan); err != nil {
+		return outcome{}, err
+	}
+	err = s.runSteps(ctx, plan)
+	var failure *stepError
+	if errors.As(err, &failure) {
+		s.recordFailure(failure)
+		return s.failedOutcome(), nil
+	}
+	if err != nil {
+		return blockedOutcome(err, w.target())
+	}
+	return outcome{phase: PhaseIdle, target: w.target()}, s.complete(ctx, plan)
+}
+
+func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
+	verified, err := s.verify(ctx, w)
+	if err != nil {
+		return plannedRelease{}, err
+	}
+	if err := s.checkApproval(ctx, w, verified); err != nil {
+		return plannedRelease{}, err
+	}
+	if err := s.checkRequirements(verified.manifest); err != nil {
+		return plannedRelease{}, err
+	}
+	objects, err := s.render(ctx, verified.manifest)
+	if err != nil {
+		return plannedRelease{}, err
+	}
+	plan := plannedRelease{verifiedRelease: verified, objects: objects}
+	return plan, s.preflight(ctx, plan)
+}
+
+func (s *session) begin(ctx context.Context, w work, plan plannedRelease) error {
+	status := &s.state.Status
+	if !w.resume {
+		status.Operation = &Operation{
+			ID:              rand.Text(),
+			Trigger:         w.trigger,
+			Version:         plan.manifest.Version,
+			Sequence:        plan.manifest.Sequence,
+			Digest:          plan.digest,
+			Channel:         string(plan.manifest.Channel),
+			RootFingerprint: s.pinned,
+			ConfigHash:      s.facts.Hash,
+			StartedAt:       formatTime(s.cfg.Now()),
+		}
+		status.Failure = nil
+	}
+	status.Inventory = unionInventory(status.Inventory, inventoryOf(plan.objects))
+	status.Phase = PhaseApplying
+	status.Reason = ""
+	status.Message = ""
+	status.Target = w.target()
+	return s.persist(ctx)
+}
+
+func (s *session) recordFailure(cause *stepError) {
+	op := s.state.Status.Operation
+	s.state.Status.Failure = &Failure{
+		Version:    op.Version,
+		Digest:     op.Digest,
+		ConfigHash: op.ConfigHash,
+		Step:       op.StepName,
+		Reason:     cause.reason,
+		Message:    truncateMessage(cause.message),
+		FailedAt:   formatTime(s.cfg.Now()),
+		RetryToken: s.retryToken(),
+	}
+}
+
+func (s *session) complete(ctx context.Context, plan plannedRelease) error {
+	status := &s.state.Status
+	op := status.Operation
+	if status.Applied != nil && status.Applied.Digest != op.Digest {
+		status.PreviousApplied = status.Applied
+	}
+	status.Applied = &AppliedRelease{
+		Version:         op.Version,
+		Sequence:        op.Sequence,
+		Digest:          op.Digest,
+		Channel:         op.Channel,
+		RootFingerprint: s.pinned,
+		ConfigHash:      op.ConfigHash,
+		AppliedAt:       formatTime(s.cfg.Now()),
+	}
+	status.Floors = raiseFloor(status.Floors, Floor{
+		RootFingerprint:       s.pinned,
+		ActiveRootFingerprint: plan.activeRoot,
+		Sequence:              op.Sequence,
+		Digest:                op.Digest,
+	})
+	status.Inventory = inventoryOf(plan.objects)
+	status.Operation = nil
+	status.Failure = nil
+	status.Phase = PhaseIdle
+	status.Target = &Target{Version: op.Version, Digest: op.Digest}
+	s.rendered = renderedRelease{digest: op.Digest, configHash: op.ConfigHash, objects: plan.objects}
+	s.driftAttemptedAt = time.Time{}
+	return s.persist(ctx)
+}

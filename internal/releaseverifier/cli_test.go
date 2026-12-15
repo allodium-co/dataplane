@@ -446,10 +446,10 @@ func TestCLI_ConfigErrorHelpers(t *testing.T) {
 	if err != nil || parsedMap["issuer"] != "tenant-i" || parsedMap["storage"] != "tenant-s" || parsedMap["compute"] != "tenant-c" {
 		t.Errorf("parseNamespaceMap trimmed = (%v, %v)", parsedMap, err)
 	}
-	if err := validateNamespaceMapExcludesUpdater(parsedMap, ""); err != nil {
-		t.Errorf("validateNamespaceMapExcludesUpdater empty updater = %v, want nil", err)
+	if err := ValidateNamespaceMapExcludesUpdater(parsedMap, ""); err != nil {
+		t.Errorf("ValidateNamespaceMapExcludesUpdater empty updater = %v, want nil", err)
 	}
-	if err := validateNamespaceMapExcludesUpdater(parsedMap, "tenant-s"); err == nil {
+	if err := ValidateNamespaceMapExcludesUpdater(parsedMap, "tenant-s"); err == nil {
 		t.Error("expected error when role maps to updater namespace")
 	}
 	if _, _, err := loadValuesFile("/nonexistent/values.yaml"); err == nil {

@@ -2,6 +2,7 @@ package releaseverifier
 
 import (
 	"context"
+	"crypto"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -62,7 +63,7 @@ func RunCLIWithIO(ctx context.Context, args []string, getenv func(string) string
 }
 
 func printCLIUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: release-verifier <run|status|verify|render|diff|approve> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: release-verifier <run|apply|status|verify|render|diff|approve> [flags]")
 }
 
 type feedFlags struct {
@@ -123,6 +124,58 @@ func (f *k8sFlags) bind(fs *flag.FlagSet, getenv func(string) string) {
 	fs.StringVar(&f.tokenFile, "k8s-token-file", getenv("VERIFIER_K8S_TOKEN_FILE"), "Kubernetes API bearer token path")
 	fs.StringVar(&f.kubeconfig, "kubeconfig", getenv("KUBECONFIG"), "path to kubeconfig file")
 	fs.StringVar(&f.context, "context", "", "kubeconfig context name")
+}
+
+type CommonFlags struct {
+	feed   feedFlags
+	chart  chartFlags
+	render renderFlags
+	k8s    k8sFlags
+}
+
+type CommonInputs struct {
+	Repo        releasetrust.Repository
+	PinnedRoot  []byte
+	MinSequence int64
+	Channel     release.Channel
+	Render      RenderOptions
+	Charts      ChartSource
+	Client      *k8sclient.Client
+}
+
+func (f *CommonFlags) Bind(fs *flag.FlagSet, getenv func(string) string) {
+	f.feed.bind(fs, getenv)
+	f.chart.bind(fs, getenv)
+	f.render.bind(fs, getenv)
+	f.k8s.bind(fs, getenv)
+}
+
+func (f *CommonFlags) Open(updaterNamespace string) (CommonInputs, error) {
+	repo, cfg, err := loadFeedConfig(f.feed)
+	if err != nil {
+		return CommonInputs{}, err
+	}
+	renderOpts, err := buildDaemonRenderOptions(f.render, updaterNamespace)
+	if err != nil {
+		return CommonInputs{}, err
+	}
+	charts, err := openChartSource(f.chart, repo)
+	if err != nil {
+		return CommonInputs{}, err
+	}
+	client, err := buildK8sClient(f.k8s)
+	if err != nil {
+		return CommonInputs{}, err
+	}
+	return CommonInputs{
+		Repo:        repo,
+		PinnedRoot:  cfg.PinnedRoot,
+		MinSequence: cfg.MinSequence,
+		Channel:     cfg.Channel,
+		Render:      renderOpts,
+		Charts:      charts,
+		Client:      client,
+	}, nil
 }
 
 type gateFlags struct {
@@ -370,6 +423,14 @@ func loadOptionalCosignKeysFile(path string) ([]string, error) {
 		return nil, fmt.Errorf("read cosign public keys file: %w", err)
 	}
 	return []string{string(raw)}, nil
+}
+
+func LoadCosignPublicKeys(path string) ([]crypto.PublicKey, error) {
+	pems, err := loadOptionalCosignKeysFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCosignPublicKeysPEM(pems)
 }
 
 func parseDaemonPolicyFlags(rawPolicy, rawExtra string) (UpdatePolicy, []string, error) {
@@ -1042,13 +1103,13 @@ func buildDaemonRenderOptions(f renderFlags, updaterNamespace string) (RenderOpt
 	if err != nil {
 		return RenderOptions{}, err
 	}
-	if err := validateNamespaceMapExcludesUpdater(renderOpts.NamespaceMap, updaterNamespace); err != nil {
+	if err := ValidateNamespaceMapExcludesUpdater(renderOpts.NamespaceMap, updaterNamespace); err != nil {
 		return RenderOptions{}, err
 	}
 	return renderOpts, nil
 }
 
-func validateNamespaceMapExcludesUpdater(nsMap map[string]string, updaterNamespace string) error {
+func ValidateNamespaceMapExcludesUpdater(nsMap map[string]string, updaterNamespace string) error {
 	updaterNS := strings.TrimSpace(updaterNamespace)
 	if updaterNS == "" {
 		return nil
@@ -1229,7 +1290,23 @@ func k8sClientFromRESTConfig(rc *rest.Config) (*k8sclient.Client, error) {
 	return k8sclient.NewWithBaseURL(strings.TrimSuffix(base.String(), "/"), "", httpClient), nil
 }
 
+func StartHealthServer(ctx context.Context, addr string, ready func() bool) (func(), error) {
+	probes := NewHTTPHandler(nil, ready)
+	mux := http.NewServeMux()
+	mux.Handle("/healthz", probes)
+	mux.Handle("/readyz", probes)
+	srv, err := startHTTPServer(ctx, addr, mux)
+	if err != nil {
+		return nil, err
+	}
+	return func() { shutdownHTTPServer(srv) }, nil
+}
+
 func startMetricsServer(ctx context.Context, addr string, m *Metrics, ready func() bool) (*http.Server, error) {
+	return startHTTPServer(ctx, addr, NewHTTPHandler(m, ready))
+}
+
+func startHTTPServer(ctx context.Context, addr string, handler http.Handler) (*http.Server, error) {
 	if addr == "" {
 		return nil, nil
 	}
@@ -1239,7 +1316,7 @@ func startMetricsServer(ctx context.Context, addr string, m *Metrics, ready func
 		return nil, fmt.Errorf("listen metrics %s: %w", addr, err)
 	}
 	srv := &http.Server{
-		Handler:           NewHTTPHandler(m, ready),
+		Handler:           handler,
 		ReadHeaderTimeout: httpHeaderTimeout,
 	}
 	go func() {

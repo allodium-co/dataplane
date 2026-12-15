@@ -1,7 +1,9 @@
-# release-verifier image — the data plane's read-only release verifier: one
-# static binary that verifies signed TUF release metadata, writes the verified
-# ImageAllowList resource, scans platform namespaces for image drift,
-# and exposes /metrics, /healthz and /readyz on :9090.
+# release-verifier image — the data plane's updater: one static binary run as
+# two processes under separate ServiceAccounts. `run`, the verifier, verifies
+# signed TUF release metadata, writes the verified ImageAllowList resource and
+# scans platform namespaces for image drift; it changes no workload. `apply`,
+# the applier, verifies a promoted release again and installs it. Both expose
+# /healthz and /readyz on :9090, and the verifier /metrics.
 #
 # Runs as uid/gid 65532 with a read-only root filesystem: the binary writes
 # nothing to disk. The runtime base has no shell or package manager, only CA
@@ -10,7 +12,7 @@
 # Build from the repository root:
 #   podman build -f images/release-verifier/Dockerfile -t allodium-release-verifier .
 #
-# Only the verifier's own packages and the shared Kubernetes client helper are
+# Only the updater's own packages and the shared Kubernetes client helper are
 # copied in, so the build fails if it starts importing any agent, executor,
 # issuer, or query-log package.
 #
@@ -24,6 +26,7 @@ COPY go.mod go.sum ./
 COPY cmd/release-verifier ./cmd/release-verifier
 COPY internal/installconfig ./internal/installconfig
 COPY internal/k8sclient ./internal/k8sclient
+COPY internal/releaseapplier ./internal/releaseapplier
 COPY internal/releasetrust ./internal/releasetrust
 COPY internal/releaseverifier ./internal/releaseverifier
 RUN --mount=type=cache,target=/go/pkg/mod \
