@@ -378,6 +378,7 @@ func comparePodSummaries(a, b PodSummary) int {
 type verifiedReleasePromotion struct {
 	manifest        release.Manifest
 	digest          release.Digest
+	rendered        []RenderedObject
 	firstVerifiedAt time.Time
 	now             time.Time
 	decision        PolicyGateDecision
@@ -476,7 +477,11 @@ func (v *Verifier) mergeVerifiedAllowDigests(
 	if !decision.Satisfied() {
 		return nil
 	}
-	return MergeManifestDigests(allow, verified.manifest, v.cfg.Render.NamespaceMap)
+	if err := MergeManifestDigests(allow, verified.manifest, v.cfg.Render.NamespaceMap); err != nil {
+		return err
+	}
+	mergeRenderedPodDigests(allow, verified.rendered, verified.manifest)
+	return nil
 }
 
 func (v *Verifier) resolvePromotionDecision(ctx context.Context, verified verifiedReleasePromotion) PolicyGateDecision {

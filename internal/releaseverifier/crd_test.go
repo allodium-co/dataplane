@@ -136,8 +136,8 @@ func TestReleaseCRDByteIdenticalAndMetadata(t *testing.T) {
 	if doc.Metadata.Annotations["helm.sh/resource-policy"] != "keep" {
 		t.Errorf("helm.sh/resource-policy = %q, want keep", doc.Metadata.Annotations["helm.sh/resource-policy"])
 	}
-	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "3" {
-		t.Errorf("schema-revision = %q, want 3", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
+	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "4" {
+		t.Errorf("schema-revision = %q, want 4", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
 	}
 	if doc.Spec.Group != APIGroup || doc.Spec.Scope != "Namespaced" {
 		t.Errorf("group/scope = %s/%s, want %s/Namespaced", doc.Spec.Group, doc.Spec.Scope, APIGroup)
@@ -441,6 +441,7 @@ func TestReleaseCRDSchemaMatchesGoTypes(t *testing.T) {
 	wantPaths := []string{
 		".spec",
 		".status",
+		".status.conditions[]",
 		".status.warnings[]",
 		".status.hold",
 		".status.checks[]",
@@ -468,6 +469,10 @@ func TestReleaseCRDSchemaMatchesGoTypes(t *testing.T) {
 		string(PhaseRefused),
 		string(PhaseStale),
 		string(PhaseBlocked),
+	})
+	assertEnum(t, ".status.conditions[].status", statusSchema.Properties["conditions"].Items.Properties["status"].Enum, []string{
+		string(ConditionTrue),
+		string(ConditionFalse),
 	})
 	assertEnum(t, ".status.checks[].status", statusSchema.Properties["checks"].Items.Properties["status"].Enum, []string{
 		string(CheckPassed),

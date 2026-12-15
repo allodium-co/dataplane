@@ -70,6 +70,7 @@ type Verifier struct {
 	ready         atomic.Bool
 	state         releasetrust.State
 	firstVerified map[release.Digest]time.Time
+	polls         pollHistory
 }
 
 func NewVerifier(
@@ -265,10 +266,7 @@ func (v *Verifier) Run(ctx context.Context) error {
 	}
 }
 
-func (v *Verifier) PollOnce(ctx context.Context) (Release, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-
+func (v *Verifier) poll(ctx context.Context) (Release, error) {
 	if err := v.seedStateOnce(ctx); err != nil {
 		return Release{}, err
 	}
@@ -277,6 +275,7 @@ func (v *Verifier) PollOnce(ctx context.Context) (Release, error) {
 		return Release{}, err
 	}
 	if v.repo == nil {
+		v.clearFeedStatus(ctx)
 		return currentRel, nil
 	}
 	res, err := releasetrust.Verify(ctx, v.repo, v.buildTrustRequest())
@@ -430,7 +429,7 @@ func classifyRefusalError(err error) (releasetrust.Reason, bool, *HoldInfo) {
 func (v *Verifier) handleRefusal(ctx context.Context, verifyErr error) (Release, error) {
 	now := v.cfg.Now().UTC()
 	reason, stale, holdInfo := classifyRefusalError(verifyErr)
-	rel := v.buildRefusedRelease(reason, stale, verifyErr.Error(), holdInfo, now)
+	rel := v.withCompletedPoll(ctx, v.buildRefusedRelease(reason, stale, verifyErr.Error(), holdInfo, now), now)
 
 	saved, err := v.saveRelease(ctx, rel)
 	if err != nil {
@@ -671,6 +670,7 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	promo := verifiedReleasePromotion{
 		manifest:        cand.Manifest,
 		digest:          cand.Digest,
+		rendered:        rendered,
 		firstVerifiedAt: firstVerifiedAt,
 		now:             now,
 		decision:        decision,
@@ -958,7 +958,7 @@ func (v *Verifier) diffIfNeeded(ctx context.Context, version string, rendered []
 	if v.cluster == nil || len(rendered) == 0 {
 		return nil, nil, nil
 	}
-	diff, err := DiffObjects(ctx, v.cluster, rendered, v.cfg.Diff)
+	diff, err := DiffObjects(ctx, v.cluster, rendered, v.diffOptionsFor(version))
 	if err != nil {
 		return nil, nil, err
 	}

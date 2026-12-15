@@ -380,7 +380,7 @@ func TestCLI_DaemonInstallConfigDefaultAndFailClosed(t *testing.T) {
 
 	var mu sync.Mutex
 	serveInstallConfig := false
-	createdReleases := 0
+	var createdReleases []string
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -389,7 +389,9 @@ func TestCLI_DaemonInstallConfigDefaultAndFailClosed(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
 		case r.Method == http.MethodPost && r.URL.Path == "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases":
-			createdReleases++
+			var created Release
+			_ = json.NewDecoder(r.Body).Decode(&created)
+			createdReleases = append(createdReleases, created.Metadata.Name)
 			w.WriteHeader(http.StatusCreated)
 		case (r.Method == http.MethodPatch || r.Method == http.MethodPut) && strings.HasSuffix(r.URL.Path, "/status"):
 			w.WriteHeader(http.StatusOK)
@@ -440,11 +442,11 @@ func TestCLI_DaemonInstallConfigDefaultAndFailClosed(t *testing.T) {
 		t.Fatalf("run missing install-config code=%d out=%q err=%q, want fail-closed exit 1", code, out.String(), errBuf.String())
 	}
 	mu.Lock()
-	gotCreated := createdReleases
+	gotCreated := slices.Clone(createdReleases)
 	serveInstallConfig = true
 	mu.Unlock()
-	if gotCreated != 0 {
-		t.Fatalf("expected 0 Release CRs created when install-config is missing, got %d", gotCreated)
+	if !slices.Equal(gotCreated, []string{"feed-stable"}) {
+		t.Fatalf("Release CRs created when install-config is missing = %v, want only the failed poll on feed-stable", gotCreated)
 	}
 
 	out.Reset()
