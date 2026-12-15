@@ -28,6 +28,7 @@ const (
 	defaultLockRenewInterval = 20 * time.Second
 	lockTTL                  = 2 * time.Minute
 	lockReleaseTimeout       = 5 * time.Second
+	lockReleaseAttempts      = 3
 	driftInterval            = 5 * time.Minute
 )
 
@@ -194,14 +195,26 @@ func (a *Applier) Run(ctx context.Context) error {
 func (a *Applier) ReleaseLock(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, lockReleaseTimeout)
 	defer cancel()
-	state, found, err := a.deps.State.Get(ctx)
-	if err != nil || !found || state.Status.Lock == nil || state.Status.Lock.Holder != a.cfg.Holder {
-		return
+	err := a.clearOwnLock(ctx)
+	for attempt := 1; attempt < lockReleaseAttempts && errors.Is(err, ErrStateConflict); attempt++ {
+		err = a.clearOwnLock(ctx)
 	}
-	state.Status.Lock = nil
-	if _, err := a.deps.State.ReplaceStatus(ctx, state); err != nil {
+	if err != nil {
 		slog.Warn("release applier lock was not released", "err", err)
 	}
+}
+
+func (a *Applier) clearOwnLock(ctx context.Context) error {
+	state, found, err := a.deps.State.Get(ctx)
+	if err != nil {
+		return err
+	}
+	if !found || state.Status.Lock == nil || state.Status.Lock.Holder != a.cfg.Holder {
+		return nil
+	}
+	state.Status.Lock = nil
+	_, err = a.deps.State.ReplaceStatus(ctx, state)
+	return err
 }
 
 func (a *Applier) Tick(ctx context.Context) (PlatformState, error) {
