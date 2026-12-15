@@ -35,6 +35,7 @@ type SigsumConfig struct {
 
 type resolvedSigsum struct {
 	mode       LogProofMode
+	rootMode   LogProofMode
 	policy     *policy.Policy
 	submitKeys map[sigsumcrypto.Hash]sigsumcrypto.PublicKey
 }

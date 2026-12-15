@@ -77,12 +77,15 @@
 # container.
 #
 # A release resource, not a hook, so it runs alongside the install that waits
-# on its credentials. Named per revision: a Job's pod template is immutable.
+# on its credentials. A Job's pod template is immutable, so the name carries the
+# chart version, and the Helm revision from the second one on: every release
+# creates its own Job. An offline render has no revision to count, and the
+# version alone gives the release plan a name it can declare.
 # ---------------------------------------------------------------------------
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ printf "%s-bootstrap" (include "polaris.fullname" .) | trunc 52 | trimSuffix "-" }}-{{ .Release.Revision }}
+  name: {{ include "polaris.versionedJobName" (list (printf "%s-bootstrap" (include "polaris.fullname" .)) .) }}
   labels:
     {{- include "polaris.labels" . | nindent 4 }}
 spec:
@@ -96,9 +99,10 @@ spec:
   # Must outlast the install's wait (the Terraform module's timeout = 600):
   # Helm aborts the wait when a Job it is watching has been deleted. A day
   # leaves time to read the log. After a successful revision, Helm deletes
-  # the Job on the next upgrade anyway: its name carries the revision, so the
-  # new release no longer contains it. A failed revision's Job is not in the
-  # last deployed release Helm compares against, so this TTL removes it.
+  # the Job on the next upgrade anyway: that upgrade's Job has a name of its
+  # own, so the new release no longer contains this one. A failed revision's
+  # Job is not in the last deployed release Helm compares against, so this TTL
+  # removes it.
   ttlSecondsAfterFinished: 86400
   template:
     metadata:

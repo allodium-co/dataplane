@@ -92,6 +92,16 @@ func decodeClusterObject(kind, namespace, name string, body []byte) (map[string]
 
 type DiffOptions struct {
 	ExcludedConfigMaps []string
+	MissingIsDrift     bool
+	Kinds              func(apiVersion, kind string) bool
+}
+
+func (o DiffOptions) compares(obj RenderedObject) bool {
+	kinds := o.Kinds
+	if kinds == nil {
+		kinds = IsOwnedKind
+	}
+	return kinds(obj.APIVersion, obj.Kind) && !isExcludedConfigMap(obj, o.ExcludedConfigMaps)
 }
 
 func DiffObjects(ctx context.Context, reader ClusterReader, rendered []RenderedObject, opts DiffOptions) (DiffStatus, error) {
@@ -100,12 +110,15 @@ func DiffObjects(ctx context.Context, reader ClusterReader, rendered []RenderedO
 	}
 	var status DiffStatus
 	for _, obj := range rendered {
-		if !IsOwnedKind(obj.APIVersion, obj.Kind) || isExcludedConfigMap(obj, opts.ExcludedConfigMaps) {
+		if !opts.compares(obj) {
 			continue
 		}
-		od, err := diffSingleObject(ctx, reader, obj)
+		od, compared, err := diffSingleObject(ctx, reader, obj, opts.MissingIsDrift)
 		if err != nil {
 			return DiffStatus{}, err
+		}
+		if !compared {
+			continue
 		}
 		tallyObjectDiff(&status, od)
 		status.Objects = append(status.Objects, od)
@@ -117,10 +130,10 @@ func isExcludedConfigMap(obj RenderedObject, excluded []string) bool {
 	return obj.Kind == "ConfigMap" && slices.Contains(excluded, obj.Name)
 }
 
-func diffSingleObject(ctx context.Context, reader ClusterReader, obj RenderedObject) (ObjectDiff, error) {
+func diffSingleObject(ctx context.Context, reader ClusterReader, obj RenderedObject, missingIsDrift bool) (ObjectDiff, bool, error) {
 	live, found, err := reader.GetObject(ctx, obj.APIVersion, obj.Kind, obj.Namespace, obj.Name)
 	if err != nil {
-		return ObjectDiff{}, err
+		return ObjectDiff{}, false, err
 	}
 	od := ObjectDiff{
 		Component:  obj.Component,
@@ -132,9 +145,16 @@ func diffSingleObject(ctx context.Context, reader ClusterReader, obj RenderedObj
 	if !found {
 		od.Action = DiffActionCreate
 		od.Adoption = AdoptionNew
-		return od, nil
+		if missingIsDrift {
+			od.Adoption = AdoptionDrifted
+		}
+		return od, !missingIsDrift || !isExpiringJob(obj), nil
 	}
-	return classifyLiveObject(od, obj.Object, live), nil
+	return classifyLiveObject(od, obj.Object, live), true, nil
+}
+
+func isExpiringJob(obj RenderedObject) bool {
+	return obj.Kind == "Job" && mapValue(obj.Object, "spec")["ttlSecondsAfterFinished"] != nil
 }
 
 func classifyLiveObject(od ObjectDiff, desired, live map[string]any) ObjectDiff {
@@ -158,9 +178,13 @@ func classifyLiveObject(od ObjectDiff, desired, live map[string]any) ObjectDiff 
 
 func detectHelmOwnership(live map[string]any) (bool, string) {
 	meta := mapValue(live, "metadata")
-	managedBy := stringValue(mapValue(meta, "labels"), "app.kubernetes.io/managed-by")
+	labels := mapValue(meta, "labels")
 	releaseName := stringValue(mapValue(meta, "annotations"), "meta.helm.sh/release-name")
-	return managedBy == "Helm" || releaseName != "", releaseName
+	if releaseName != "" {
+		return true, releaseName
+	}
+	updaterOwned := stringValue(labels, OwnerLabelKey) == OwnerLabelValue
+	return !updaterOwned && stringValue(labels, "app.kubernetes.io/managed-by") == "Helm", ""
 }
 
 func tallyObjectDiff(status *DiffStatus, od ObjectDiff) {

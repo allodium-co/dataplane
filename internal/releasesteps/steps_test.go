@@ -582,9 +582,6 @@ func assertPlanMatchesJobs(t *testing.T, chartName string, plan ChartPlan, rende
 		}
 	}
 	for jobName := range renderedJobs {
-		if strings.HasPrefix(jobName, "polaris-bootstrap-") {
-			continue
-		}
 		if !declaredStepJobs[jobName] {
 			t.Errorf("%s: rendered Job %q is not declared in release-steps.json", chartName, jobName)
 		}

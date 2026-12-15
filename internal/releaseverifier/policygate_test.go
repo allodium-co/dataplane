@@ -895,3 +895,27 @@ func TestU2PolicyGateServerClockSkew(t *testing.T) {
 		}
 	})
 }
+
+func TestU2PolicyGateIgnoresApprovalsUnderAnotherPinnedRoot(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	digest := release.Digest(testDigest("b"))
+	manifest := testPolicyManifest("1.4.1", 10, release.KindSecurity)
+	for approvedUnder, want := range map[string]bool{testDigest("d"): false, "": false, testDigest("e"): true} {
+		gate, err := NewU2PolicyGate(U2PolicyGateConfig{
+			PinnedRootFingerprint: testDigest("e"),
+			RunningVersion:        "1.4.0",
+			Approvals: stubApprovalReader{items: []ReleaseApproval{{
+				Metadata: ObjectMeta{Name: "approval-1.4.1"},
+				Spec:     ReleaseApprovalSpec{Version: "1.4.1", Digest: string(digest), SkipSoak: true, PinnedRootFingerprint: approvedUnder},
+			}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := gate.Evaluate(context.Background(), UpdatePolicyApprove, manifest, digest, now, now)
+		if d.Approved != want || d.SkipSoak != want || d.Satisfied() != want {
+			t.Errorf("approved under %q: decision = %+v, want %v", approvedUnder, d, want)
+		}
+	}
+}
