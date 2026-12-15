@@ -270,7 +270,10 @@ then the Spark Connect image it spawns clusters from, both as
 both **now**, not in **c**: another holder may have switched them since, and a
 ref a workload uses is one `make prune-dataplane-images` never removes. A
 digest names no commit: ConfigMap `dev-release` in `tenant-<t>-updater` holds
-the commit of the charts, the image tag and the digest ref of every image.
+the digest ref of every image, and the tag (`sourceTag`) and commit
+(`sourceCommit`) the agent was built from. Either is empty when that is not
+known, for example after `AGENT_IMAGE=<ref>`; it says nothing about an agent
+whose ref is not the one in its `images`.
 
 `acquire` polls with `sleep`, which an agent harness may block in the
 foreground. When the lock may be held, run it as a background command and

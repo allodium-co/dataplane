@@ -365,7 +365,7 @@ record_release() {
     tag="$SOURCE_TAG"
     if [[ $SOURCE_COMMIT == "$tag"* ]]; then commit="$SOURCE_COMMIT"; fi
   else
-    log "the agent is not the build at IMAGE_TAG $SOURCE_TAG in the local registry, so no source tag is recorded for it"
+    log "cannot confirm that the agent is the build at IMAGE_TAG $SOURCE_TAG in the local registry, so no source tag is recorded for it"
   fi
   jq -n --arg version "$VERSION" --arg sequence "$SEQUENCE" --arg commit "$commit" \
     --arg tag "$tag" --arg images "$IMAGES" '
