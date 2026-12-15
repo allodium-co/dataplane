@@ -13,7 +13,11 @@ func (v *Verifier) verifiedReleaseOf(ctx context.Context, promotion verifiedRele
 	if err := v.mergeVerifiedAllowDigests(ctx, images, promotion); err != nil {
 		return VerifiedRelease{}, false, err
 	}
-	return VerifiedRelease{Sequence: promotion.manifest.Sequence, Images: images}, len(images) > 0, nil
+	return VerifiedRelease{
+		PinnedRootFingerprint: pinnedRootFingerprint(v.cfg.PinnedRoot),
+		Sequence:              promotion.manifest.Sequence,
+		Images:                images,
+	}, len(images) > 0, nil
 }
 
 func (v *Verifier) verifiedReleases(
@@ -34,14 +38,24 @@ func (v *Verifier) verifiedReleases(
 			releases[string(promotion.digest)] = verified
 		}
 	}
-	v.dropRevokedAndReplaced(releases)
+	v.dropUntrustedAndReplaced(releases)
 	return releases, nil
 }
 
-func (v *Verifier) dropRevokedAndReplaced(releases map[string]VerifiedRelease) {
+func (v *Verifier) dropRevokedImages(ctx context.Context, verified release.RevocationList) error {
+	if verified.Version == 0 {
+		return nil
+	}
+	v.revocations = verified
+	_, err := v.promoteVerifiedAllowList(ctx, nil, 0)
+	return err
+}
+
+func (v *Verifier) dropUntrustedAndReplaced(releases map[string]VerifiedRelease) {
 	installedSequence := v.installedSequence()
+	pinnedRoot := pinnedRootFingerprint(v.cfg.PinnedRoot)
 	maps.DeleteFunc(releases, func(digest string, verified VerifiedRelease) bool {
-		return v.revocations.IsRevoked(release.Digest(digest)) || verified.Sequence < installedSequence
+		return verified.PinnedRootFingerprint != pinnedRoot || v.revocations.IsRevoked(release.Digest(digest)) || verified.Sequence < installedSequence
 	})
 }
 
@@ -71,6 +85,6 @@ func mergeImages(into, from map[string][]string) {
 
 func equalVerifiedReleases(a, b map[string]VerifiedRelease) bool {
 	return maps.EqualFunc(a, b, func(x, y VerifiedRelease) bool {
-		return x.Sequence == y.Sequence && maps.EqualFunc(x.Images, y.Images, slices.Equal)
+		return x.PinnedRootFingerprint == y.PinnedRootFingerprint && x.Sequence == y.Sequence && maps.EqualFunc(x.Images, y.Images, slices.Equal)
 	})
 }

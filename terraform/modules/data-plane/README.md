@@ -75,8 +75,11 @@ control-plane credential.
   (`spec.components`) or set in `updater_extra_allowed_digests` don't count.
   A pod that takes the signing key, or runs under one of those
   ServiceAccounts in the issuer namespace, may not override its containers'
-  command or use exec hooks or probes. The policy warns and writes audit annotations; it doesn't
-  refuse pods yet.
+  command or use exec hooks or probes. The policy warns and writes audit
+  annotations; it doesn't refuse pods yet. `spec.verified` is empty until a
+  release is promoted or is verified as installed; the default `manual`
+  policy promotes only the version you name in `release_version`. Until then the policy warns about
+  the platform's own pods too, and that is not a sign of misuse.
 - A ClusterRole and ClusterRoleBinding `allodium-gateway-tokenreview-<compute
   namespace>` (cluster-scoped) that let the auth gateway create TokenReviews
   and nothing else. The gateway uses them to check the token each warehouse

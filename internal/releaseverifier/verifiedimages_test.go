@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 )
 
 func signingKeyRelease(sequence int64, issuerDigest string) VerifiedRelease {
@@ -112,10 +113,14 @@ func TestEqualAllowListSpecSeesVerifiedChanges(t *testing.T) {
 	if !equalAllowListSpec(base, spec(1, testDigest("1"))) {
 		t.Error("the same releases compare unequal")
 	}
+	otherRoot := spec(1, testDigest("1"))
+	otherRoot.VerifiedReleases = map[string]VerifiedRelease{testDigest("a"): {
+		PinnedRootFingerprint: testDigest("9"), Sequence: 1, Images: otherRoot.Verified,
+	}}
 	onlyMap := base
 	onlyMap.VerifiedReleases = nil
 	for name, other := range map[string]ImageAllowListSpec{
-		"sequence": spec(2, testDigest("1")), "image": spec(1, testDigest("2")), "releases missing": onlyMap, "empty": {},
+		"sequence": spec(2, testDigest("1")), "image": spec(1, testDigest("2")), "releases missing": onlyMap, "root": otherRoot, "empty": {},
 	} {
 		if equalAllowListSpec(base, other) {
 			t.Errorf("%s: compares equal", name)
@@ -123,39 +128,133 @@ func TestEqualAllowListSpecSeesVerifiedChanges(t *testing.T) {
 	}
 }
 
-func TestRevokedReleaseLeavesTheListOnAnUpToDatePoll(t *testing.T) {
-	t.Parallel()
+type verifiedFeed struct {
+	*testFeedRepo
+	now      time.Time
+	list     *memAllowListStore
+	releases *memReleaseStore
+}
+
+func newVerifiedFeed(t *testing.T) *verifiedFeed {
+	t.Helper()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	feed := newTestFeedRepo(t, now)
-	feed.publish(twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a"), true, feed.targetKeys[:2])
-	revoked, kept := testDigest("b"), testDigest("c")
-	store := newMemAllowListStore(ImageAllowListSpec{VerifiedReleases: map[string]VerifiedRelease{
-		revoked: signingKeyRelease(7, testDigest("1")),
-		kept:    signingKeyRelease(8, testDigest("2")),
-	}})
-	feed.writeRevocations(release.RevocationList{
-		Schema: release.CurrentSchemaVersion, Version: 2, Expires: now.Add(48 * time.Hour).Format(time.RFC3339),
-		Revoked: []release.Revocation{{Digest: release.Digest(revoked), Version: "1.4.1", Reason: "cve", RevokedAt: now.Format(time.RFC3339), MinReplacementSequence: 8}},
+	return &verifiedFeed{
+		testFeedRepo: newTestFeedRepo(t, now), now: now,
+		list: newMemAllowListStore(ImageAllowListSpec{}), releases: newMemReleaseStore(),
+	}
+}
+
+func (f *verifiedFeed) offer(version string, sequence int64, image string) release.Digest {
+	target := f.publish(twoMinorTestManifest(version, sequence, release.KindFeature, 1, image), true, f.targetKeys[:2])
+	return target.Digest()
+}
+
+func (f *verifiedFeed) revoke(digest release.Digest, version string, sequence int64) {
+	f.writeRevocations(release.RevocationList{
+		Schema: release.CurrentSchemaVersion, Version: 2, Expires: f.now.Add(48 * time.Hour).Format(time.RFC3339),
+		Revoked: []release.Revocation{{Digest: digest, Version: version, Reason: "cve", RevokedAt: f.now.Format(time.RFC3339), MinReplacementSequence: sequence + 1}},
 	})
-	v, err := NewVerifier(Config{
-		PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, RunningVersion: "1.4.2", CurrentSequence: 8,
-		PolicyGate: U1PolicyGate{}, PlatformNamespaces: []string{"tenant-compute"},
-		Render: RenderOptions{NamespaceMap: testNamespaceMap()}, AllowList: store, Pods: &memPodReader{},
-		Now: func() time.Time { return now },
-	}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
+}
+
+func (f *verifiedFeed) poll(configure ...func(*Config)) Release {
+	f.t.Helper()
+	cfg := Config{
+		PinnedRoot: f.pinnedRoot, Channel: release.ChannelStable, RunningVersion: "1.4.1",
+		PolicyGate:         &staticPolicyGate{decision: PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}},
+		PlatformNamespaces: []string{"tenant-compute"}, Render: RenderOptions{NamespaceMap: testNamespaceMap()},
+		AllowList: f.list, Pods: &memPodReader{}, Now: func() time.Time { return f.now },
+	}
+	for _, change := range configure {
+		change(&cfg)
+	}
+	v, err := NewVerifier(cfg, f.fsRepo(), nil, f.releases, nil, nil, nil)
 	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
-	if _, err := v.PollOnce(context.Background()); err != nil {
-		t.Fatal(err)
+	rel, err := v.PollOnce(context.Background())
+	if err != nil {
+		f.t.Fatal(err)
 	}
-	spec, _, _ := store.Get(context.Background())
-	if got := slices.Sorted(maps.Keys(spec.VerifiedReleases)); !slices.Equal(got, []string{kept}) {
-		t.Errorf("releases = %v, want the revoked one gone", got)
+	return rel
+}
+
+func (f *verifiedFeed) wantListed(step string, want ...release.Digest) {
+	f.t.Helper()
+	wanted := make([]string, 0, len(want))
+	for _, digest := range want {
+		wanted = append(wanted, string(digest))
 	}
-	if got := spec.Verified["tenant-issuer__issuer"]; !slices.Equal(got, []string{testDigest("2")}) {
-		t.Errorf("verified = %v, want only the kept issuer", got)
+	slices.Sort(wanted)
+	if got := slices.Sorted(maps.Keys(f.list.spec.VerifiedReleases)); !slices.Equal(got, wanted) {
+		f.t.Errorf("%s: releases = %v, want %v", step, got, wanted)
 	}
+	if (len(f.list.spec.Verified) > 0) != (len(want) > 0) {
+		f.t.Errorf("%s: verified = %v with releases %v", step, f.list.spec.Verified, wanted)
+	}
+}
+
+func TestRevokedReleaseLeavesTheListEvenWhenNothingReplacesIt(t *testing.T) {
+	t.Parallel()
+	pinned := func(cfg *Config) { cfg.UpdatePolicy, cfg.ReleaseVersion = UpdatePolicyManual, "1.4.2" }
+	followsChannel := func(cfg *Config) { cfg.UpdatePolicy = UpdatePolicyAuto }
+	for name, policy := range map[string]func(*Config){"pinned version": pinned, "channel": followsChannel} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newVerifiedFeed(t)
+			only := f.offer("1.4.2", 8, "a")
+			f.poll(policy)
+			f.wantListed("promoted", only)
+			f.revoke(only, "1.4.2", 8)
+			if rel := f.poll(policy); rel.Status.Reason != string(releasetrust.ReasonRevoked) {
+				t.Fatalf("poll = %+v, want it refused as revoked", rel.Status)
+			}
+			f.wantListed("revoked")
+		})
+	}
+}
+
+func TestRevocationIsAppliedWhileTheOnlyCandidateIsHeld(t *testing.T) {
+	t.Parallel()
+	f := newVerifiedFeed(t)
+	older := f.offer("1.4.2", 8, "a")
+	f.poll()
+	newer := f.offer("1.4.3", 9, "b")
+	f.poll()
+	f.wantListed("both promoted", older, newer)
+	f.writeHold(newer, "halt")
+	if rel := f.poll(); rel.Status.Reason != string(releasetrust.ReasonHeld) {
+		t.Fatalf("poll = %+v, want it refused as held", rel.Status)
+	}
+	f.wantListed("held", older, newer)
+	f.revoke(older, "1.4.2", 8)
+	f.poll()
+	f.wantListed("older one revoked", newer)
+}
+
+func TestUnverifiedRevocationListChangesNothing(t *testing.T) {
+	t.Parallel()
+	f := newVerifiedFeed(t)
+	only := f.offer("1.4.2", 8, "a")
+	f.poll()
+	f.files[releasetrust.RevocationsPath] = []byte("{}")
+	if rel := f.poll(); rel.Status.Verified {
+		t.Fatalf("poll = %+v, want the broken revocation list refused", rel.Status)
+	}
+	f.wantListed("revocation list broken", only)
+}
+
+func TestReleasesOfAnotherPinnedRootLeaveTheList(t *testing.T) {
+	t.Parallel()
+	f := newVerifiedFeed(t)
+	staging := f.offer("1.9.0", 50, "a")
+	f.poll()
+	f.wantListed("first root", staging)
+	f.testFeedRepo = newTestFeedRepo(t, f.now)
+	production := f.offer("1.4.2", 8, "b")
+	f.poll(func(cfg *Config) { cfg.PolicyGate = U1PolicyGate{} })
+	f.wantListed("second root, nothing promoted yet")
+	f.poll()
+	f.wantListed("second root", production)
 }
 
 func TestReleaseIsNotPromotedBeforeItsImagesAreListed(t *testing.T) {

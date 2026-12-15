@@ -770,8 +770,9 @@ The verified digests are the ones signed releases list for a component, kept
 in the `ImageAllowList` resource under `spec.verified`. Digests captured from
 running pods, or added by an operator, are in the same resource but don't
 count here, and a component with no verified digest is allowed none. A
-release's digests leave the list when the release is revoked, or when a newer
-one is verified as installed. The policy never reads a pod label, because whoever creates a pod chooses its
+release's digests leave the list when the release is revoked, when a newer one
+is verified as installed, or when the install is pinned to another trusted
+root. The policy never reads a pod label, because whoever creates a pod chooses its
 labels.
 
 The policy doesn't check a container's arguments or environment variables, so

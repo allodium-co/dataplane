@@ -101,8 +101,9 @@ type ImageAllowListSpec struct {
 }
 
 type VerifiedRelease struct {
-	Sequence int64               `json:"sequence"`
-	Images   map[string][]string `json:"images"`
+	PinnedRootFingerprint string              `json:"pinnedRootFingerprint"`
+	Sequence              int64               `json:"sequence"`
+	Images                map[string][]string `json:"images"`
 }
 
 type ReleaseApproval struct {

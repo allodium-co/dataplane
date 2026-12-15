@@ -61,11 +61,15 @@ spec:
                       pattern: '^sha256:[0-9a-f]{64}$'
                 verifiedReleases:
                   type: object
-                  description: The signed releases that spec.verified is made of, keyed by the digest of the release manifest, so a release's images can be removed when it is revoked or replaced.
+                  description: The signed releases that spec.verified is made of, keyed by the digest of the release manifest, so a release's images can be removed when it is revoked or replaced, or when another root is pinned.
                   additionalProperties:
                     type: object
-                    required: [sequence, images]
+                    required: [pinnedRootFingerprint, sequence, images]
                     properties:
+                      pinnedRootFingerprint:
+                        type: string
+                        pattern: '^sha256:[0-9a-f]{64}$'
+                        description: Digest of the pinned trusted root the release was verified under. Its images stop counting once another root is pinned.
                       sequence:
                         type: integer
                         format: int64
