@@ -107,7 +107,9 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
    keys of step 8 are refused.
 
    `root init` writes `metadata/1.root.json` and an initial empty
-   `revocations.json` (version 1). Both root holders confirm the printed
+   `revocations.json` (version 1). It refuses, and writes nothing, when the
+   repository already holds any root metadata or a `revocations.json`; change an
+   existing root with `root rotate`. Both root holders confirm the printed
    SHA-256 of `1.root.json` on two different machines, then each signs root and
    the initial revocation list with their PIV token:
 
