@@ -261,3 +261,46 @@ func TestReleaseCLIRefusesToLoosenAMarkedRoot(t *testing.T) {
 		o.mustRefuse("can only be tightened", "root", "rotate", "--repo", o.repoDir, "--environment", looser)
 	}
 }
+
+func (o *softwareKeyOperator) keepOnly(kept string) {
+	o.t.Helper()
+	path := filepath.Join(o.repoDir, kept)
+	aside := filepath.Join(o.dir, "kept.json")
+	if err := errors.Join(
+		os.Rename(path, aside),
+		os.RemoveAll(o.repoDir),
+		os.MkdirAll(filepath.Dir(path), 0o750),
+		os.Rename(aside, path),
+	); err != nil {
+		o.t.Fatalf("keep only %s: %v", kept, err)
+	}
+}
+
+func TestReleaseCLIRootInitRefusesToReplaceAnExistingTrustAnchor(t *testing.T) {
+	const refusal = "repository is already initialized"
+
+	t.Run("published repository with a production root", func(t *testing.T) {
+		o := newSoftwareKeyOperator(t)
+		o.publishWithSoftwareKeys("staging")
+		o.mustRun("root", "rotate", "--repo", o.repoDir, "--environment", "production")
+		o.mustRefuse(refusal, o.rootInitArgs("--environment", "dev")...)
+	})
+
+	for _, kept := range []string{"metadata/1.root.json", "metadata/2.root.json", "metadata/root.json", "revocations.json"} {
+		t.Run("repository holding only "+filepath.Base(kept), func(t *testing.T) {
+			o := newSoftwareKeyOperator(t)
+			o.publishWithSoftwareKeys("staging")
+			o.mustRun("root", "rotate", "--repo", o.repoDir, "--environment", "production")
+			o.keepOnly(kept)
+			o.mustRefuse(refusal, o.rootInitArgs("--environment", "dev")...)
+		})
+	}
+}
+
+func TestReleaseCLIRootInitInitializesAnEmptyDirectory(t *testing.T) {
+	o := newSoftwareKeyOperator(t)
+	if err := os.Mkdir(o.repoDir, 0o750); err != nil {
+		t.Fatalf("create empty repository directory: %v", err)
+	}
+	o.publishWithSoftwareKeys("dev")
+}
