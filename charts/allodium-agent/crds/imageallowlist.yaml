@@ -59,6 +59,25 @@ spec:
                     items:
                       type: string
                       pattern: '^sha256:[0-9a-f]{64}$'
+                verifiedReleases:
+                  type: object
+                  description: The signed releases that spec.verified is made of, keyed by the digest of the release manifest, so a release's images can be removed when it is revoked or replaced.
+                  additionalProperties:
+                    type: object
+                    required: [sequence, images]
+                    properties:
+                      sequence:
+                        type: integer
+                        format: int64
+                        description: Sequence number of the release.
+                      images:
+                        type: object
+                        description: Lowercase sha256 image digests the release lists, keyed by <namespace>__<component>.
+                        additionalProperties:
+                          type: array
+                          items:
+                            type: string
+                            pattern: '^sha256:[0-9a-f]{64}$'
                 extra:
                   type: array
                   description: Operator-configured extra allowed lowercase sha256 image digests permitted across components.

@@ -769,16 +769,17 @@ controller, the agent or a cluster administrator. It checks that:
 The verified digests are the ones signed releases list for a component, kept
 in the `ImageAllowList` resource under `spec.verified`. Digests captured from
 running pods, or added by an operator, are in the same resource but don't
-count here, and a component with no verified digest is allowed none. The
-policy never reads a pod label, because whoever creates a pod chooses its
+count here, and a component with no verified digest is allowed none. A
+release's digests leave the list when the release is revoked, or when a newer
+one is verified as installed. The policy never reads a pod label, because whoever creates a pod chooses its
 labels.
 
 The policy doesn't check a container's arguments or environment variables, so
-a verified issuer image can still be run with others. Those decide which
-Secret the issuer's key commands write the key to and which API server they
-send their ServiceAccount token to. So the policy narrows how someone who can
-create pods in the issuer namespace gets the key, but doesn't rule it out:
-keep that permission to the administrators you would trust with the key.
+a verified issuer image can still be run with others. Those decide, for one,
+which API server the issuer's key commands send their ServiceAccount token
+to, and that token can read the key. So the policy narrows how someone who
+can create pods in the issuer namespace gets the key, but doesn't rule it
+out: keep that permission to the administrators you would trust with the key.
 
 Today the policy only warns the requester and adds an audit annotation: it
 doesn't refuse a pod, so it shows a misuse rather than preventing it.
