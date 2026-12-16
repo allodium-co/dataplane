@@ -80,6 +80,31 @@ func TestAnObjectAClusterPolicyWouldChangeIsNotAdopted(t *testing.T) {
 	}
 }
 
+func TestAJobWhosePodsAClusterPolicyWouldChangeIsNotAdoptedAndItsValuesStayPrivate(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	const firstRevisionNamesJobsAsRendered = 1
+	h.installWithHelm(h.offer("1.0.0", 1, installable, func(r *testRelease) {
+		r.templates["migrate"] = strings.Replace(helmJobYAML("migrate"), "containers: [{name: main,", `containers: [{name: main, env: [{name: PASSWORD, value: "hush"}],`, 1)
+	}), firstRevisionNamesJobsAsRendered)
+	job := h.raw(jobResource, h.computeNS, "migrate")
+	if raw, err := json.Marshal(job); err != nil || !strings.Contains(string(raw), "hush") {
+		t.Fatalf("control: the Job carries no value to keep private: %s, %v", raw, err)
+	}
+	removePolicy := h.installMutation(clusterMutation{"batch", jobResource, []string{"UPDATE"},
+		`Object{spec: Object.spec{template: Object.spec.template{metadata: Object.spec.template.metadata{annotations: {"policy.example.com/stamp": "on"}}}}}`})
+	h.waitUntilUpdatesSucceed(jobResource, "migrate", false)
+
+	h.wantNotAdoptable("Job "+h.computeNS+"/migrate", "a cluster policy changes an immutable field on update")
+	if message := h.status().Message; strings.Contains(message, "hush") {
+		t.Errorf("the message shows a value: %q", message)
+	}
+
+	removePolicy()
+	h.waitUntilUpdatesSucceed(jobResource, "migrate", true)
+	h.wantAdoptedWithoutARestart()
+}
+
 func (h *applierHarness) restoreOwnershipRecord(resource kubeResource, name string) {
 	h.t.Helper()
 	path := resource.item(h.computeNS, name)

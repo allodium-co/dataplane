@@ -84,6 +84,49 @@ func TestARefusedDryRunLeavesThePlatformAlone(t *testing.T) {
 	h.wantNoPlatformWrites()
 }
 
+func TestAnInvalidDryRunIsNamedWithoutTheServersMessage(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.installWithHelm()
+	h.api.fail(dryRunVerb, migratePath, http.StatusUnprocessableEntity)
+	h.wantNotTakenOver("Job tenant-compute/migrate (" + takeOverIsInvalid + ")")
+	if message := h.status().Message; strings.Contains(message, "injected failure") {
+		t.Errorf("message = %q, want it without the API server's text", message)
+	}
+}
+
+func TestAnEditDuringTheTakeOverIsNotBlamedOnAClusterPolicy(t *testing.T) {
+	t.Parallel()
+	editDuring := func(h *harness, phase string) {
+		started, edited := phase == dryRunVerb, false
+		h.api.onRequest(func(verb, path string) {
+			started = started || verb == phase
+			if started && !edited && verb == dryRunVerb && path == webPath {
+				edited = true
+				h.api.edit(webPath, func(o map[string]any) { child(o, "metadata", "annotations")["team"] = "data" })
+			}
+		})
+	}
+	t.Run("once writing has started it is retried", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		h.installWithHelm()
+		editDuring(h, http.MethodPatch)
+		h.wantApplied("1.0.0")
+	})
+	t.Run("before any write it waits for the next check", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		h.installWithHelm()
+		editDuring(h, dryRunVerb)
+		if status := h.wantBlocked(ReasonWriteRefused); !strings.Contains(status.Message, "Deployment tenant-compute/web refused: the object changed while it was checked") {
+			t.Errorf("message = %q", status.Message)
+		}
+		h.wantNoPlatformWrites()
+		h.wantApplied("1.0.0")
+	})
+}
+
 func TestAJobThatExpiresDuringThePreflightIsNoProblem(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)

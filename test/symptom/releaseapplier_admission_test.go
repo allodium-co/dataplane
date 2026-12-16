@@ -73,6 +73,14 @@ func (h *applierHarness) waitUntilUpdatesCarry(resource kubeResource, name, mark
 	})
 }
 
+func (h *applierHarness) waitUntilUpdatesSucceed(resource kubeResource, name string, want bool) {
+	h.t.Helper()
+	eventually(h.t, "a change of what the cluster policy breaks on "+resource.plural, func(ctx context.Context) bool {
+		_, st, err := h.admin.JSONPatchDryRun(ctx, resource.item(h.computeNS, name), []byte("[]"), "symptom")
+		return err == nil && (st == http.StatusOK) == want
+	})
+}
+
 func (h *applierHarness) waitUntilNewDeploymentsCarry(marker string, want bool) {
 	h.t.Helper()
 	labels := map[string]string{"app": "probe"}

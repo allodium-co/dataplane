@@ -11,7 +11,10 @@ import (
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
-const patchDropsOwnerLabel = "a cluster policy removes the label " + releaseverifier.OwnerLabelKey + " on update"
+const (
+	patchDropsOwnerLabel = "a cluster policy removes the label " + releaseverifier.OwnerLabelKey + " on update"
+	takeOverIsInvalid    = "the API server rejects the take-over as invalid, as it does when a cluster policy changes an immutable field on update"
+)
 
 func (s *session) policyProblems(ctx context.Context, obj releaseverifier.RenderedObject, live map[string]any) ([]string, error) {
 	key := renderedKey(obj)
@@ -20,14 +23,26 @@ func (s *session) policyProblems(ctx context.Context, obj releaseverifier.Render
 		return nil, fmt.Errorf("take over %s: %w", key, err)
 	}
 	patched, err := s.deps.Cluster.PatchDryRun(ctx, key, change)
+	if err != nil {
+		return refusedDryRunProblems(key, err)
+	}
+	changes, err := changesBeyondTakeOver(live, patched)
+	if len(changes) > 0 && text(live, "metadata", "resourceVersion") != text(patched, "metadata", "resourceVersion") {
+		return nil, &WriteRefusedError{Action: "dry-run patch", Object: key.String(), Status: http.StatusConflict, Message: "the object changed while it was checked"}
+	}
+	return changes, err
+}
+
+func refusedDryRunProblems(key objectKey, err error) ([]string, error) {
 	expired := key.resource() == jobType && isRefusedWith(err, http.StatusNotFound)
-	if err != nil && !expired {
+	switch {
+	case expired:
+		return nil, nil
+	case isRefusedWith(err, http.StatusUnprocessableEntity):
+		return []string{takeOverIsInvalid}, nil
+	default:
 		return nil, err
 	}
-	if expired {
-		return nil, nil
-	}
-	return changesBeyondTakeOver(live, patched)
 }
 
 func changesBeyondTakeOver(live, patched map[string]any) ([]string, error) {
