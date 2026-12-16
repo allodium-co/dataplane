@@ -409,3 +409,152 @@ func TestStatusIsNotIdleWhileAnEditedOperationHoldsAnUpdateOpen(t *testing.T) {
 		})
 	}
 }
+
+func newTwoWorkloadHarness(t *testing.T) (*applierHarness, releaseapplier.AppliedRelease) {
+	t.Helper()
+	h := newApplierHarness(t)
+	h.approve("1.0.0", h.offer("1.0.0", 1, withSecondWorkload), "")
+	return h, *h.wantApplied("1.0.0").Applied
+}
+
+func (h *applierHarness) jumpToTheEndOfTheWatch(next releaseapplier.AppliedRelease, releaseSteps int) {
+	h.t.Helper()
+	h.editStatus(func(status *releaseapplier.PlatformStatus) {
+		beginAt(status, releaseapplier.TriggerRelease, next, releaseSteps+1)
+		status.Operation.StepName, status.Operation.StepStartedAt = "watch", "2020-01-01T00:00:00Z"
+	})
+}
+
+func (h *applierHarness) cutShortBetweenWorkloads() {
+	h.t.Helper()
+	var away, changed atomic.Bool
+	away.Store(true)
+	h.refuseCalls(func(call apiCall) bool {
+		if !away.Load() || call.dryRun || (!call.appliesWorkload() && !call.writesState()) {
+			return false
+		}
+		return changed.Load() || (call.appliesWorkload() && changed.Swap(true))
+	})
+	h.tickThatCrashes()
+	away.Store(false)
+	h.observeWorkloads()
+}
+
+func bothMarks(older, newer releaseapplier.AppliedRelease) string {
+	return older.Version + "@" + older.Digest + "," + newer.Version + "@" + newer.Digest
+}
+
+func (h *applierHarness) wantEveryMark(mark string) {
+	h.t.Helper()
+	for _, workload := range h.workloads() {
+		if got := workload.Metadata.Annotations[releaseapplier.NoReturnAnnotation]; got != mark {
+			h.t.Errorf("Deployment %s carries mark %q, want %q", workload.Metadata.Name, got, mark)
+		}
+	}
+}
+
+func (h *applierHarness) wantOldReleaseRefused(old releaseapplier.AppliedRelease) {
+	h.t.Helper()
+	h.editStatus(func(status *releaseapplier.PlatformStatus) {
+		status.Failure, status.Rollback = nil, nil
+		claimInstalled(status, old)
+		beginAt(status, releaseapplier.TriggerFacts, old, 0)
+	})
+	before := h.platform()
+	for range 2 {
+		h.wantRefused(releaseapplier.ReasonPointOfNoReturn)
+	}
+	h.wantPlatform(before)
+}
+
+func TestEditedInventoryDoesNotKeepACompletedUpdateFromMarking(t *testing.T) {
+	t.Parallel()
+	h, old := newTwoWorkloadHarness(t)
+	h.editStatus(func(status *releaseapplier.PlatformStatus) {
+		status.Inventory = slices.DeleteFunc(status.Inventory, func(entry releaseapplier.InventoryEntry) bool { return entry.Name == "api" })
+	})
+	h.offer("1.1.0", 2)
+	next := *h.wantApplied("1.1.0").Applied
+	if api := h.get(deploymentResource, h.computeNS, "api"); api.Metadata.Labels["helm.sh/chart"] != "app-1.0.0" {
+		t.Fatalf("control: api = %+v, want it left over from 1.0.0", api.Metadata)
+	}
+	h.wantEveryMark(bothMarks(old, next))
+
+	promoted := h.releasePath("1.1.0")
+	h.remove(promoted)
+	h.wantOldReleaseRefused(old)
+
+	h.editStatus(func(status *releaseapplier.PlatformStatus) {
+		status.Operation = nil
+		claimInstalled(status, next)
+	})
+	h.remove(deploymentResource.item(h.computeNS, "api"))
+	h.changeDomain("two.acme.internal")
+	h.wantApplied("1.1.0")
+	h.wantMarked("1.1.0", release.Digest(next.Digest))
+}
+
+func TestSkippedStepsDoNotKeepACompletedUpdateFromMarking(t *testing.T) {
+	t.Parallel()
+	h, old := newTwoWorkloadHarness(t)
+	next := appliedFrom(old, "1.1.0", 2, h.offer("1.1.0", 2, withSecondWorkload))
+	h.cutShortBetweenWorkloads()
+	var charts []string
+	for _, workload := range h.workloads() {
+		charts = append(charts, workload.Metadata.Labels["helm.sh/chart"])
+	}
+	slices.Sort(charts)
+	if !slices.Equal(charts, []string{"app-1.0.0", "app-1.1.0"}) {
+		t.Fatalf("control: the workloads run %v, want one of each release", charts)
+	}
+	h.jumpToTheEndOfTheWatch(next, 4)
+	h.wantApplied("1.1.0")
+	h.wantEveryMark(bothMarks(old, next))
+	h.clock.advance(6 * time.Minute)
+	if drift := h.checkedDrift(); !drift.Drifted {
+		t.Error("the half-installed release is not reported as drift")
+	}
+	h.remove(h.releasePath("1.1.0"))
+	h.wantOldReleaseRefused(old)
+}
+
+func TestInstallRecoversFromTheMarkOfAReleaseThatNeverRan(t *testing.T) {
+	t.Parallel()
+	setUp := func(t *testing.T) (h *applierHarness, old, next releaseapplier.AppliedRelease) {
+		t.Helper()
+		h, old = newTwoWorkloadHarness(t)
+		next = appliedFrom(old, "1.1.0", 2, h.offer("1.1.0", 2, withSecondWorkload))
+		h.jumpToTheEndOfTheWatch(next, 4)
+		h.wantApplied("1.1.0")
+		h.wantWorkloadsOf("1.0.0")
+		h.wantEveryMark(bothMarks(old, next))
+		return h, old, next
+	}
+	t.Run("by a newer release", func(t *testing.T) {
+		t.Parallel()
+		h, _, _ := setUp(t)
+		digest := h.offer("1.1.1", 3, withSecondWorkload)
+		h.wantApplied("1.1.1")
+		h.wantWorkloadsOf("1.1.1")
+		h.wantMarked("1.1.1", digest)
+	})
+	t.Run("by the marked release once it is approved", func(t *testing.T) {
+		t.Parallel()
+		h, _, next := setUp(t)
+		h.approve("1.1.0", release.Digest(next.Digest), "")
+		h.changeDomain("two.acme.internal")
+		h.wantApplied("1.1.0")
+		h.wantWorkloadsOf("1.1.0")
+		h.wantMarked("1.1.0", release.Digest(next.Digest))
+	})
+	t.Run("by the release that runs, named and approved", func(t *testing.T) {
+		t.Parallel()
+		h, old, _ := setUp(t)
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { claimInstalled(status, old) })
+		h.restart(withPolicy(releaseverifier.UpdatePolicyManual), installing("1.0.0"))
+		h.changeDomain("two.acme.internal")
+		h.wantApplied("1.0.0")
+		h.wantWorkloadsOf("1.0.0")
+		h.wantMarked("1.0.0", release.Digest(old.Digest))
+	})
+}

@@ -593,18 +593,45 @@ func (h *harness) relabelDB(version string) {
 	h.api.edit(dbPath, func(object map[string]any) { child(object, "metadata", "labels")[chartLabel] = "my-db-" + version })
 }
 
-func TestSkippedRewriteDoesNotStopSettingsChanges(t *testing.T) {
+func TestCompletionBesideAnotherVersionAddsItsMark(t *testing.T) {
 	t.Parallel()
 	u := newContractingUpdate(t)
 	u.wantApplied("1.1.0")
 	u.api.put(t, dbPath, releaseWorkload("1.1.0", releaseverifier.OwnerLabelValue))
-	u.publish("1.2.0", 3)
+	next := u.publish("1.2.0", 3)
 	u.wantApplied("1.2.0")
-	u.wantMarkers(map[string]string{webPath: markerOf("1.1.0", u.next)})
+	both := markerOf("1.1.0", u.next) + "," + markerOf("1.2.0", next)
+	u.wantMarkers(map[string]string{webPath: both, dbPath: both})
 	u.relabelDB("1.2.0")
 	u.writeFacts("two.example.com", installconfig.HandoffReadyValue)
-	digest := u.wantApplied("1.2.0").Applied.Digest
-	u.wantMarkers(map[string]string{webPath: markerOf("1.2.0", digest)})
+	u.wantApplied("1.2.0")
+	u.wantMarkers(map[string]string{webPath: markerOf("1.2.0", next), dbPath: markerOf("1.2.0", next)})
+}
+
+func TestCompletionIsNotRecordedWhenItCannotAddItsMark(t *testing.T) {
+	t.Parallel()
+	u := newContractingUpdate(t)
+	u.wantApplied("1.1.0")
+	u.api.put(t, dbPath, releaseWorkload("1.1.0", releaseverifier.OwnerLabelValue))
+	next := u.publish("1.2.0", 3)
+	added := markerOf("1.2.0", next)
+	u.api.onRequest(func(verb, path string) {
+		if verb == http.MethodPatch && (strings.Contains(u.marker(webPath), added) || strings.Contains(u.marker(dbPath), added)) {
+			u.api.fail(verb, path, http.StatusServiceUnavailable)
+		}
+	})
+	_ = u.tickError()
+	u.api.onRequest(nil)
+	if strings.Contains(u.marker(webPath), added) == strings.Contains(u.marker(dbPath), added) {
+		t.Fatalf("control: web carries %q and db %q, want the new mark on only one", u.marker(webPath), u.marker(dbPath))
+	}
+	if status := u.status(); status.Applied.Version != "1.1.0" || status.Operation == nil {
+		t.Errorf("applied = %+v operation = %+v, want 1.2.0 still under way", status.Applied, status.Operation)
+	}
+	u.api.heal()
+	u.wantApplied("1.2.0")
+	both := markerOf("1.1.0", u.next) + "," + markerOf("1.2.0", next)
+	u.wantMarkers(map[string]string{webPath: both, dbPath: both})
 }
 
 func TestCrashAroundTheRewriteNeverOpensAWayBack(t *testing.T) {

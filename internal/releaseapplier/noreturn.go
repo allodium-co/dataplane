@@ -162,19 +162,34 @@ func (s *session) copyMarkersToEveryWorkload(ctx context.Context) error {
 	if err != nil || len(markers) == 0 {
 		return err
 	}
-	var named []string
+	return s.markWorkloads(ctx, unionOfMarkers(markers))
+}
+
+func unionOfMarkers(markers []noReturnMarker, added ...string) string {
+	named := slices.Clone(added)
 	for _, marker := range markers {
 		named = append(named, strings.Split(marker.value, noReturnSeparator)...)
 	}
 	slices.Sort(named)
-	return s.markWorkloads(ctx, strings.Join(slices.Compact(named), noReturnSeparator))
+	return strings.Join(slices.Compact(named), noReturnSeparator)
 }
 
 func (s *session) markCompleted(ctx context.Context, completed plannedRelease) error {
 	running, err := s.runningVersions(ctx)
-	if err != nil || !running.isOnly(completed.manifest.Version) {
+	if err != nil {
 		return err
 	}
+	if running.isOnly(completed.manifest.Version) {
+		return s.replaceMarkers(ctx, completed.marker())
+	}
+	markers, err := s.noReturnMarkers(ctx)
+	if err != nil {
+		return err
+	}
+	return s.markWorkloads(ctx, unionOfMarkers(markers, completed.marker()))
+}
+
+func (s *session) replaceMarkers(ctx context.Context, marker string) error {
 	carriers, err := s.listOwned(ctx, deploymentType, statefulSetType, jobType)
 	if err != nil {
 		return err
@@ -183,7 +198,7 @@ func (s *session) markCompleted(ctx context.Context, completed plannedRelease) e
 		if _, marked := readNoReturnMarker(carrier); !marked && !isScalable(carrier.key) {
 			continue
 		}
-		if err := s.markIfStillThere(ctx, carrier, completed.marker()); err != nil {
+		if err := s.markIfStillThere(ctx, carrier, marker); err != nil {
 			return err
 		}
 	}

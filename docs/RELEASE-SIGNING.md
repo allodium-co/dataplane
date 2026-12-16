@@ -566,13 +566,18 @@ and an edited `PlatformState` does not change that.
 - A mark that does not name a release stops every install and every rollback. An
   administrator has to remove the annotation.
 
-A completed release replaces the marks of earlier ones, also on Jobs that have
-one. The applier writes them only when that version is the only one that runs.
+When only the completed version runs, its mark replaces those of earlier
+releases, also on Jobs that have one. When a workload shows another version, or
+none shows a version, the applier keeps every existing mark and adds the new one
+to each Deployment and StatefulSet. If a mark cannot be written, the release is
+not recorded as applied.
 
 **An update that the record does not know.** When workloads still carry
 `allodium.io/updated-from` but the `PlatformState` shows no unfinished update,
 the applier installs the release in `status.applied` again, with all its steps
-and the watch period. Only then does it remove the annotation.
+and the watch period. Only then does it remove the annotation. When the
+workloads run different versions, this needs a `ReleaseApproval`. When the
+recorded release can no longer be installed, a newer one takes its place.
 
 **An older release by hand.** When the `PlatformState` is intact, the applier
 never installs a release with a lower version than the applied one, also not
@@ -600,18 +605,38 @@ one, unless the policy is `manual`, `release_version` names it, and a
   open, they can force the old release back, but never past a mark: not once a
   migration that cannot be undone has started, and not once the update has
   completed. The status does not stay `Idle` while an update is held open.
-- A completion writes no mark when no workload shows a version, or when another
-  version still runs. An older mark then stays. It can stop a later rollback that
-  would have been safe.
+- When a completion keeps older marks, because another version still runs or no
+  workload shows a version, a later failed update is not rolled back by itself.
+- Whoever gets around the same rule can also make the applier mark a release
+  that does not run. The release that runs is then refused, and a failed update
+  is not rolled back, until an administrator recovers (see below).
 - A mark can also stop a safe rollback when only some workloads were marked and
   the migration never ran, or when the applier stopped between the mark and the
   Job. It never allows a wrong one. To go on, install a release with a higher
   version, or let an administrator remove the annotation.
+- An edited record can show a half-installed release as applied, with the status
+  `Idle`. `status.drift` then names the objects that differ.
 - Run one replica of the applier. The lock that keeps a second one out is part of
   the `PlatformState`. If someone forges it and two appliers run at once, one may
   overwrite a mark of the other. This case is not tested.
 - Delete approvals of releases you no longer want to go back to. With cosign keys
   configured, also a rollback needs the approval of the old release.
+
+**Recovering from a wrong mark.** When the applier refuses the release you need
+with `point_of_no_return`, do one of these. Each one replaces the wrong mark once
+the release completes:
+
+- **Install a newer release.** This is the simplest way.
+- **Install the marked release after all.** Create a `ReleaseApproval` for it and
+  change a setting, so that the applier installs it again.
+- **Return to the release that runs.** Do this only when you are sure that no
+  migration that cannot be undone has started. First restore the record (see
+  "Restoring a backup" below), so that `status.applied` names that release. Set
+  the policy to `manual` and `release_version` to its version, create a
+  `ReleaseApproval` for it, and change a setting.
+
+A mark of another release also stays while a workload of another version is left
+over. Remove that workload first.
 
 ## Repairing the applier's record
 
