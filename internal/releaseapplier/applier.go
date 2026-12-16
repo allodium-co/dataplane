@@ -484,18 +484,21 @@ func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
 	if err := s.checkApproval(ctx, verified); err != nil {
 		return plannedRelease{}, err
 	}
+	if err := s.checkPromoted(ctx, w, verified); err != nil {
+		return plannedRelease{}, err
+	}
 	return s.plan(ctx, verified)
 }
 
 func (s *session) plan(ctx context.Context, verified verifiedRelease) (plannedRelease, error) {
-	if err := s.checkRequirements(ctx, verified); err != nil {
-		return plannedRelease{}, err
-	}
-	objects, err := s.render(ctx, verified.manifest)
+	running, err := s.runningVersions(ctx)
 	if err != nil {
 		return plannedRelease{}, err
 	}
-	running, err := s.runningVersions(ctx)
+	if err := s.checkRequirements(ctx, verified, running); err != nil {
+		return plannedRelease{}, err
+	}
+	objects, err := s.render(ctx, verified.manifest)
 	if err != nil {
 		return plannedRelease{}, err
 	}

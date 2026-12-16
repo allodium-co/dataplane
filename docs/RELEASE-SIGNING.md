@@ -404,7 +404,11 @@ If the message names `an earlier Job`, a Job of a release that was replaced stil
 waits. Delete that Job, and the update goes on.
 
 Blocked has other reasons too, such as a missing approval. The message always
-says what is needed.
+says what is needed. One of them is about the record itself:
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `not_promoted` | The `PlatformState` names a release that the release verifier has not promoted under the pinned root, for example because it still soaks. A `ReleaseApproval` alone does not replace the promotion. | Wait. The release is installed by itself once the verifier promotes it. If the pinned root changed during an update and a newer release is out, set the policy to `manual` and `release_version` to the release the message names. |
 
 **The watch period.** After the last step the applier watches the platform for 5
 minutes before it records the release as applied. `APPLIER_WATCH_PERIOD` (or
@@ -720,6 +724,10 @@ list. That is why a backup is better.
 Without a record, a release older than the one that runs always needs a
 `ReleaseApproval`. A newer one needs it when it has a migration that cannot be
 undone, and always under the `approve` and `patch-auto` policies.
+
+A release that can only be installed over a later version than the one that runs
+is blocked with the reason `requires_version` or `requirements_unmet`, also
+without a record. Let the applier record the version that runs first.
 
 ### Limits
 
