@@ -3,6 +3,7 @@ package releaseapplier
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -178,11 +179,19 @@ func (s *session) rewriteMarkersTo(ctx context.Context, completed plannedRelease
 		return err
 	}
 	for _, marker := range markers {
-		if err := s.markNoReturn(ctx, marker.carrier, completed.marker()); err != nil {
+		if err := s.markIfStillThere(ctx, marker.carrier, completed.marker()); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *session) markIfStillThere(ctx context.Context, carrier ownedObject, marker string) error {
+	err := s.markNoReturn(ctx, carrier, marker)
+	if isRefusedWith(err, http.StatusNotFound) {
+		return nil
+	}
+	return err
 }
 
 func checkRecordAllowsReturn(status PlatformStatus) error {

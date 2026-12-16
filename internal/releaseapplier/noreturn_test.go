@@ -533,6 +533,29 @@ func TestCompletionRewritesOnlyMarkersThatExist(t *testing.T) {
 	})
 }
 
+func TestMarkedJobThatExpiresDuringTheRewriteDoesNotBlockTheUpdate(t *testing.T) {
+	t.Parallel()
+	u := newContractingUpdate(t)
+	u.wantApplied("1.1.0")
+	next := u.publish("1.2.0", 3)
+	job, _ := u.api.object(migratePath)
+	expiring := mergeObjects(nil, job)
+	child(expiring, "metadata")["name"] = "expiring"
+	u.api.put(t, jobsPath+"/expiring", expiring)
+	expired := false
+	u.api.onRequest(func(verb, path string) {
+		if verb == http.MethodPatch && path == jobsPath+"/expiring" {
+			expired = true
+			u.api.drop(path)
+		}
+	})
+	u.wantApplied("1.2.0")
+	if !expired {
+		t.Error("control: the Job was not marked again, so it did not expire meanwhile")
+	}
+	u.wantMarkers(map[string]string{webPath: markerOf("1.2.0", next)})
+}
+
 func TestCompletedMigrationDoesNotStopTheReturnToItsOwnRelease(t *testing.T) {
 	t.Parallel()
 	u := newContractingUpdate(t)

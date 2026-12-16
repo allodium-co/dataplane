@@ -543,8 +543,8 @@ classes counts.
   name different releases, each gets all the names, with commas between them.
   Like the other annotation, it is never on the pods and restarts nothing.
 
-**What the mark decides.** The applier reads it from the cluster, so an edited
-`PlatformState` does not change the answer:
+**What the mark decides.** The applier reads it from the cluster, so editing the
+`PlatformState` does not remove a mark that exists:
 
 - A rollback needs every mark to name exactly the release to go back to.
 - Anything else the applier installs, also a change of settings, must for every
@@ -576,6 +576,12 @@ one, unless the policy is `manual`, `release_version` names it, and a
 - Once an administrator names the older release under `manual` and it has an
   approval, also one from before the migration, an edited `PlatformState` can
   make the applier install it over the migration.
+- The marks rely on the rule that only the applier writes the status of the
+  `PlatformState` (see "Repairing the applier's record" below). Whoever gets
+  around that rule can make a migration run without a mark. An older release that
+  still has a `ReleaseApproval` can then be installed over it. Delete approvals
+  of releases you no longer want to go back to. With cosign keys configured, also
+  a rollback needs the approval of the old release.
 - A mark can stop a rollback that would have been safe: when only some workloads
   were marked and the migration never ran, when the applier stopped between the
   mark and the Job, or when the marks were not rewritten because another version
