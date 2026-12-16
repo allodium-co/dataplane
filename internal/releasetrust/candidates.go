@@ -108,15 +108,7 @@ func (f installFloor) admits(cand targetCandidate) bool {
 	if sequence < f.minimum || sequence <= f.installed {
 		return false
 	}
-	if !f.hasVersion {
-		return true
-	}
-	order := CompareSemVer(cand.ver, f.version)
-	return order > 0 || order == 0 && f.mayReissueVersion()
-}
-
-func (f installFloor) mayReissueVersion() bool {
-	return f.revoked || f.installed > 0
+	return !f.hasVersion || CompareSemVer(cand.ver, f.version) >= 0
 }
 
 func (f installFloor) refusal(cand targetCandidate) error {

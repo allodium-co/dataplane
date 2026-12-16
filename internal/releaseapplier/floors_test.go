@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
@@ -88,12 +89,12 @@ func TestRaiseFloorMovesTheWholeRootLineage(t *testing.T) {
 func TestLowerSequenceIsARollback(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, installing("1.1.0"))
-	h.publish("1.0.0", 1)
+	h.publish("1.1.5", 1)
 	h.publish("1.1.0", 2)
 	h.wantApplied("1.1.0")
 	h.api.drop(releasePath("1.1.0"))
 	h.api.forgetWrites()
-	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.0.0")
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.1.5")
 	h.wantBlocked(string(releasetrust.ReasonRollback))
 	h.wantNoPlatformWrites()
 }
@@ -101,7 +102,7 @@ func TestLowerSequenceIsARollback(t *testing.T) {
 func TestRootChangeKeepsTheFloor(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, installing("1.1.0"))
-	h.publish("1.0.0", 1)
+	h.publish("1.1.5", 1)
 	h.publish("1.1.0", 2)
 	h.wantApplied("1.1.0")
 	h.feed.writeRoot(2, releasetrust.LogProofRequired)
@@ -112,8 +113,8 @@ func TestRootChangeKeepsTheFloor(t *testing.T) {
 	}
 
 	h.cfg.PinnedRoot = h.feed.files["metadata/2.root.json"]
-	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.0.0")
-	h.publish("1.0.0", 1)
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.1.5")
+	h.publish("1.1.5", 1)
 	h.api.drop(releasePath("1.1.0"))
 	h.api.forgetWrites()
 	h.wantBlocked(string(releasetrust.ReasonRollback))
@@ -254,6 +255,23 @@ func TestUnrelatedRootStartsItsOwnSequenceOnlyWhenTold(t *testing.T) {
 		t.Errorf("floors = %+v, want one for each root", status.Floors)
 	}
 	h.wantWritten(http.MethodPatch+" "+webPath, true)
+}
+
+func TestUnrelatedRootMaySignTheAppliedVersionAgainOnlyWhenTold(t *testing.T) {
+	t.Parallel()
+	h := unknownRootAfter(t, 50)
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.1.0")
+	reissued := h.publish("1.1.0", 3, withManifest(func(m *release.Manifest) { m.Disruption = release.DisruptionNone }))
+	h.api.forgetWrites()
+	if status := h.wantBlocked(string(releasetrust.ReasonRollback)); status.Applied.Digest == reissued {
+		t.Fatalf("applied = %+v, want the release of the earlier root kept", status.Applied)
+	}
+	h.wantNoPlatformWrites()
+
+	h.resetFloorForPinnedRoot()
+	if status := h.wantApplied("1.1.0"); status.Applied.Digest != reissued || status.Applied.RootFingerprint != h.applier.pinned {
+		t.Errorf("applied = %+v, want the release the new root signed", status.Applied)
+	}
 }
 
 func TestReturningToAnEarlierRootKeepsItsFloor(t *testing.T) {
