@@ -95,7 +95,7 @@ func TestReleaseCLICannotPublishASecondListUnderAPublishedVersionThatDropsTheRev
 	if err != nil || string(kept) != string(published) {
 		t.Fatalf("published copy = %q, err = %v, want it kept as %q", kept, err, published)
 	}
-	if err := os.WriteFile(o.revocationsPath(), kept, 0o600); err != nil {
+	if err := os.WriteFile(o.revocationsPath(), published, 0o600); err != nil {
 		t.Fatalf("follow the advice: %v", err)
 	}
 	o.mustRun(refresh...)
