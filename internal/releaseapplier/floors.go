@@ -137,8 +137,14 @@ func (s *session) foreignRootHint() string {
 	return fmt.Sprintf("no release was applied under the pinned root yet. If it is a rotation of an earlier root, what was recorded must stay: the feed is serving older data, or an unrelated root was pinned in between (see docs/RELEASE-SIGNING.md). Only for an unrelated root with its own releases, set %s=%s", ResetFloorVariable, s.pinned)
 }
 
+func (s *session) floorLiftedByReset() Floor {
+	return highestFloor(slices.DeleteFunc(slices.Clone(s.state.Status.Floors), func(floor Floor) bool {
+		return floor.knows(s.pinned)
+	}))
+}
+
 func liftedByReset(floor Floor) string {
-	lifted := "the feed versions recorded for other roots"
+	lifted := "the feed versions recorded for roots not known to lead to it"
 	if floor.RootFingerprint == "" {
 		return lifted
 	}
@@ -150,12 +156,12 @@ func (s *session) announceReset(ctx context.Context) {
 		return
 	}
 	s.resetAnnounced = true
-	floor := highestFloor(s.state.Status.Floors)
+	floor := s.floorLiftedByReset()
 	slog.Warn("release applier ignores its floor for a new pinned root", "floor_sequence", floor.Sequence, "floor_root", floor.RootFingerprint, "pinned_root", s.pinned)
 	if s.deps.Events == nil {
 		return
 	}
-	message := fmt.Sprintf("%s: %s do not hold for pinned root %s", ResetFloorVariable, liftedByReset(floor), s.pinned)
+	message := fmt.Sprintf("%s is in effect for pinned root %s: %s do not hold", ResetFloorVariable, s.pinned, liftedByReset(floor))
 	if err := s.deps.Events.Record(ctx, "Warning", FloorResetEventReason, PlatformStateObjectName, message); err != nil {
 		slog.Warn("release applier could not record the floor reset event", "err", err)
 	}

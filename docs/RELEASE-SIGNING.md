@@ -270,8 +270,9 @@ the pin moves.
 
 What the setting does:
 
-- **It lifts** the feed versions and the sequence floor recorded for other
-  roots. The applier records a `FloorReset` warning event.
+- **It lifts** the feed versions and the sequence floor recorded for every other
+  root, except those in the next point. The applier records a `FloorReset`
+  warning event.
 - **It does not lift** what was recorded for the pinned root itself, or for an
   earlier root whose record names the pinned root as its active root.
 - **It ends** when the first release is applied under the pinned root. From then
@@ -280,9 +281,12 @@ What the setting does:
 
 **A rotation after an unrelated root was pinned** can be refused because of the
 unrelated root's versions. Do not set the reset right away, since that could
-also lift the records of the repository itself. First pin the earlier root of
-the repository again, and wait until its entry in `feedRecords` names the new
-root as `activeRootFingerprint`. Then pin the new root with the setting.
+also lift the records of the repository itself. First pin the root of the
+repository that was pinned **last** before the unrelated one, not an older one,
+and wait until its entry in `feedRecords` names the new root as
+`activeRootFingerprint`. Then pin the new root with the setting. The setting
+keeps only records that name the new root, and an older root's record may lack a
+revocation or a hold that was seen later.
 
 **Known limit:** moving the pin back to a root that a release was already
 applied under needs no setting, so that an install can move between two

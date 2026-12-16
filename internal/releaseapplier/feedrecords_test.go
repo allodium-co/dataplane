@@ -359,6 +359,28 @@ func TestResetIsAnnouncedOnceAndNeverLowersAFloor(t *testing.T) {
 	}
 }
 
+func TestResetNamesOnlyAFloorItLifts(t *testing.T) {
+	t.Parallel()
+	kept := Floor{RootFingerprint: fingerprint("ancestor"), ActiveRootFingerprint: fingerprint("pinned"), Sequence: 9}
+	lifted := Floor{RootFingerprint: fingerprint("other"), ActiveRootFingerprint: fingerprint("other"), Sequence: 4}
+	for name, tc := range map[string]struct {
+		floors []Floor
+		want   Floor
+	}{
+		"no floor":           {nil, Floor{}},
+		"only one it keeps":  {[]Floor{kept}, Floor{}},
+		"one lower than its": {[]Floor{kept, lifted}, lifted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := &session{Applier: &Applier{pinned: fingerprint("pinned")}, state: PlatformState{Status: PlatformStatus{Floors: tc.floors}}}
+			if got := s.floorLiftedByReset(); got != tc.want {
+				t.Errorf("lifted floor = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResetWorksWithoutItsEvent(t *testing.T) {
 	t.Parallel()
 	for name, hide := range map[string]func(h *harness){
