@@ -179,19 +179,7 @@ func TestApplierRefusesAHeldRelease(t *testing.T) {
 	t.Parallel()
 	h := newApplierHarness(t)
 	digest := h.offer("1.0.0", 1)
-	raw, err := releasetrust.SignHold(releasetrust.Hold{
-		Schema:   release.CurrentSchemaVersion,
-		Digest:   digest,
-		Reason:   "halt rollout",
-		IssuedAt: h.repo.now.Add(-time.Minute).Format(time.RFC3339),
-		Expires:  h.repo.now.Add(24 * time.Hour).Format(time.RFC3339),
-	}, h.repo.targetKeys[0].signer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.feed.mu.Lock()
-	h.repo.placeListedHold(digest, raw)
-	h.feed.mu.Unlock()
+	h.hold(digest)
 	h.wantRefused(string(releasetrust.ReasonHeld))
 	h.wantEmptyPlatform()
 }
