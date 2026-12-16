@@ -545,7 +545,10 @@ func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, 
 	if err != nil {
 		return Release{}, err
 	}
-	running := v.runningInstall(ctx, facts, res)
+	running, err := v.runningInstall(ctx, facts, res)
+	if err != nil {
+		return Release{}, err
+	}
 	rendered, chartErr := v.renderCandidates(ctx, res.Candidates, render, running)
 	if chartErr != nil {
 		return v.handleRefusal(ctx, wrapChartRefusal(chartErr))
@@ -609,13 +612,19 @@ func (v *Verifier) readInstallFacts(ctx context.Context) (installconfig.Facts, R
 	return facts, render, nil
 }
 
-func (v *Verifier) runningInstall(ctx context.Context, facts installconfig.Facts, res releasetrust.Result) RunningInstall {
+func (v *Verifier) runningInstall(ctx context.Context, facts installconfig.Facts, res releasetrust.Result) (RunningInstall, error) {
+	manifests := make([]release.Manifest, 0, len(res.Candidates))
+	for _, cand := range res.Candidates {
+		manifests = append(manifests, cand.Manifest)
+	}
+	kubeVersion, err := ReadKubeVersion(ctx, v.cfg.KubeVersion, manifests...)
+	if err != nil {
+		return RunningInstall{}, err
+	}
 	running := NewRunningInstall(facts, v.install, res.RunningSequence)
 	running.Updater = v.cfg.RunningUpdater
-	if slices.ContainsFunc(res.Candidates, func(cand releasetrust.Candidate) bool { return cand.Manifest.Requires.Kubernetes != "" }) {
-		running.KubeVersion = ReadKubeVersion(ctx, v.cfg.KubeVersion)
-	}
-	return running
+	running.KubeVersion = kubeVersion
+	return running, nil
 }
 
 func (v *Verifier) validateCandidateNamespaces(candidates []releasetrust.Candidate) error {

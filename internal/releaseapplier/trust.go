@@ -159,9 +159,15 @@ func (s *session) currentInstall(manifest *release.Manifest) releaseverifier.Ins
 }
 
 func (s *session) checkRequirements(ctx context.Context, verified verifiedRelease) error {
+	kubeVersion, err := releaseverifier.ReadKubeVersion(ctx, s.deps.KubeVersion, verified.manifest)
+	if err != nil {
+		return err
+	}
 	running := releaseverifier.NewRunningInstall(s.facts, s.currentInstall(verified.installedManifest), verified.runningSequence)
-	if verified.manifest.Requires.Kubernetes != "" {
-		running.KubeVersion = releaseverifier.ReadKubeVersion(ctx, s.deps.KubeVersion)
+	running.KubeVersion = kubeVersion
+	if op, partial := s.partlyAppliedRelease(); partial && running.Fresh && op.Digest != verified.digest {
+		running.Fresh = false
+		running.HalfInstalledFirst = op.Version
 	}
 	reqs := releaseverifier.EvaluateRequirements(verified.manifest, running)
 	if reqs.Status.Met {

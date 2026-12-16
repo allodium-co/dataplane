@@ -34,6 +34,8 @@ type RunningInstall struct {
 	Fresh    bool
 	Version  string
 	Sequence int64
+
+	HalfInstalledFirst string
 }
 
 func NewRunningInstall(facts installconfig.Facts, installed Install, sequence int64) RunningInstall {
@@ -129,8 +131,10 @@ func unmetSequence(needed int64, running RunningInstall) string {
 	switch {
 	case running.Fresh || needed <= running.Sequence:
 		return ""
+	case running.HalfInstalledFirst != "":
+		return fmt.Sprintf("needs %d, %s", needed, completeFirst(running.HalfInstalledFirst))
 	case running.Sequence <= 0:
-		return fmt.Sprintf("needs %d, the sequence of the applied release is unknown", needed)
+		return fmt.Sprintf("needs %d, the sequence of the applied release is unknown: apply a release of this feed that does not need one first", needed)
 	default:
 		return fmt.Sprintf("needs %d, the install has %d: apply a release with sequence %d or higher first", needed, running.Sequence, needed)
 	}
@@ -200,11 +204,17 @@ func unmetFromVersion(migrations []release.Migration, running RunningInstall) st
 	switch {
 	case needed == "" || running.Fresh || versionMeets(running.Version, needed):
 		return ""
+	case running.HalfInstalledFirst != "":
+		return fmt.Sprintf("needs %s, %s", needed, completeFirst(running.HalfInstalledFirst))
 	case running.Version == "":
 		return fmt.Sprintf("needs %s, the applied version is unknown", needed)
 	default:
 		return fmt.Sprintf("needs %s, the install has %s: apply %s first", needed, running.Version, needed)
 	}
+}
+
+func completeFirst(version string) string {
+	return fmt.Sprintf("the first release %s is only half-installed: complete it first", version)
 }
 
 func highestFromVersion(migrations []release.Migration) string {

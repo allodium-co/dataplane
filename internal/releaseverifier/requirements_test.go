@@ -45,28 +45,29 @@ func TestEvaluateRequirements(t *testing.T) {
 		blocked []string
 		message string
 	}{
-		"all met":              {func(*RunningInstall) {}, nil, ""},
-		"newer install":        {func(r *RunningInstall) { r.CRDRevision, r.ModuleVersion, r.KubeVersion = 21, "v1.10.0", "v1.40.1" }, nil, ""},
-		"fresh install":        {func(r *RunningInstall) { r.Fresh, r.Version, r.Sequence = true, "", 0 }, nil, ""},
-		"old updater":          {func(r *RunningInstall) { r.Updater = 1 }, []string{"updater"}, "updater needs 2, this updater is 1"},
-		"old CRDs":             {func(r *RunningInstall) { r.CRDRevision = 19 }, []string{"crd_revision"}, "crd_revision needs 20, the install has 19: apply the data-plane Terraform module again"},
-		"unknown CRDs":         {func(r *RunningInstall) { r.CRDRevision = 0 }, []string{"crd_revision"}, "install-config has no valid crd_revision key: apply the data-plane Terraform module again"},
-		"old config schema":    {func(r *RunningInstall) { r.ConfigSchema = 1 }, []string{"config_schema"}, "config_schema needs 3, the install has 1: apply the data-plane Terraform module again"},
-		"unknown schema":       {func(r *RunningInstall) { r.ConfigSchema = 0 }, []string{"config_schema"}, "config_schema needs 3, unknown"},
-		"old sequence":         {func(r *RunningInstall) { r.Sequence = 6 }, []string{"upgrade_from_sequence"}, "upgrade_from_sequence needs 7, the install has 6"},
-		"unknown sequence":     {func(r *RunningInstall) { r.Sequence = 0 }, []string{"upgrade_from_sequence"}, "the sequence of the applied release is unknown"},
-		"old module":           {func(r *RunningInstall) { r.ModuleVersion = "1.4.9" }, []string{"module"}, "module needs 1.5.0, the install has 1.4.9: apply the data-plane Terraform module again"},
-		"module prerelease":    {func(r *RunningInstall) { r.ModuleVersion = "1.5.0-rc.1" }, []string{"module"}, "the install has 1.5.0-rc.1"},
-		"unreadable module":    {func(r *RunningInstall) { r.ModuleVersion = "zzz" }, []string{"module"}, "the install has zzz"},
-		"unknown module":       {func(r *RunningInstall) { r.ModuleVersion = "" }, []string{"module"}, "install-config has no module_version key: apply the data-plane Terraform module again"},
-		"old cluster":          {func(r *RunningInstall) { r.KubeVersion = "v1.30.9-gke.1" }, []string{"kubernetes"}, "kubernetes needs 1.31, the cluster has v1.30.9-gke.1"},
-		"unreadable cluster":   {func(r *RunningInstall) { r.KubeVersion = "v9.x" }, []string{"kubernetes"}, "the cluster has v9.x"},
-		"short cluster":        {func(r *RunningInstall) { r.KubeVersion = "v9" }, []string{"kubernetes"}, "the cluster has v9"},
-		"unknown cluster":      {func(r *RunningInstall) { r.KubeVersion = "" }, []string{"kubernetes"}, "the API server did not report the cluster's version"},
-		"old applied version":  {func(r *RunningInstall) { r.Version = "1.4.0" }, []string{"requires_from_version"}, "requires_from_version needs 1.5.0, the install has 1.4.0: apply 1.5.0 first"},
-		"unknown applied":      {func(r *RunningInstall) { r.Version = "" }, []string{"requires_from_version"}, "the applied version is unknown"},
-		"several at once":      {func(r *RunningInstall) { r.CRDRevision, r.KubeVersion = 1, "" }, []string{"crd_revision", "kubernetes"}, "; kubernetes needs 1.31"},
-		"nothing known at all": {func(r *RunningInstall) { *r = RunningInstall{} }, []string{"updater", "crd_revision", "config_schema", "upgrade_from_sequence", "module", "kubernetes", "requires_from_version"}, ""},
+		"all met":                      {func(*RunningInstall) {}, nil, ""},
+		"newer install":                {func(r *RunningInstall) { r.CRDRevision, r.ModuleVersion, r.KubeVersion = 21, "v1.10.0", "v1.40.1" }, nil, ""},
+		"fresh install":                {func(r *RunningInstall) { r.Fresh, r.Version, r.Sequence = true, "", 0 }, nil, ""},
+		"old updater":                  {func(r *RunningInstall) { r.Updater = 1 }, []string{"updater"}, "updater needs 2, this updater is 1"},
+		"old CRDs":                     {func(r *RunningInstall) { r.CRDRevision = 19 }, []string{"crd_revision"}, "crd_revision needs 20, the install has 19: apply the data-plane Terraform module again"},
+		"unknown CRDs":                 {func(r *RunningInstall) { r.CRDRevision = 0 }, []string{"crd_revision"}, "install-config has no valid crd_revision key: apply the data-plane Terraform module again"},
+		"old config schema":            {func(r *RunningInstall) { r.ConfigSchema = 1 }, []string{"config_schema"}, "config_schema needs 3, the install has 1: apply the data-plane Terraform module again"},
+		"unknown schema":               {func(r *RunningInstall) { r.ConfigSchema = 0 }, []string{"config_schema"}, "config_schema needs 3, unknown"},
+		"old sequence":                 {func(r *RunningInstall) { r.Sequence = 6 }, []string{"upgrade_from_sequence"}, "upgrade_from_sequence needs 7, the install has 6"},
+		"unknown sequence":             {func(r *RunningInstall) { r.Sequence = 0 }, []string{"upgrade_from_sequence"}, "the sequence of the applied release is unknown"},
+		"old module":                   {func(r *RunningInstall) { r.ModuleVersion = "1.4.9" }, []string{"module"}, "module needs 1.5.0, the install has 1.4.9: apply the data-plane Terraform module again"},
+		"module prerelease":            {func(r *RunningInstall) { r.ModuleVersion = "1.5.0-rc.1" }, []string{"module"}, "the install has 1.5.0-rc.1"},
+		"unreadable module":            {func(r *RunningInstall) { r.ModuleVersion = "zzz" }, []string{"module"}, "the install has zzz"},
+		"unknown module":               {func(r *RunningInstall) { r.ModuleVersion = "" }, []string{"module"}, "install-config has no module_version key: apply the data-plane Terraform module again"},
+		"old cluster":                  {func(r *RunningInstall) { r.KubeVersion = "v1.30.9-gke.1" }, []string{"kubernetes"}, "kubernetes needs 1.31, the cluster has v1.30.9-gke.1"},
+		"unreadable cluster":           {func(r *RunningInstall) { r.KubeVersion = "v9.x" }, []string{"kubernetes"}, "the cluster has v9.x"},
+		"short cluster":                {func(r *RunningInstall) { r.KubeVersion = "v9" }, []string{"kubernetes"}, "the cluster has v9"},
+		"unknown cluster":              {func(r *RunningInstall) { r.KubeVersion = "" }, []string{"kubernetes"}, "the API server did not report the cluster's version"},
+		"old applied version":          {func(r *RunningInstall) { r.Version = "1.4.0" }, []string{"requires_from_version"}, "requires_from_version needs 1.5.0, the install has 1.4.0: apply 1.5.0 first"},
+		"unknown applied":              {func(r *RunningInstall) { r.Version = "" }, []string{"requires_from_version"}, "the applied version is unknown"},
+		"half-installed first release": {func(r *RunningInstall) { r.Version, r.Sequence, r.HalfInstalledFirst = "", 0, "1.4.0" }, []string{"upgrade_from_sequence", "requires_from_version"}, "the first release 1.4.0 is only half-installed: complete it first"},
+		"several at once":              {func(r *RunningInstall) { r.CRDRevision, r.KubeVersion = 1, "" }, []string{"crd_revision", "kubernetes"}, "; kubernetes needs 1.31"},
+		"nothing known at all":         {func(r *RunningInstall) { *r = RunningInstall{} }, []string{"updater", "crd_revision", "config_schema", "upgrade_from_sequence", "module", "kubernetes", "requires_from_version"}, ""},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -106,18 +107,25 @@ func TestNewRunningInstall(t *testing.T) {
 
 func TestReadKubeVersion(t *testing.T) {
 	t.Parallel()
-	if got := ReadKubeVersion(t.Context(), nil); got != "" {
-		t.Errorf("no reader = %q", got)
+	requiring := release.Manifest{Requires: release.Requirements{Kubernetes: "1.30"}}
+	if got, err := ReadKubeVersion(t.Context(), nil, requiring); got != "" || err != nil {
+		t.Errorf("no reader = %q, %v", got, err)
+	}
+	if got, err := ReadKubeVersion(t.Context(), staticKubeVersion("v1.33.2"), release.Manifest{}); got != "" || err != nil {
+		t.Errorf("read %q, %v although no release requires it", got, err)
 	}
 	for name, tc := range map[string]struct {
 		status int
 		body   string
 		want   string
+		retry  bool
 	}{
-		"reported":   {http.StatusOK, `{"gitVersion":"v1.33.2"}`, "v1.33.2"},
-		"forbidden":  {http.StatusForbidden, `{}`, ""},
-		"empty":      {http.StatusOK, `{}`, ""},
-		"unreadable": {http.StatusOK, `nope`, ""},
+		"reported":   {http.StatusOK, `{"gitVersion":"v1.33.2"}`, "v1.33.2", false},
+		"forbidden":  {http.StatusForbidden, `{}`, "", false},
+		"empty":      {http.StatusOK, `{}`, "", false},
+		"unreadable": {http.StatusOK, `nope`, "", true},
+		"overloaded": {http.StatusTooManyRequests, `{}`, "", true},
+		"broken":     {http.StatusServiceUnavailable, `{}`, "", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -130,14 +138,15 @@ func TestReadKubeVersion(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			reader := NewK8sKubeVersionReader(k8sclient.NewWithBaseURL(srv.URL, "", srv.Client()))
-			if got := ReadKubeVersion(t.Context(), reader); got != tc.want {
-				t.Errorf("version = %q, want %q", got, tc.want)
+			if got, err := ReadKubeVersion(t.Context(), reader, requiring); got != tc.want || (err != nil) != tc.retry {
+				t.Errorf("version = %q, %v, want %q and an error %t", got, err, tc.want, tc.retry)
 			}
 		})
 	}
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
-	if got := ReadKubeVersion(t.Context(), NewK8sKubeVersionReader(k8sclient.NewWithBaseURL(gone.URL, "", gone.Client()))); got != "" {
-		t.Errorf("unreachable API server = %q", got)
+	reader := NewK8sKubeVersionReader(k8sclient.NewWithBaseURL(gone.URL, "", gone.Client()))
+	if _, err := ReadKubeVersion(t.Context(), reader, requiring); err == nil {
+		t.Error("an unreachable API server passed for an unknown version")
 	}
 }

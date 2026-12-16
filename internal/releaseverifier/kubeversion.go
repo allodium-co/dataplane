@@ -3,11 +3,12 @@ package releaseverifier
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 
+	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 )
 
@@ -28,8 +29,12 @@ func (r *K8sKubeVersionReader) KubeVersion(ctx context.Context) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("get the cluster version: %w", err)
 	}
-	if status != http.StatusOK {
+	if status >= http.StatusInternalServerError || status == http.StatusTooManyRequests {
 		return "", fmt.Errorf("get the cluster version: HTTP %d", status)
+	}
+	if status != http.StatusOK {
+		slog.Warn("the API server does not report the cluster version", "status", status)
+		return "", nil
 	}
 	var info struct {
 		GitVersion string `json:"gitVersion"`
@@ -37,20 +42,13 @@ func (r *K8sKubeVersionReader) KubeVersion(ctx context.Context) (string, error) 
 	if err := json.Unmarshal(body, &info); err != nil {
 		return "", fmt.Errorf("decode the cluster version: %w", err)
 	}
-	if info.GitVersion == "" {
-		return "", errors.New("the API server reports no version")
-	}
 	return info.GitVersion, nil
 }
 
-func ReadKubeVersion(ctx context.Context, reader KubeVersionReader) string {
-	if reader == nil {
-		return ""
+func ReadKubeVersion(ctx context.Context, reader KubeVersionReader, manifests ...release.Manifest) (string, error) {
+	needed := slices.ContainsFunc(manifests, func(m release.Manifest) bool { return m.Requires.Kubernetes != "" })
+	if reader == nil || !needed {
+		return "", nil
 	}
-	version, err := reader.KubeVersion(ctx)
-	if err != nil {
-		slog.Warn("the cluster version is unknown", "err", err)
-		return ""
-	}
-	return version
+	return reader.KubeVersion(ctx)
 }

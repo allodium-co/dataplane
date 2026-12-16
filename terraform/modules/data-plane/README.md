@@ -335,6 +335,10 @@ status names the requirement, what the release needs and what the install
 has. To unblock it, apply `modules/crds` and then this module again, both in
 the version that comes with the release.
 
+The sum is read before the compute chart runs. If you let that chart install
+the CRDs instead of applying `modules/crds` first, the key is `0` after the
+first apply, and releases stay `Blocked` until you apply this module once more.
+
 ### Upgrading from 0.1.0 or a Helm-installed cluster
 
 A cluster installed by module version 0.1.0, or by a plain `helm install` of
