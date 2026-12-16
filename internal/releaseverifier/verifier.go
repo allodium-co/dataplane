@@ -530,42 +530,63 @@ func markReleaseHeld(item Release, holdInfo *HoldInfo, msg string, now time.Time
 	return item
 }
 
+type offeredReleases struct {
+	result   releasetrust.Result
+	offer    installOffer
+	rendered [][]RenderedObject
+}
+
 func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, currentRel Release, podDriftCount int) (Release, error) {
-	res, err := v.withoutSettledReplacements(ctx, res)
+	settled, err := v.settledReplacements(ctx, res.RunningSequence)
 	if err != nil {
 		return Release{}, err
 	}
+	res.Candidates = settled.without(res.Candidates)
 	if len(res.Candidates) == 0 {
 		return v.handleUpToDate(ctx, res, currentRel)
 	}
+	offered, err := v.offerReleases(ctx, res, settled)
+	if _, refused := releasetrust.ReasonOf(err); refused {
+		return v.handleRefusal(ctx, err)
+	}
+	if err != nil {
+		return Release{}, err
+	}
+	v.state = offered.result.State
+	return v.commitVerifiedResult(ctx, offered, podDriftCount)
+}
+
+func (v *Verifier) offerReleases(ctx context.Context, res releasetrust.Result, settled settledReplacements) (offeredReleases, error) {
 	if err := v.validateCandidateNamespaces(res.Candidates); err != nil {
-		return v.handleRefusal(ctx, wrapNamespaceRefusal(err))
+		return offeredReleases{}, wrapNamespaceRefusal(err)
 	}
 	facts, render, err := v.readInstallFacts(ctx)
 	if err != nil {
-		return Release{}, err
+		return offeredReleases{}, err
 	}
 	running, err := v.runningInstall(ctx, facts, res)
 	if err != nil {
-		return Release{}, err
+		return offeredReleases{}, err
 	}
-	rendered, chartErr := v.renderCandidates(ctx, res.Candidates, render, running)
-	if chartErr != nil {
-		return v.handleRefusal(ctx, wrapChartRefusal(chartErr))
+	res, offer, err := v.offerEarlierReleases(ctx, res, running, settled)
+	if err != nil {
+		return offeredReleases{}, err
 	}
-	v.state = res.State
-	return v.commitVerifiedResult(ctx, res, rendered, running, podDriftCount)
+	rendered, err := v.renderCandidates(ctx, res.Candidates, render, offer.running)
+	if err != nil {
+		return offeredReleases{}, wrapChartRefusal(err)
+	}
+	return offeredReleases{result: res, offer: offer, rendered: rendered}, nil
 }
 
 func (v *Verifier) commitVerifiedResult(
 	ctx context.Context,
-	res releasetrust.Result,
-	rendered [][]RenderedObject,
-	running RunningInstall,
+	offered offeredReleases,
 	podDriftCount int,
 ) (Release, error) {
 	now := v.cfg.Now().UTC()
-	prepared, promotions, err := v.prepareVerifiedCandidates(ctx, res, rendered, running, now)
+	res := offered.result
+	prepared, promotions, err := v.prepareVerifiedCandidates(ctx, offered, now)
 	if err != nil {
 		return Release{}, err
 	}
@@ -677,15 +698,14 @@ type evaluatedCandidate struct {
 
 func (v *Verifier) prepareVerifiedCandidates(
 	ctx context.Context,
-	res releasetrust.Result,
-	rendered [][]RenderedObject,
-	running RunningInstall,
+	offered offeredReleases,
 	now time.Time,
 ) ([]Release, []verifiedReleasePromotion, error) {
+	res := offered.result
 	prepared := make([]Release, 0, len(res.Candidates))
 	promotions := make([]verifiedReleasePromotion, 0, len(res.Candidates))
 	for i, cand := range res.Candidates {
-		rel, promo, err := v.evaluateVerifiedCandidate(ctx, res, cand, rendered[i], running, now)
+		rel, promo, err := v.evaluateVerifiedCandidate(ctx, res, cand, offered.rendered[i], offered.offer, now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -700,7 +720,7 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	res releasetrust.Result,
 	cand releasetrust.Candidate,
 	rendered []RenderedObject,
-	running RunningInstall,
+	offer installOffer,
 	now time.Time,
 ) (Release, verifiedReleasePromotion, error) {
 	diffStatus, driftStatus, err := v.diffIfNeeded(ctx, cand.Manifest.Version, rendered)
@@ -710,7 +730,7 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	existingFirst, hasExistingFirst := v.existingFirstVerifiedAt(ctx, cand)
 	serverTime, serverSkewed := v.observeServerClock(ctx, now)
 	evalFirst := selectEvaluationFirstVerifiedAt(existingFirst, hasExistingFirst, serverTime, serverSkewed, now)
-	reqs := EvaluateRequirements(cand.Manifest, running)
+	reqs := offer.requirements(cand)
 	installed := v.install.withManifest(res.InstalledManifest)
 	decision := v.cfg.PolicyGate.Evaluate(ctx, v.cfg.UpdatePolicy, installed, cand.Manifest, cand.Digest, evalFirst, now)
 	decision = applyObservedClockSkew(decision, serverSkewed)

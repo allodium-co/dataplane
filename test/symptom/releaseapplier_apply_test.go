@@ -237,8 +237,6 @@ func TestApplierNamesTheVersionAMigrationStartsFrom(t *testing.T) {
 	}
 	h.wantPlatform(before)
 
-	clearVerifierFloorAbove := func(version string) { h.remove(h.releasePath(version)) }
-	clearVerifierFloorAbove("1.0.2")
 	h.restart(pin("1.0.1"))
 	h.verifierPoll()
 	h.wantApplied("1.0.1")

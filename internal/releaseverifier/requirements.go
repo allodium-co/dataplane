@@ -3,6 +3,7 @@ package releaseverifier
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -54,6 +55,8 @@ func NewRunningInstall(facts installconfig.Facts, installed Install, sequence in
 type Requirements struct {
 	Status RequirementsStatus
 	unmet  []unmetRequirement
+
+	earlierRelease string
 }
 
 type unmetRequirement struct {
@@ -89,10 +92,25 @@ func EvaluateRequirements(manifest release.Manifest, running RunningInstall) Req
 	return evaluated
 }
 
+func (u unmetRequirement) isEarlierRelease() bool {
+	return u.name == requirementSequence || u.name == RequirementFromVersion
+}
+
+func (r Requirements) needsEarlierRelease() bool {
+	return slices.ContainsFunc(r.unmet, unmetRequirement.isEarlierRelease)
+}
+
+func (r Requirements) onlyNeedsEarlierRelease() bool {
+	return !r.Status.Met && !slices.ContainsFunc(r.unmet, func(u unmetRequirement) bool { return !u.isEarlierRelease() })
+}
+
 func (r Requirements) Message(version string) string {
 	details := make([]string, 0, len(r.unmet))
 	for _, unmet := range r.unmet {
 		details = append(details, unmet.name+" "+unmet.detail)
+	}
+	if r.earlierRelease != "" {
+		details = append(details, r.earlierRelease)
 	}
 	return fmt.Sprintf("release %s blocked by unmet requirements: %s", version, strings.Join(details, "; "))
 }
