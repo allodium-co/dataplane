@@ -22,7 +22,7 @@ var (
 	ErrImageDigestConflict = errors.New("image is listed with different digests")
 	ErrPolarisNotAlone     = errors.New("polaris schema change ships with other component changes")
 	ErrPolarisInPatch      = errors.New("polaris schema change ships in a patch release")
-	ErrRingDelays          = errors.New("rollout ring delays differ from the defaults for the release kind")
+	ErrRingDelays          = errors.New("rollout ring delays differ from the defaults")
 	ErrComponentSet        = errors.New("manifest components differ from the platform components")
 )
 
@@ -219,7 +219,7 @@ func hasAnyPrefix(s string, prefixes []string) bool {
 }
 
 func checkRingDelays(m release.Manifest) error {
-	want := DefaultRingDelays(m.Kind)
+	want := DefaultRingDelays()
 	var got map[release.Ring]int
 	if m.Rollout != nil {
 		got = m.Rollout.RingDelayHours
@@ -227,5 +227,5 @@ func checkRingDelays(m release.Manifest) error {
 	if maps.Equal(want, got) {
 		return nil
 	}
-	return fmt.Errorf("%w: kind %s wants %v, got %v", ErrRingDelays, m.Kind, want, got)
+	return fmt.Errorf("%w: want %v, got %v", ErrRingDelays, want, got)
 }

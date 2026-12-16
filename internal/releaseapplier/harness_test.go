@@ -162,6 +162,7 @@ func newHarnessWithRoot(t *testing.T, mode releasetrust.LogProofMode, configure 
 		PinnedRoot:       h.feed.pinnedRoot,
 		Channel:          release.ChannelStable,
 		Policy:           releaseverifier.UpdatePolicyAuto,
+		ReleaseVersion:   "1.0.0",
 		Namespace:        updaterNamespace,
 		Holder:           "applier-a",
 		StepPollInterval: time.Millisecond,
@@ -206,6 +207,17 @@ func (h *harness) restart() {
 		h.t.Fatalf("NewApplier: %v", err)
 	}
 	h.applier = applier
+}
+
+func (h *harness) reconfigure(policy releaseverifier.UpdatePolicy, releaseVersion string) {
+	h.t.Helper()
+	h.cfg.Policy = policy
+	h.cfg.ReleaseVersion = releaseVersion
+	h.restart()
+}
+
+func installing(version string) func(*Config) {
+	return func(cfg *Config) { cfg.ReleaseVersion = version }
 }
 
 func (h *harness) writeFacts(domain, ready string) {
@@ -253,7 +265,6 @@ func (h *harness) publish(version string, sequence int64, options ...releaseOpti
 		Version:    version,
 		Sequence:   sequence,
 		Channel:    release.ChannelStable,
-		Kind:       release.KindFeature,
 		Disruption: release.DisruptionNone,
 		Source:     release.Source{Repo: "allodium-co/dataplane", Tag: "v" + version, Commit: strings.Repeat("a", 40)},
 		Requires:   release.Requirements{Updater: 1},

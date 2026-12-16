@@ -208,7 +208,7 @@ func buildVerifierChartTGZ(t *testing.T) ([]byte, release.Chart) {
 }
 
 func verifierManifest(version string, seq int64, chart release.Chart) release.Manifest {
-	m := sampleManifest(version, seq, release.KindFeature, 1)
+	m := sampleManifest(version, seq, 1)
 	m.Disruption = release.DisruptionNone
 	m.Components[0].Chart = &chart
 	m.Steps = []release.Step{{
@@ -1504,6 +1504,7 @@ type symptomVersionPolicyGate struct {
 func (g symptomVersionPolicyGate) Evaluate(
 	_ context.Context,
 	_ releaseverifier.UpdatePolicy,
+	_ releaseverifier.Install,
 	manifest release.Manifest,
 	_ release.Digest,
 	_, _ time.Time,
@@ -1514,8 +1515,8 @@ func (g symptomVersionPolicyGate) Evaluate(
 	return releaseverifier.PolicyGateDecision{}
 }
 
-func twoMinorVerifierManifest(version string, seq int64, kind release.Kind, crdRev int, imageDigest string) release.Manifest {
-	m := sampleManifest(version, seq, kind, 1)
+func twoMinorVerifierManifest(version string, seq int64, crdRev int, imageDigest string) release.Manifest {
+	m := sampleManifest(version, seq, releasetrust.UpdaterVersion)
 	m.Requires.CRDRevision = crdRev
 	m.Components[0].Chart = nil
 	m.Components[0].Images = []release.Image{{
@@ -1568,17 +1569,11 @@ func assertEnvtestReleaseAbsent(t *testing.T, label string, items map[string]rel
 	}
 }
 
-func assertEnvtestReleaseAvailable(t *testing.T, updaterNS, name, wantKind, wantDeclaredKind string) {
+func assertEnvtestReleaseAvailable(t *testing.T, updaterNS, name string) {
 	t.Helper()
 	rel := getReleaseFromEnvtest(t, updaterNS, name)
 	if rel.Status.Phase != releaseverifier.PhaseAvailable || !rel.Status.Verified {
 		t.Fatalf("%s/%s status = %+v, want Available verified", updaterNS, name, rel.Status)
-	}
-	if rel.Status.Kind != wantKind {
-		t.Fatalf("%s/%s kind = %q, want %q", updaterNS, name, rel.Status.Kind, wantKind)
-	}
-	if wantDeclaredKind != "" && rel.Status.DeclaredKind != wantDeclaredKind {
-		t.Fatalf("%s/%s declaredKind = %q, want %q", updaterNS, name, rel.Status.DeclaredKind, wantDeclaredKind)
 	}
 }
 
@@ -1591,10 +1586,10 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	img143 := "sha256:" + strings.Repeat("c", 64)
 	img152 := "sha256:" + strings.Repeat("d", 64)
 
-	m142 := twoMinorVerifierManifest("1.4.2", 8, release.KindFeature, 1, img142)
-	m151 := twoMinorVerifierManifest("1.5.1", 10, release.KindFeature, 2, img151)
-	m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
-	m152 := twoMinorVerifierManifest("1.5.2", 12, release.KindSecurity, 2, img152)
+	m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
+	m151 := twoMinorVerifierManifest("1.5.1", 10, 2, img151)
+	m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+	m152 := twoMinorVerifierManifest("1.5.2", 12, 2, img152)
 
 	d142 := h.publish(m142)
 	h.publish(m151)
@@ -1632,8 +1627,8 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	if _, err := v142.PollOnce(timeout(t, 15*time.Second)); err != nil {
 		t.Fatalf("1.4.2 PollOnce: %v", err)
 	}
-	assertEnvtestReleaseAvailable(t, ns142, "release-1.4.3", string(release.KindSecurity), string(release.KindSecurity))
-	assertEnvtestReleaseAvailable(t, ns142, "release-1.5.1", string(release.KindFeature), string(release.KindFeature))
+	assertEnvtestReleaseAvailable(t, ns142, "release-1.4.3")
+	assertEnvtestReleaseAvailable(t, ns142, "release-1.5.1")
 	assertEnvtestReleaseAbsent(t, "1.4.2 dual candidates", listEnvtestReleases(t, store142), "feed-stable")
 
 	allowKey := releaseverifier.AllowListKey(comp142, "trino-coordinator")
@@ -1664,14 +1659,14 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	if _, err := v143.PollOnce(timeout(t, 15*time.Second)); err != nil {
 		t.Fatalf("1.4.3 PollOnce after 1.5.2: %v", err)
 	}
-	assertEnvtestReleaseAvailable(t, ns143, "release-1.5.2", string(release.KindFeature), string(release.KindSecurity))
+	assertEnvtestReleaseAvailable(t, ns143, "release-1.5.2")
 
 	if _, err := v151.PollOnce(timeout(t, 15*time.Second)); err != nil {
 		t.Fatalf("1.5.1 PollOnce after 1.5.2: %v", err)
 	}
-	assertEnvtestReleaseAvailable(t, ns151, "release-1.5.2", string(release.KindSecurity), string(release.KindSecurity))
+	assertEnvtestReleaseAvailable(t, ns151, "release-1.5.2")
 
-	h.revoke(d142, "1.4.2", 8, 11, "critical security defect in 1.4.2")
+	h.revoke(d142, "1.4.2", 8, 11, "critical defect in 1.4.2")
 	nsRec := k8stest.Namespace(t)
 	compRec := k8stest.Namespace(t)
 	saRec, _, _, _ := setupVerifierRBAC(t, nsRec, compRec)
@@ -1704,8 +1699,8 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	if _, err := vRec.PollOnce(timeout(t, 15*time.Second)); err != nil {
 		t.Fatalf("revoked 1.4.2 recovery PollOnce: %v", err)
 	}
-	assertEnvtestReleaseAvailable(t, nsRec, "release-1.4.3", string(release.KindSecurity), string(release.KindSecurity))
-	assertEnvtestReleaseAvailable(t, nsRec, "release-1.5.2", string(release.KindFeature), string(release.KindSecurity))
+	assertEnvtestReleaseAvailable(t, nsRec, "release-1.4.3")
+	assertEnvtestReleaseAvailable(t, nsRec, "release-1.5.2")
 	assertEnvtestReleaseAbsent(t, "revoked 1.4.2 recovery", listEnvtestReleases(t, storeRec), "feed-stable", "release-1.5.1")
 }
 

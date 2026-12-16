@@ -25,8 +25,8 @@ import (
 )
 
 const (
-	DefaultSecuritySoak = 72 * time.Hour
-	DefaultFeatureSoak  = 7 * 24 * time.Hour
+	DefaultSoak         = 72 * time.Hour
+	DefaultMinorSoak    = 7 * 24 * time.Hour
 	DefaultRing         = release.RingStandard
 	DefaultMaxClockSkew = 5 * time.Minute
 
@@ -36,6 +36,8 @@ const (
 	WaitReasonClockSkew     = "clock_skew"
 	WaitReasonManualVersion = "manual_version"
 	WaitReasonRequirements  = "requirements"
+
+	WaitReasonInstalledUnknown = "installed_unknown"
 )
 
 type ReleaseApprovalReader interface {
@@ -223,39 +225,27 @@ func signECDSACosign(payload []byte, pub *ecdsa.PublicKey, signer crypto.Signer)
 type U2PolicyGateConfig struct {
 	PinnedRootFingerprint string
 
-	Approvals         ReleaseApprovalReader
-	ServerClock       ServerClock
-	Ring              release.Ring
-	ReleaseVersion    string
-	RunningVersion    string
-	InstalledManifest *release.Manifest
-	SecuritySoak      *time.Duration
-	FeatureSoak       *time.Duration
-	ApprovalSoak      *time.Duration
-	MaxClockSkew      time.Duration
-	CosignPublicKeys  []string
+	Approvals        ReleaseApprovalReader
+	ServerClock      ServerClock
+	Ring             release.Ring
+	ReleaseVersion   string
+	Soak             *time.Duration
+	MinorSoak        *time.Duration
+	MaxClockSkew     time.Duration
+	CosignPublicKeys []string
 }
 
 type U2PolicyGate struct {
 	pinnedFingerprint string
 
-	approvals         ReleaseApprovalReader
-	serverClock       ServerClock
-	ring              release.Ring
-	releaseVersion    string
-	runningVersion    string
-	installedManifest *release.Manifest
-	securitySoak      time.Duration
-	featureSoak       time.Duration
-	approvalSoak      time.Duration
-	maxClockSkew      time.Duration
-	cosignKeys        []crypto.PublicKey
-}
-
-type soakDurations struct {
-	security time.Duration
-	feature  time.Duration
-	approval time.Duration
+	approvals      ReleaseApprovalReader
+	serverClock    ServerClock
+	ring           release.Ring
+	releaseVersion string
+	soak           time.Duration
+	minorSoak      time.Duration
+	maxClockSkew   time.Duration
+	cosignKeys     []crypto.PublicKey
 }
 
 func NewU2PolicyGate(cfg U2PolicyGateConfig) (*U2PolicyGate, error) {
@@ -263,7 +253,7 @@ func NewU2PolicyGate(cfg U2PolicyGateConfig) (*U2PolicyGate, error) {
 	if err != nil {
 		return nil, err
 	}
-	soaks, err := resolveSoakDurations(cfg)
+	soak, minorSoak, err := resolveSoakDurations(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -281,11 +271,8 @@ func NewU2PolicyGate(cfg U2PolicyGateConfig) (*U2PolicyGate, error) {
 		serverClock:       cfg.ServerClock,
 		ring:              ring,
 		releaseVersion:    strings.TrimSpace(cfg.ReleaseVersion),
-		runningVersion:    strings.TrimSpace(cfg.RunningVersion),
-		installedManifest: cfg.InstalledManifest,
-		securitySoak:      soaks.security,
-		featureSoak:       soaks.feature,
-		approvalSoak:      soaks.approval,
+		soak:              soak,
+		minorSoak:         minorSoak,
 		maxClockSkew:      maxSkew,
 		cosignKeys:        keys,
 	}, nil
@@ -301,20 +288,16 @@ func resolveRing(ring release.Ring) (release.Ring, error) {
 	return ring, nil
 }
 
-func resolveSoakDurations(cfg U2PolicyGateConfig) (soakDurations, error) {
-	sec, err := resolveSoakOverride("security", cfg.SecuritySoak, DefaultSecuritySoak)
+func resolveSoakDurations(cfg U2PolicyGateConfig) (time.Duration, time.Duration, error) {
+	soak, err := resolveSoakOverride("soak", cfg.Soak, DefaultSoak)
 	if err != nil {
-		return soakDurations{}, err
+		return 0, 0, err
 	}
-	feat, err := resolveSoakOverride("feature", cfg.FeatureSoak, DefaultFeatureSoak)
+	minorSoak, err := resolveSoakOverride("minor soak", cfg.MinorSoak, DefaultMinorSoak)
 	if err != nil {
-		return soakDurations{}, err
+		return 0, 0, err
 	}
-	app, err := resolveSoakOverride("approval", cfg.ApprovalSoak, DefaultApprovalSoak)
-	if err != nil {
-		return soakDurations{}, err
-	}
-	return soakDurations{security: sec, feature: feat, approval: app}, nil
+	return soak, minorSoak, nil
 }
 
 func resolveSoakOverride(name string, override *time.Duration, fallback time.Duration) (time.Duration, error) {
@@ -322,7 +305,7 @@ func resolveSoakOverride(name string, override *time.Duration, fallback time.Dur
 		return fallback, nil
 	}
 	if *override < 0 {
-		return 0, fmt.Errorf("%s soak must be non-negative", name)
+		return 0, fmt.Errorf("%s must be non-negative", name)
 	}
 	return *override, nil
 }
@@ -347,6 +330,7 @@ type approvalLookup struct {
 func (g *U2PolicyGate) Evaluate(
 	ctx context.Context,
 	policy UpdatePolicy,
+	installed Install,
 	manifest release.Manifest,
 	manifestDigest release.Digest,
 	firstVerifiedAt, now time.Time,
@@ -359,93 +343,62 @@ func (g *U2PolicyGate) Evaluate(
 		ClockSkewed:  clockSkewed,
 		ApprovalName: matchedApprovalName(lookup),
 	}
+	if reason := g.refusesInstall(policy, installed, manifest.Version); reason != "" {
+		decision.WaitingFor = appendCommonWaitReasons([]string{reason}, decision)
+		return decision
+	}
+	needsApproval := ReleaseNeedsApproval(policy, installed, manifest)
 	if policy == UpdatePolicyManual {
-		return g.evaluateManual(decision, manifest, lookup)
+		return evaluateManual(decision, needsApproval, lookup)
 	}
-	return g.evaluateAutomatic(decision, policy, manifest, lookup, firstVerifiedAt, evalNow)
+	decision.Approved = approvalSatisfied(needsApproval, lookup)
+	g.applySoak(&decision, manifest, installed, needsApproval, lookup, firstVerifiedAt, evalNow)
+	decision.WaitingFor = buildWaitingFor(decision)
+	return decision
 }
 
-func (g *U2PolicyGate) evaluateManual(
+func (g *U2PolicyGate) refusesInstall(policy UpdatePolicy, installed Install, version string) string {
+	_, known := installed.Known()
+	if !known && !installed.Fresh() {
+		return WaitReasonInstalledUnknown
+	}
+	onlyPinned := policy == UpdatePolicyManual || installed.Fresh()
+	if onlyPinned && (g.releaseVersion == "" || version != g.releaseVersion) {
+		return WaitReasonManualVersion
+	}
+	return ""
+}
+
+func evaluateManual(
 	decision PolicyGateDecision,
-	manifest release.Manifest,
+	needsApproval bool,
 	lookup approvalLookup,
 ) PolicyGateDecision {
-	if g.releaseVersion == "" || manifest.Version != g.releaseVersion {
-		decision.WaitingFor = appendCommonWaitReasons([]string{WaitReasonManualVersion}, decision)
-		return decision
-	}
 	decision.SoakSatisfied = true
-	needsApproval := hasIrreversibleMigration(manifest.Migrations)
 	decision.Approved = approvalSatisfied(needsApproval, lookup)
 	decision.WaitingFor = buildWaitingFor(decision)
 	return decision
-}
-
-func (g *U2PolicyGate) evaluateAutomatic(
-	decision PolicyGateDecision,
-	policy UpdatePolicy,
-	manifest release.Manifest,
-	lookup approvalLookup,
-	firstVerifiedAt, now time.Time,
-) PolicyGateDecision {
-	effKind := effectiveReleaseKind(manifest, g.installedManifest, g.runningVersion)
-	needsApproval, known := policyNeedsApproval(policy, effKind, hasIrreversibleMigration(manifest.Migrations))
-	if !known {
-		decision.WaitingFor = buildWaitingFor(decision)
-		return decision
-	}
-	decision.Approved = approvalSatisfied(needsApproval, lookup)
-	g.applySoak(&decision, manifest, effKind, needsApproval, lookup, firstVerifiedAt, now)
-	decision.WaitingFor = buildWaitingFor(decision)
-	return decision
-}
-
-type InstalledRelease struct {
-	Version  string         `json:"version"`
-	Sequence int64          `json:"sequence"`
-	Digest   release.Digest `json:"digest"`
-}
-
-func ReleaseNeedsApproval(policy UpdatePolicy, _ *InstalledRelease, candidate release.Manifest) bool {
-	switch policy {
-	case UpdatePolicyManual, UpdatePolicySecurityAuto, UpdatePolicyAuto:
-		return hasIrreversibleMigration(candidate.Migrations)
-	default:
-		return true
-	}
 }
 
 func EvaluateRequirements(req release.Requirements, running Config) RequirementsStatus {
 	return evaluateRequirements(req, running)
 }
 
-func policyNeedsApproval(policy UpdatePolicy, effKind release.Kind, hasIrreversible bool) (bool, bool) {
-	switch policy {
-	case UpdatePolicyApprove:
-		return true, true
-	case UpdatePolicySecurityAuto:
-		return hasIrreversible || effKind != release.KindSecurity, true
-	case UpdatePolicyAuto:
-		return hasIrreversible, true
-	default:
-		return false, false
-	}
-}
-
 func (g *U2PolicyGate) applySoak(
 	decision *PolicyGateDecision,
 	manifest release.Manifest,
-	effKind release.Kind,
+	installed Install,
 	needsApproval bool,
 	lookup approvalLookup,
 	firstVerifiedAt, now time.Time,
 ) {
-	if g.isFreshInstall() {
+	if installed.Fresh() {
 		decision.SoakSatisfied = true
 		return
 	}
-	baseSoak := g.baseSoakDuration(effKind, needsApproval)
-	ringDelayHours := resolveRingDelayHours(manifest.Rollout, g.ring, effKind)
+	isPatch := installed.IsPatch(manifest.Version)
+	baseSoak := g.baseSoakDuration(isPatch, needsApproval)
+	ringDelayHours := resolveRingDelayHours(manifest.Rollout, g.ring, isPatch)
 	decision.RingDelayHours = ringDelayHours
 	if firstVerifiedAt.IsZero() {
 		if approvalSkipsSoak(lookup) {
@@ -475,22 +428,15 @@ func totalSoakDuration(base time.Duration, ringDelayHours int) time.Duration {
 	return base + time.Duration(ringDelayHours)*time.Hour
 }
 
-func (g *U2PolicyGate) isFreshInstall() bool {
-	return g.runningVersion == "" && g.installedManifest == nil
+func (g *U2PolicyGate) baseSoakDuration(isPatch, needsApproval bool) time.Duration {
+	if isPatch || needsApproval {
+		return g.soak
+	}
+	return g.minorSoak
 }
 
-func (g *U2PolicyGate) baseSoakDuration(effKind release.Kind, needsApproval bool) time.Duration {
-	if needsApproval {
-		return g.approvalSoak
-	}
-	if effKind == release.KindSecurity {
-		return g.securitySoak
-	}
-	return g.featureSoak
-}
-
-func resolveRingDelayHours(rollout *release.Rollout, ring release.Ring, effKind release.Kind) int {
-	if effKind == release.KindSecurity || rollout == nil || rollout.RingDelayHours == nil {
+func resolveRingDelayHours(rollout *release.Rollout, ring release.Ring, isPatch bool) int {
+	if isPatch || rollout == nil || rollout.RingDelayHours == nil {
 		return 0
 	}
 	hours := rollout.RingDelayHours[ring]
@@ -563,15 +509,6 @@ func absDuration(d time.Duration) time.Duration {
 		return -d
 	}
 	return d
-}
-
-func hasIrreversibleMigration(migrations []release.Migration) bool {
-	for _, m := range migrations {
-		if m.Class == release.MigrationIrreversible {
-			return true
-		}
-	}
-	return false
 }
 
 func approvalSatisfied(needsApproval bool, lookup approvalLookup) bool {

@@ -286,7 +286,7 @@ func (h *applierHarness) wantTakenOver(status releaseapplier.PlatformStatus) {
 
 func TestAdoptingAHelmInstallRestartsNothing(t *testing.T) {
 	t.Parallel()
-	h := newApplierHarness(t)
+	h := newApplierHarness(t, installing("1.3.0"))
 	digest := h.publishShippedUmbrellas("1.3.0", 20)
 	h.installWithHelm(digest, installedRevision)
 	h.installFences()
@@ -593,11 +593,39 @@ func TestAnInterruptedAdoptionIsFinishedWithoutRunningAStep(t *testing.T) {
 	}
 }
 
+func TestAdoptionNeedsNoApprovalForMigrationsHelmAlreadyRan(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.installWithHelm(h.offer("1.0.0", 1, installable, irreversibleMigration), installedRevision)
+	installed := h.installedObjects()
+	events := len(h.kubelet.events())
+	h.wantApplied("1.0.0")
+	h.wantNothingRestarted(installed)
+	if ran := h.kubelet.events()[events:]; len(ran) != 0 {
+		t.Errorf("workloads ran during the adoption: %+v", ran)
+	}
+}
+
+func TestAdoptionTakesOnlyTheReleaseVersion(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	digest := h.offer("1.0.0", 1, installable)
+	newer := h.publish("1.1.0", 2, installable)
+	h.forgePromotion("1.1.0", 2, newer)
+	h.installWithHelm(digest, installedRevision)
+	installed := h.installedObjects()
+	if status := h.tick(); status.Applied == nil || status.Applied.Version != "1.0.0" {
+		t.Fatalf("applied = %+v, want 1.0.0 adopted although 1.1.0 is promoted", status.Applied)
+	}
+	h.wantNothingRestarted(installed)
+	h.wantApplied("1.1.0")
+}
+
 func TestAHelmInstallIsNotAdoptedWithoutTheReleaseChecks(t *testing.T) {
 	t.Parallel()
 	t.Run("unapproved", func(t *testing.T) {
 		t.Parallel()
-		h := newApplierHarness(t)
+		h := newApplierHarness(t, func(cfg *releaseapplier.Config) { cfg.Policy = releaseverifier.UpdatePolicyApprove })
 		digest := h.offer("1.0.0", 1, installable, irreversibleMigration)
 		h.installWithHelm(digest, installedRevision)
 		before := h.platform()

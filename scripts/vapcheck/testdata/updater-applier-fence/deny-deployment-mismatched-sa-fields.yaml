@@ -47,6 +47,7 @@ object:
       spec:
         serviceAccountName: allodium-issuer
         serviceAccount: allodium-issuer-key-rotator
+        enableServiceLinks: false
         containers:
           - name: issuer
             image: ghcr.io/allodium-co/dataplane/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111

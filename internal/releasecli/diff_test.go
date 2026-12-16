@@ -11,10 +11,10 @@ import (
 	"github.com/allodium-co/contract/release"
 )
 
-func TestDiffShowsProvenanceSecurityAndChartPins(t *testing.T) {
+func TestDiffShowsProvenanceAndChartPins(t *testing.T) {
 	dir := t.TempDir()
-	raw1 := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
-	raw2 := sampleManifestBytes(t, "1.4.1", 11, release.KindSecurity, "2222222222222222222222222222222222222222222222222222222222222222")
+	raw1 := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
+	raw2 := sampleManifestBytes(t, "1.4.1", 11, "2222222222222222222222222222222222222222222222222222222222222222")
 
 	p1 := filepath.Join(dir, "1.4.0.json")
 	p2 := filepath.Join(dir, "1.4.1.json")
@@ -43,8 +43,7 @@ func TestDiffShowsProvenanceSecurityAndChartPins(t *testing.T) {
 	}
 	out := report.Format()
 	for _, want := range []string{
-		"1.4.0 (seq 10) -> 1.4.1 (seq 11, channel stable, kind security)",
-		"Security release check: PASS",
+		"1.4.0 (seq 10) -> 1.4.1 (seq 11, channel stable)",
 		"provenance=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		"chart-pin=matches-chart-values",
 		"~ image issuer/issuer",
@@ -60,7 +59,7 @@ func TestDiffShowsProvenanceSecurityAndChartPins(t *testing.T) {
 
 func TestDiffFlagsMissingProvenanceUnpinnedDigestAndIrreversibleMigration(t *testing.T) {
 	dir := t.TempDir()
-	raw := sampleManifestBytes(t, "1.5.0", 20, release.KindFeature, "3333333333333333333333333333333333333333333333333333333333333333")
+	raw := sampleManifestBytes(t, "1.5.0", 20, "3333333333333333333333333333333333333333333333333333333333333333")
 	var m release.Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatalf("unmarshal: %v", err)
@@ -108,7 +107,7 @@ func TestDiffAgainstRepo(t *testing.T) {
 	t2, _ := f.opener.OpenSigner(f.targSpecs[1])
 	defer func() { _ = t1.Close(); _ = t2.Close() }()
 
-	raw1 := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
+	raw1 := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
 	if _, err := AddRelease(context.Background(), AddReleaseOptions{
 		RepoDir:      f.repoDir,
 		RawManifest:  raw1,
@@ -120,7 +119,7 @@ func TestDiffAgainstRepo(t *testing.T) {
 		t.Fatalf("AddRelease 1.4.0: %v", err)
 	}
 
-	raw2 := sampleManifestBytes(t, "1.4.1", 11, release.KindSecurity, "2222222222222222222222222222222222222222222222222222222222222222")
+	raw2 := sampleManifestBytes(t, "1.4.1", 11, "2222222222222222222222222222222222222222222222222222222222222222")
 	candPath := filepath.Join(t.TempDir(), "1.4.1.json")
 	if err := os.WriteFile(candPath, raw2, 0o600); err != nil {
 		t.Fatalf("write cand: %v", err)

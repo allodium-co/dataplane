@@ -41,6 +41,16 @@ resource "kubernetes_manifest" "updater_applier_fence_policy" {
     name            = "allodium-dataplane-updater"
     force_conflicts = true
   }
+
+  lifecycle {
+    # The fence refuses any pod that reads a signing-key Secret into a variable,
+    # and the issuer reads the client secret that way. Sharing one Secret would
+    # only show when a release is applied, so the plan refuses it.
+    precondition {
+      condition     = var.idp == null ? true : !contains(local.issuer_signing_key_secret_names, var.idp.client_secret_ref.name)
+      error_message = "idp.client_secret_ref.name must not name the Secret that holds the issuer's signing key (issuer_signing_key_secret_name, issuer-signing-keys or issuer-signing-key). Keep the identity provider's client secret in a Secret of its own."
+    }
+  }
 }
 
 resource "kubernetes_manifest" "updater_applier_fence_policy_binding" {

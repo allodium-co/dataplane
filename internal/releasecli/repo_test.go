@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
@@ -114,7 +113,7 @@ func TestEndToEndStagingLifecycleRotationRevocationAndHold(t *testing.T) {
 		}
 	}
 
-	rawV1 := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
+	rawV1 := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
 	t1, err := f.opener.OpenSigner(f.targSpecs[0])
 	if err != nil {
 		t.Fatalf("open T1: %v", err)
@@ -224,7 +223,7 @@ func TestTargetsRefusesSoftwareSigner(t *testing.T) {
 		t.Fatalf("NewSoftwareSigner: %v", err)
 	}
 
-	raw := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
+	raw := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
 	if _, err := AddRelease(context.Background(), AddReleaseOptions{
 		RepoDir:      f.repoDir,
 		RawManifest:  raw,
@@ -263,7 +262,7 @@ func TestVerifyRefusals(t *testing.T) {
 	t2, _ := f.opener.OpenSigner(f.targSpecs[1])
 	defer func() { _ = t1.Close(); _ = t2.Close() }()
 
-	raw := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
+	raw := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
 	addRes, err := AddRelease(context.Background(), AddReleaseOptions{
 		RepoDir:      f.repoDir,
 		RawManifest:  raw,

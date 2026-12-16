@@ -38,6 +38,7 @@ object:
     labels:
       app.kubernetes.io/component: issuer
   spec:
+    enableServiceLinks: false
     volumes:
       - name: keys
         csi:
@@ -50,3 +51,4 @@ object:
 expect:
   denied:
     - Pods taking the issuer signing-key Secret
+    - may use only secret, configMap and projected volumes

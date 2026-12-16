@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 	sigsumcrypto "sigsum.org/sigsum-go/pkg/crypto"
 	"sigsum.org/sigsum-go/pkg/merkle"
 	"sigsum.org/sigsum-go/pkg/proof"
@@ -292,7 +293,7 @@ func writeSSHString(buf *bytes.Buffer, data []byte) {
 	buf.Write(data)
 }
 
-func sampleManifestBytes(t *testing.T, version string, seq int64, kind release.Kind, imgHex string) []byte {
+func sampleManifestBytes(t *testing.T, version string, seq int64, imgHex string) []byte {
 	t.Helper()
 	provHex := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	sbomHex := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
@@ -303,7 +304,6 @@ func sampleManifestBytes(t *testing.T, version string, seq int64, kind release.K
 		Version:  version,
 		Sequence: seq,
 		Channel:  release.ChannelStable,
-		Kind:     kind,
 		Summary:  "release " + version,
 		Source: release.Source{
 			Repo:   "allodium-co/dataplane",
@@ -311,7 +311,7 @@ func sampleManifestBytes(t *testing.T, version string, seq int64, kind release.K
 			Commit: "0123456789abcdef0123456789abcdef01234567",
 		},
 		Requires: release.Requirements{
-			Updater:    1,
+			Updater:    releasetrust.UpdaterVersion,
 			Module:     "1.0.0",
 			Kubernetes: "1.30",
 		},
