@@ -126,6 +126,7 @@ func (a acceptedRoles) expected(f *versionedFeed, prev Result, list *release.Rev
 	}
 	if a.revocations {
 		want.State.RevocationList = list
+		want.Revocations = *list
 		want.Versions.Revocations = list.Version
 	}
 	return want

@@ -385,7 +385,11 @@ func (s *session) execute(ctx context.Context, w work) (outcome, error) {
 	if err := s.begin(ctx, w, plan); err != nil {
 		return outcome{}, err
 	}
-	err = s.runSteps(ctx, plan)
+	if plan.adopting {
+		err = s.adopt(ctx, plan)
+	} else {
+		err = s.runSteps(ctx, plan)
+	}
 	var failure *stepError
 	if errors.As(err, &failure) {
 		s.recordFailure(failure)
@@ -413,7 +417,7 @@ func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
 		return plannedRelease{}, err
 	}
 	plan := plannedRelease{verifiedRelease: verified, objects: objects}
-	return plan, s.preflight(ctx, plan)
+	return plan, s.preflight(ctx, &plan)
 }
 
 func (s *session) begin(ctx context.Context, w work, plan plannedRelease) error {

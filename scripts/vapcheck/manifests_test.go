@@ -164,7 +164,7 @@ metadata:
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer
-			if got := runAdmitManifests(tt.policy, "", tt.manifests, tt.username, &out); got != tt.wantCode {
+			if got := runAdmitManifests(admitOptions{policyPath: tt.policy, manifestsPath: tt.manifests, username: tt.username}, &out); got != tt.wantCode {
 				t.Errorf("exit code = %d, want %d\n%s", got, tt.wantCode, out.String())
 			}
 			for _, want := range tt.wantOut {

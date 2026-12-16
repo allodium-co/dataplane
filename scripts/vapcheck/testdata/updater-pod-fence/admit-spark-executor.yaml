@@ -1,0 +1,56 @@
+operation: CREATE
+namespace: tenant-a-compute
+username: system:serviceaccount:tenant-a-compute:allodium-spark-driver
+params:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
+  spec:
+    components:
+      tenant-a-issuer__issuer:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__valkey:
+        - sha256:2222222222222222222222222222222222222222222222222222222222222222
+      tenant-a-storage__postgres:
+        - sha256:4444444444444444444444444444444444444444444444444444444444444444
+    verified:
+      tenant-a-issuer__issuer:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-rotate:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-init:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-compute__gateway:
+        - sha256:3333333333333333333333333333333333333333333333333333333333333333
+      tenant-a-compute__trino-coordinator:
+        - sha256:6666666666666666666666666666666666666666666666666666666666666666
+        - sha256:7777777777777777777777777777777777777777777777777777777777777777
+      tenant-a-compute__driver:
+        - sha256:8888888888888888888888888888888888888888888888888888888888888888
+        - sha256:9999999999999999999999999999999999999999999999999999999999999999
+    extra:
+      - sha256:5555555555555555555555555555555555555555555555555555555555555555
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: sc-1-exec-1
+    namespace: tenant-a-compute
+    labels:
+      spark-role: executor
+      spark-app-selector: spark-1
+      spark-exec-id: '1'
+  spec:
+    serviceAccountName: allodium-spark-executor
+    serviceAccount: allodium-spark-executor
+    automountServiceAccountToken: false
+    priorityClassName: allodium-spark-executor.tenant-a-compute
+    volumes:
+      - name: spark-local-dir-1
+        emptyDir: {}
+    containers:
+      - name: spark-kubernetes-executor
+        image: ghcr.io/allodium-co/dataplane/spark-connect@sha256:8888888888888888888888888888888888888888888888888888888888888888
+        args:
+          - executor
+expect:
+  admitted: true

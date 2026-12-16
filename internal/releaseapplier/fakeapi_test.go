@@ -18,6 +18,8 @@ import (
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 )
 
+const dryRunVerb = "DRY-RUN"
+
 type apiWrite struct {
 	verb string
 	path string
@@ -56,6 +58,9 @@ func (a *fakeAPI) client() *k8sclient.Client {
 
 func (a *fakeAPI) serve(w http.ResponseWriter, req *http.Request) {
 	verb, path := req.Method, req.URL.Path
+	if req.URL.Query().Get("dryRun") == "All" {
+		verb = dryRunVerb
+	}
 	a.mu.Lock()
 	before := a.before
 	a.mu.Unlock()
@@ -68,7 +73,7 @@ func (a *fakeAPI) serve(w http.ResponseWriter, req *http.Request) {
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if verb != http.MethodGet {
+	if verb != http.MethodGet && verb != dryRunVerb {
 		a.writes = append(a.writes, apiWrite{verb: verb, path: path, body: body})
 	}
 	if code, ok := a.failures[verb+" "+path]; ok {
@@ -80,7 +85,13 @@ func (a *fakeAPI) serve(w http.ResponseWriter, req *http.Request) {
 		a.get(w, path)
 	case http.MethodPost:
 		a.create(w, path+"/"+cmp.Or(text(body, "metadata", "name"), a.generatedName(body)), body)
+	case dryRunVerb:
+		respond(w, http.StatusCreated, body)
 	case http.MethodPatch:
+		if req.Header.Get("Content-Type") == "application/json-patch+json" {
+			a.patchMetadata(w, path, raw)
+			return
+		}
 		a.apply(w, strings.TrimSuffix(path, "/status"), body)
 	case http.MethodPut:
 		a.replaceStatus(w, strings.TrimSuffix(path, "/status"), body)
@@ -138,6 +149,27 @@ func (a *fakeAPI) apply(w http.ResponseWriter, path string, body map[string]any)
 		return
 	}
 	respond(w, http.StatusOK, a.store(path, mergeObjects(live, body)))
+}
+
+func (a *fakeAPI) patchMetadata(w http.ResponseWriter, path string, raw []byte) {
+	var operations []patchOperation
+	_ = json.Unmarshal(raw, &operations)
+	live, exists := a.objects[path]
+	if !exists {
+		respondStatus(w, http.StatusNotFound, "not found")
+		return
+	}
+	next := mergeObjects(nil, live)
+	for _, operation := range operations {
+		keys := strings.Split(strings.TrimPrefix(operation.Path, "/"), "/")
+		last := len(keys) - 1
+		child(next, keys[:last]...)[strings.ReplaceAll(keys[last], "~1", "/")] = operation.Value
+	}
+	if text(live, "metadata", "resourceVersion") != text(next, "metadata", "resourceVersion") {
+		respondStatus(w, http.StatusConflict, "the object has been modified")
+		return
+	}
+	respond(w, http.StatusOK, a.store(path, next))
 }
 
 func (a *fakeAPI) replaceStatus(w http.ResponseWriter, path string, body map[string]any) {

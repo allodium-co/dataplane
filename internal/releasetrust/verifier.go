@@ -136,7 +136,7 @@ type trustContext struct {
 }
 
 func (tc trustContext) refusedResult() Result {
-	return Result{State: tc.state, Versions: tc.versions}
+	return Result{Revocations: tc.revocations, State: tc.state, Versions: tc.versions}
 }
 
 func Verify(ctx context.Context, repo Repository, req Request) (Result, error) {

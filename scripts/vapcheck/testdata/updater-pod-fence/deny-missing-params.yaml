@@ -1,0 +1,23 @@
+operation: CREATE
+namespace: tenant-a-issuer
+username: system:serviceaccount:kube-system:replicaset-controller
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: issuer-0
+    namespace: tenant-a-issuer
+    labels:
+      app.kubernetes.io/component: issuer
+  spec:
+    serviceAccountName: allodium-issuer
+    volumes:
+      - name: signing-keys
+        secret:
+          secretName: issuer-signing-keys
+    containers:
+      - name: issuer
+        image: ghcr.io/allodium-co/dataplane/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111
+expect:
+  denied:
+    - parameter object not found

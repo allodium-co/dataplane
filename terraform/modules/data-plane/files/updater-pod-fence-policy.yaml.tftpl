@@ -1,0 +1,43 @@
+# Admission fence on every pod created or changed in this install's platform
+# namespaces, whoever asks: a controller acting on a workload, the agent, or a
+# cluster administrator. It supplies the pod to the shared pod-spec fence CEL
+# library, which holds every rule.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ${policy_name}
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: lakehouse.allodium.dev/v1alpha1
+    kind: ImageAllowList
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+        operations: ["CREATE", "UPDATE"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods/ephemeralcontainers"]
+        operations: ["UPDATE"]
+  # Nothing here may read a pod label. Whoever creates a pod chooses its
+  # labels, so a rule that depended on one could be escaped by leaving the
+  # label out or inventing it. The rules rest on what the pod takes: its
+  # namespace, ServiceAccount, Secrets, tokens and images.
+  variables:
+    - name: objNamespace
+      expression: >-
+        has(object.metadata) && has(object.metadata.namespace) && object.metadata.namespace != ''
+          ? object.metadata.namespace
+          : (has(request.namespace) ? request.namespace : '')
+    - name: podSpec
+      expression: object.spec
+    # Controllers update the labels and finalizers of running pods. Checking
+    # those updates would leave a pod whose image digest has left the
+    # allow-list impossible to clean up, so only a changed spec is checked.
+    - name: checkPodSpec
+      expression: >-
+        request.operation == 'CREATE' ||
+        (request.operation == 'UPDATE' && object.spec != oldObject.spec)
+  validations: []

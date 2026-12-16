@@ -343,3 +343,51 @@ func TestFloorResetHoldsForOneReleaseOnly(t *testing.T) {
 	h.wantRefused(string(releasetrust.ReasonRollback))
 	h.wantPlatform(before)
 }
+
+func TestAnAdoptionRemembersTheFeedLikeAnInstall(t *testing.T) {
+	t.Parallel()
+	for _, adopting := range []bool{false, true} {
+		t.Run("adopting "+strconv.FormatBool(adopting), func(t *testing.T) {
+			t.Parallel()
+			h := newApplierHarness(t)
+			digest := h.offer("1.0.0", 1, installable)
+			next := h.publish("1.1.0", 2, installable)
+			beforeHold := h.repo.clone()
+			h.hold(next)
+			if adopting {
+				h.installWithHelm(digest, installedRevision)
+			}
+			events := len(h.kubelet.events())
+			status := h.wantApplied("1.0.0")
+			if ranSteps := len(h.kubelet.events()) > events; ranSteps == adopting {
+				t.Fatalf("control: steps ran = %v", ranSteps)
+			}
+			root := h.pinnedFingerprint()
+			wantFloors := []releaseapplier.Floor{{RootFingerprint: root, ActiveRootFingerprint: root, Sequence: 1, Digest: string(digest)}}
+			if !slices.Equal(status.Floors, wantFloors) {
+				t.Errorf("floors = %+v, want %+v", status.Floors, wantFloors)
+			}
+			if len(status.FeedRecords) != 1 {
+				t.Fatalf("feed records = %+v, want one", status.FeedRecords)
+			}
+			record := status.FeedRecords[0]
+			got := []int64{record.RootVersion, record.TimestampVersion, record.SnapshotVersion, record.TargetsVersion, record.RevocationsVersion}
+			want := []int64{h.repo.rootVersion, h.repo.tsVersion, h.repo.snapVersion, h.repo.tgtVersion, h.repo.revocations.Version}
+			if record.RootFingerprint != root || !slices.Equal(got, want) {
+				t.Errorf("feed record = %+v, want versions %v under root %s", record, want, root)
+			}
+			before := h.platform()
+
+			h.restart()
+			h.serve(beforeHold)
+			h.forgePromotion("1.1.0", 2, next)
+			h.wantRefused(string(releasetrust.ReasonRollback))
+			h.wantPlatform(before)
+
+			h.liftHold(next)
+			h.serve(h.repo)
+			h.verifierPoll()
+			h.wantApplied("1.1.0")
+		})
+	}
+}

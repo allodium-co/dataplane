@@ -58,6 +58,11 @@ output "updater_applier_fence_policy_name" {
   value       = local.updater_applier_fence_policy_name
 }
 
+output "updater_pod_fence_policy_name" {
+  description = "Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install."
+  value       = local.updater_pod_fence_policy_name
+}
+
 output "updater_networkpolicy_fence_policy_name" {
   description = "Name of the cluster-scoped enforcing ValidatingAdmissionPolicy restricting the release applier to pod-to-pod NetworkPolicies of an allowed shape."
   value       = local.updater_networkpolicy_fence_policy_name

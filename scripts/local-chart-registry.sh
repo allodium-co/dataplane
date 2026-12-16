@@ -5,8 +5,9 @@
 # extra flags. Kind nodes pull images from it by its container name, on the
 # kind network.
 #
-# Safe to re-run: does nothing if the registry is running, starts it if it is
-# stopped, and replaces it if its certificate lacks a name it is reached by.
+# Safe to re-run: leaves a running registry alone, starts it if it is stopped,
+# replaces it if its certificate lacks a name it is reached by, and connects it
+# to the kind network if that exists and the registry is not on it.
 # Pushed charts and images live in a named volume and survive all of these.
 # There is one registry per machine, so its certificate and key live per user,
 # in ${XDG_STATE_HOME:-~/.local/state}/allodium/chart-registry.
@@ -21,6 +22,7 @@ NAME="allodium-chart-registry"
 VOLUME="allodium-chart-registry-data"
 IMAGE="docker.io/library/registry:2"
 PORT=5001
+KIND_NETWORK="kind"
 
 # Not plain "localhost": Helm's registry client, and so the Terraform helm
 # provider, pulls from a registry named localhost over plain HTTP.
@@ -42,6 +44,24 @@ certificate_names_registry() {
   [[ $text == *"DNS:$HOST"* && $text == *"DNS:$NAME"* ]]
 }
 
+# The membership survives restarts of the container, but not its re-creation.
+# Without a kind cluster there may be no such network; the controlplane repo's
+# scripts/cluster.sh connects the registry when it makes one.
+connect_to_kind() {
+  local exists=0 networks
+  podman network exists "$KIND_NETWORK" || exists=$?
+  case "$exists" in
+    0) ;;
+    1) return 0 ;;
+    *) echo "error: podman could not look up the $KIND_NETWORK network" >&2; return 1 ;;
+  esac
+  networks="$(podman container inspect \
+    -f '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' "$NAME")"
+  if grep -qxF "$KIND_NETWORK" <<<"$networks"; then return 0; fi
+  echo "Connecting $NAME to the $KIND_NETWORK network"
+  podman network connect "$KIND_NETWORK" "$NAME"
+}
+
 mkcert -install
 
 if ! certificate_names_registry; then
@@ -53,10 +73,7 @@ if ! certificate_names_registry; then
 fi
 
 case "$(podman container inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || true)" in
-  true)
-    echo "Registry $NAME already running at https://$HOST:$PORT"
-    exit 0
-    ;;
+  true) ;;
   false)
     podman start "$NAME" >/dev/null
     ;;
@@ -72,6 +89,8 @@ case "$(podman container inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || 
       "$IMAGE" >/dev/null
     ;;
 esac
+
+connect_to_kind
 
 ca="$(mkcert -CAROOT)/rootCA.pem"
 for _ in $(seq 1 30); do

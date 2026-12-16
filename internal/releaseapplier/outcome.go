@@ -26,6 +26,7 @@ const (
 	ReasonObjectRefused         = "object_refused"
 	ReasonImageNotAllowed       = "image_not_allowed"
 	ReasonNotAdopted            = "not_adopted"
+	ReasonNotAdoptable          = "not_adoptable"
 	ReasonWriteRefused          = "write_refused"
 	ReasonTrustRecordUnreadable = "trust_record_unreadable"
 
