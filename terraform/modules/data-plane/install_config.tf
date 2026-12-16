@@ -225,5 +225,10 @@ resource "kubernetes_config_map" "install_config" {
     schema_version = tostring(local.install_config_schema_version)
     handoff_ready  = "1"
     "install.json" = jsonencode(local.install_config)
+    # The sum of the schema revisions of the CRDs the cluster has now, read
+    # from the cluster so it never states more than was applied. A release
+    # states the same sum over the CRDs it needs. It stays out of install.json
+    # because no chart renders from it.
+    crd_revision = tostring(sum(concat([0], values(local.installed_crd_revisions))))
   }
 }

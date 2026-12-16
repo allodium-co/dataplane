@@ -13,7 +13,7 @@ import (
 )
 
 type Reader interface {
-	Read(ctx context.Context) (Config, error)
+	ReadFacts(ctx context.Context) (Facts, error)
 }
 
 type K8sReader struct {
@@ -39,14 +39,6 @@ func (r *K8sReader) path() string {
 
 type k8sConfigMap struct {
 	Data map[string]string `json:"data"`
-}
-
-func (r *K8sReader) Read(ctx context.Context) (Config, error) {
-	data, err := r.readData(ctx)
-	if err != nil {
-		return Config{}, err
-	}
-	return ParseConfigMap(data)
 }
 
 func (r *K8sReader) ReadFacts(ctx context.Context) (Facts, error) {

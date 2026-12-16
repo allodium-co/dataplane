@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/installconfig"
 )
 
 func testDigest(ch string) string {
@@ -1132,9 +1133,9 @@ func TestAllowListRollbackRetentionFloorAndUnmetRequirements(t *testing.T) {
 		NamespaceRoleCompute: "tenant-compute",
 	}
 
-	prevManifest := twoMinorTestManifest("1.0.0", 1, 1, "1")
-	installedManifest := twoMinorTestManifest("1.1.0", 2, 1, "2")
-	promotedManifest := twoMinorTestManifest("1.1.1", 3, 1, "3")
+	prevManifest := twoMinorTestManifest("1.0.0", 1, 0, "1")
+	installedManifest := twoMinorTestManifest("1.1.0", 2, 0, "2")
+	promotedManifest := twoMinorTestManifest("1.1.1", 3, 0, "3")
 	blockedManifest := twoMinorTestManifest("1.2.0", 4, 9, "4")
 
 	t.Run("preserves previous and installed manifests alongside promoted digests and never shrinks", func(t *testing.T) {
@@ -1199,7 +1200,7 @@ func TestAllowListRollbackRetentionFloorAndUnmetRequirements(t *testing.T) {
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.1.0",
 			InstalledManifest:  &installedManifest,
-			CurrentCRDRevision: 2,
+			InstallConfig:      &memInstallConfigReader{cfg: sampleInstallConfig(), facts: installconfig.Facts{CRDRevision: 2}},
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: nsMap},
 			PolicyGate:         &staticPolicyGate{decision: PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}},

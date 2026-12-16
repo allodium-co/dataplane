@@ -481,6 +481,7 @@ func wireDaemonInstallConfig(cfg *Config, k8sClient *k8sclient.Client, namespace
 		return errors.New("install-config-name must not be empty")
 	}
 	cfg.InstallConfig = installconfig.NewK8sReader(k8sClient, namespace, name)
+	cfg.KubeVersion = NewK8sKubeVersionReader(k8sClient)
 	return nil
 }
 
@@ -742,11 +743,11 @@ func loadDiffInstallConfig(ctx context.Context, client *k8sclient.Client, namesp
 	if cmName == "" {
 		return nil, errors.New("install-config-name or install-config-file is required")
 	}
-	ic, err := installconfig.NewK8sReader(client, namespace, cmName).Read(ctx)
+	facts, err := installconfig.NewK8sReader(client, namespace, cmName).ReadFacts(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &ic, nil
+	return &facts.Config, nil
 }
 
 func runDiffWithClient(ctx context.Context, client *k8sclient.Client, objects []RenderedObject, output string, stdout, stderr io.Writer) int {

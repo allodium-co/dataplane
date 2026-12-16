@@ -66,6 +66,14 @@ mkdir "$module"
 tar -cf - --exclude=.terraform --exclude='.terraform.lock.hcl' --exclude='terraform.tfstate*' \
   -C "$MODULE_DIR" . | tar -xf - -C "$module"
 
+# install-config states the schema revisions of the cluster's CRDs, and the
+# plan has no cluster to read them from. No chart renders from them.
+cat >"$module/cluster_override.tf" <<'EOF'
+locals {
+  installed_crd_revisions = {}
+}
+EOF
+
 # The awk program below reads the layout terraform fmt writes.
 terraform fmt "$module" >/dev/null || fail "terraform fmt of the module copy"
 

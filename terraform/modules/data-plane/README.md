@@ -327,6 +327,18 @@ With `depends_on = [module.crds]`, when the CRDs change in the same run the
 check reads them only after they are applied, so it runs at apply time
 rather than at plan time.
 
+The module also writes the sum of the cluster's revisions to the
+`install-config` ConfigMap in `updater_namespace`, as `crd_revision`. A signed
+release states the sum it needs, and the release verifier shows a release that
+needs a higher one, or any at all while the key is missing, as `Blocked`. Its
+status names the requirement, what the release needs and what the install
+has. To unblock it, apply `modules/crds` and then this module again, both in
+the version that comes with the release.
+
+The sum is read before the compute chart runs. If you let that chart install
+the CRDs instead of applying `modules/crds` first, the key is `0` after the
+first apply, and releases stay `Blocked` until you apply this module once more.
+
 ### Upgrading from 0.1.0 or a Helm-installed cluster
 
 A cluster installed by module version 0.1.0, or by a plain `helm install` of

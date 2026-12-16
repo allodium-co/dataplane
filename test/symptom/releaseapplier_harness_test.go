@@ -460,15 +460,16 @@ func (h *applierHarness) charts() releaseverifier.ChartSource {
 func (h *applierHarness) newApplier(cfg releaseapplier.Config) *releaseapplier.Applier {
 	h.t.Helper()
 	applier, err := releaseapplier.NewApplier(cfg, releaseapplier.Dependencies{
-		Repo:      h.httpRepo,
-		Charts:    h.charts(),
-		State:     releaseapplier.NewK8sStateStore(h.applierClient, h.updaterNS),
-		Facts:     installconfig.NewK8sReader(h.applierClient, h.updaterNS, ""),
-		Releases:  releaseverifier.NewK8sReleaseStore(h.applierClient, h.updaterNS),
-		Approvals: releaseverifier.NewK8sReleaseApprovalStore(h.applierClient, h.updaterNS),
-		AllowList: releaseverifier.NewK8sAllowListStore(h.applierClient, h.updaterNS, releaseverifier.AllowListObjectName),
-		Cluster:   releaseapplier.NewK8sCluster(h.applierClient),
-		Events:    releaseverifier.NewK8sEventRecorderFor(h.applierClient, h.updaterNS, applierHolder, releaseapplier.PlatformStateKind, releaseapplier.EventSource, h.clock.Now),
+		Repo:        h.httpRepo,
+		Charts:      h.charts(),
+		State:       releaseapplier.NewK8sStateStore(h.applierClient, h.updaterNS),
+		Facts:       installconfig.NewK8sReader(h.applierClient, h.updaterNS, ""),
+		KubeVersion: releaseverifier.NewK8sKubeVersionReader(h.applierClient),
+		Releases:    releaseverifier.NewK8sReleaseStore(h.applierClient, h.updaterNS),
+		Approvals:   releaseverifier.NewK8sReleaseApprovalStore(h.applierClient, h.updaterNS),
+		AllowList:   releaseverifier.NewK8sAllowListStore(h.applierClient, h.updaterNS, releaseverifier.AllowListObjectName),
+		Cluster:     releaseapplier.NewK8sCluster(h.applierClient),
+		Events:      releaseverifier.NewK8sEventRecorderFor(h.applierClient, h.updaterNS, applierHolder, releaseapplier.PlatformStateKind, releaseapplier.EventSource, h.clock.Now),
 	})
 	if err != nil {
 		h.t.Fatalf("NewApplier: %v", err)
@@ -703,6 +704,7 @@ func (h *applierHarness) newVerifier() *releaseverifier.Verifier {
 			PlatformNamespaces: h.platformNamespaces(),
 			Render:             releaseverifier.RenderOptions{NamespaceMap: h.namespaceMap()},
 			InstallConfig:      installconfig.NewK8sReader(h.verifierClient, h.updaterNS, ""),
+			KubeVersion:        releaseverifier.NewK8sKubeVersionReader(h.verifierClient),
 			PolicyGate:         h.gate,
 			AllowList:          releaseverifier.NewK8sAllowListStore(h.verifierClient, h.updaterNS, releaseverifier.AllowListObjectName),
 			Pods:               releaseverifier.NewK8sPodReader(h.verifierClient),

@@ -9,7 +9,6 @@ import (
 	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/executor"
 	"github.com/allodium-co/dataplane/internal/releasesteps"
-	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
@@ -54,13 +53,17 @@ func Generate(opts GenerateOptions) (release.Manifest, error) {
 	if err != nil {
 		return release.Manifest{}, err
 	}
+	requires, err := chartRequirements(loaded)
+	if err != nil {
+		return release.Manifest{}, err
+	}
 	m := release.Manifest{
 		Schema:   release.CurrentSchemaVersion,
 		Version:  opts.Version,
 		Sequence: opts.Sequence,
 		Channel:  opts.Channel,
 		Source:   opts.Source,
-		Requires: release.Requirements{Updater: releasetrust.UpdaterVersion},
+		Requires: requires,
 		Rollout:  &release.Rollout{RingDelayHours: DefaultRingDelays()},
 	}
 	plans := make([]releasesteps.ChartPlan, 0, len(loaded))

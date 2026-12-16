@@ -20,7 +20,8 @@ them; this module is what upgrades them.
 
 Each CRD carries a `lakehouse.allodium.dev/schema-revision` annotation. The
 revision increases whenever the CRD changes, so the revision installed on a
-cluster tells you which schema it has.
+cluster tells you which schema it has. A release of the data plane needs at
+least the sum of these revisions that its own CRDs add up to.
 
 ## Usage
 

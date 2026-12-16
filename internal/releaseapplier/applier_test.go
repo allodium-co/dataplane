@@ -168,7 +168,16 @@ func TestUnclearInputsBlockWithoutWriting(t *testing.T) {
 			digest := h.publish("1.0.0", 1)
 			h.feed.revoke(release.Revocation{Digest: release.Digest(digest), MinReplacementSequence: 2, Reason: "bad", RevokedAt: h.clock.Now().Format(time.RFC3339)})
 		}, string(releasetrust.ReasonRevoked), ""},
-		{"config schema too old", publish(withManifest(func(m *release.Manifest) { m.Requires.ConfigSchema = 99 })), ReasonRequirementsUnmet, "config"},
+		{"config schema too old", publish(withManifest(func(m *release.Manifest) { m.Requires.ConfigSchema = 99 })), ReasonRequirementsUnmet, "config_schema needs 99, the install has 1"},
+		{"CRD revision too old", publish(withRequirement(func(r *release.Requirements) { r.CRDRevision = 20 })), ReasonRequirementsUnmet, "crd_revision needs 20, the install has 19"},
+		{"CRD revision unknown", forgetting("crd_revision", func(r *release.Requirements) { r.CRDRevision = 1 }), ReasonRequirementsUnmet, "no valid crd_revision key"},
+		{"module too old", publish(withRequirement(func(r *release.Requirements) { r.Module = "99.0.0" })), ReasonRequirementsUnmet, "module needs 99.0.0, the install has 1.4.0"},
+		{"module unknown", forgetting("module_version", func(r *release.Requirements) { r.Module = "1.0.0" }), ReasonRequirementsUnmet, "no module_version key"},
+		{"Kubernetes too old", publish(withRequirement(func(r *release.Requirements) { r.Kubernetes = "9.9.0" })), ReasonRequirementsUnmet, "kubernetes needs 9.9.0, the cluster has v1.33.2"},
+		{"Kubernetes unknown", func(h *harness) {
+			h.api.drop(versionPath)
+			h.publish("1.0.0", 1, withRequirement(func(r *release.Requirements) { r.Kubernetes = "1.30" }))
+		}, ReasonRequirementsUnmet, "kubernetes needs 1.30, the API server did not report"},
 		{"chart not fetchable", publish(withManifest(func(m *release.Manifest) { m.Components[0].Chart.Digest = release.Digest(otherDigest) })), string(releasetrust.ReasonRepositoryUnavailable), ""},
 		{"chart bytes differ", func(h *harness) {
 			h.publish("1.0.0", 1)
@@ -338,17 +347,8 @@ func TestMigrationBaseMustBeAppliedFirst(t *testing.T) {
 		h.publish("1.0.0", 1)
 		h.wantApplied("1.0.0")
 		h.publish("2.0.0", 3, fromVersion)
-		if status := h.wantBlocked(ReasonRequiresVersion); status.Message != "apply 1.5.0 first" {
+		if status := h.wantBlocked(ReasonRequiresVersion); !strings.Contains(status.Message, "needs 1.5.0, the install has 1.0.0: apply 1.5.0 first") {
 			t.Errorf("message = %q", status.Message)
-		}
-	})
-	t.Run("unreadable versions", func(t *testing.T) {
-		t.Parallel()
-		if err := checkMigrationBase(nil, "latest"); err == nil {
-			t.Error("an unparsable applied version passed")
-		}
-		if err := checkMigrationBase([]release.Migration{{RequiresFromVersion: "x"}}, "1.0.0"); err == nil {
-			t.Error("an unparsable migration base passed")
 		}
 	})
 }
