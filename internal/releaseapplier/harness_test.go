@@ -222,6 +222,12 @@ func (h *harness) reconfigure(policy releaseverifier.UpdatePolicy, releaseVersio
 	h.restart()
 }
 
+func (h *harness) turnOffAutomaticRollback() {
+	h.t.Helper()
+	h.cfg.DisableAutomaticRollback = true
+	h.restart()
+}
+
 func installing(version string) func(*Config) {
 	return func(cfg *Config) { cfg.ReleaseVersion = version }
 }

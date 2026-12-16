@@ -444,9 +444,9 @@ func TestOperationResumesAtTheInterruptedStep(t *testing.T) {
 		untouched        []string
 	}{
 		{"apply-app", http.MethodPatch, webPath, []string{"PATCH " + webPath, "POST " + jobsPath}, nil},
-		{"migrate-app", http.MethodPost, jobsPath, []string{"POST " + jobsPath}, []string{"PATCH " + webPath}},
-		{"wait-app", http.MethodGet, webPath, []string{"DELETE " + settingsPath}, []string{"PATCH " + webPath, "POST " + jobsPath}},
-		{pruneStepName, http.MethodDelete, settingsPath, []string{"DELETE " + settingsPath}, []string{"PATCH " + webPath, "POST " + jobsPath}},
+		{"migrate-app", http.MethodPost, jobsPath, []string{"POST " + jobsPath}, nil},
+		{"wait-app", http.MethodGet, webPath, []string{"DELETE " + settingsPath}, []string{"POST " + jobsPath}},
+		{pruneStepName, http.MethodDelete, settingsPath, []string{"DELETE " + settingsPath}, []string{"POST " + jobsPath}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.step, func(t *testing.T) {
@@ -468,6 +468,9 @@ func TestOperationResumesAtTheInterruptedStep(t *testing.T) {
 			}
 			for _, write := range tc.untouched {
 				h.wantWritten(write, false)
+			}
+			if applied := len(h.api.applies(webPath)) > 0; applied != (tc.step == "apply-app") {
+				t.Errorf("web was applied again = %t after an interruption at %s", applied, tc.step)
 			}
 			if job := h.api.lastBody(http.MethodPost, jobsPath); job != nil &&
 				text(job, "metadata", "annotations", OperationAnnotation) != interrupted.Operation.ID {

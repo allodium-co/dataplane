@@ -11,6 +11,10 @@ const (
 	outcomeApplied = "applied"
 	outcomeFailed  = "failed"
 	outcomeBlocked = "blocked"
+
+	outcomeRolledBack     = "rolled_back"
+	outcomeRollbackFailed = "rollback_failed"
+	outcomeRollbackHalted = "rollback_halted"
 )
 
 type metrics struct {
@@ -24,7 +28,7 @@ func newMetrics() *metrics {
 		registry: prometheus.NewRegistry(),
 		outcomes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "allodium_release_applier_outcomes_total",
-			Help: "Releases applied, failed or blocked, counted once for each change of outcome.",
+			Help: "Releases applied, failed, blocked or rolled back, and rollbacks that failed or were halted, counted once for each change of outcome.",
 		}, []string{"outcome", "reason"}),
 		phase: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "allodium_release_applier_phase",

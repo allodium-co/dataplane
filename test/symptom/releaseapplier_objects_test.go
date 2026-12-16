@@ -279,11 +279,13 @@ func fullPlatformStatus() releaseapplier.PlatformStatus {
 		Applied:         applied("1.0.1", 2),
 		PreviousApplied: applied("1.0.0", 1),
 		Operation: &releaseapplier.Operation{
-			ID: "op", Trigger: releaseapplier.TriggerRelease, Version: "1.0.2", Sequence: 3, Digest: digest, Channel: "stable",
+			ID: "op", Trigger: releaseapplier.TriggerRollback, Version: "1.0.2", Sequence: 3, Digest: digest, Channel: "stable",
 			RootFingerprint: digest, ConfigHash: digest, StartedAt: at, StepIndex: 2, StepName: "migrate-app", StepStartedAt: at,
 			BlockedReason: releaseapplier.ReasonUnschedulable, LastBlockedUID: "uid-1", RunningCompute: []string{"wh-1"}, AgentReconciledAt: at,
+			PointOfNoReturn: "0001-app",
 		},
 		Failure:   &releaseapplier.Failure{Version: "1.0.2", Digest: digest, ConfigHash: digest, Step: "migrate-app", Reason: "job_failed", Message: "message", FailedAt: at, RetryToken: "1"},
+		Rollback:  &releaseapplier.Rollback{Version: "1.0.3", Sequence: 4, Digest: digest, RootFingerprint: digest, Reason: "job_failed", Message: "message", StartedAt: at},
 		Inventory: []releaseapplier.InventoryEntry{{Component: "app", APIVersion: "v1", Kind: "ConfigMap", Namespace: "ns", Name: "settings"}},
 		Drift: &releaseapplier.Drift{CheckedAt: at, Version: "1.0.1", Drifted: true, DriftedCount: 1, Objects: []releaseverifier.ObjectDiff{{
 			Component: "app", APIVersion: "v1", Kind: "ConfigMap", Namespace: "ns", Name: "settings",

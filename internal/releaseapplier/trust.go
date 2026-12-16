@@ -125,7 +125,7 @@ func (s *session) checkVerified(w work, verified verifiedRelease, mode releasetr
 		return blocked(ReasonDigestMismatch, "release %s is signed with digest %s, not %s", w.version, verified.digest, w.digest)
 	}
 	sequence := verified.manifest.Sequence
-	if floor, violated := violatesActiveRootFloor(s.state.Status.Floors, s.pinned, verified.activeRoot, sequence, verified.digest); violated {
+	if floor, violated := violatesActiveRootFloor(s.floorsFor(verified.digest), s.pinned, verified.activeRoot, sequence, verified.digest); violated {
 		return blocked(string(releasetrust.ReasonRollback), "release %s sequence %d is below floor %d recorded for the active root", w.version, sequence, floor.Sequence)
 	}
 	if mode != releasetrust.LogProofRequired && !s.cfg.AllowUnenforcedSigsum {

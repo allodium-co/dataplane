@@ -15,32 +15,59 @@ var chartVersionPattern = regexp.MustCompile(`-([0-9]+\.[0-9]+\.[0-9]+.*)$`)
 
 type runningVersions struct {
 	ascending []string
+	origins   []string
 }
 
 func (s *session) runningVersions(ctx context.Context) (runningVersions, error) {
-	var versions []string
-	for _, namespace := range slices.Compact(slices.Clone(s.platformNamespaces)) {
-		for _, resource := range []resourceType{deploymentType, statefulSetType} {
-			workloads, err := s.deps.Cluster.List(ctx, resource, namespace)
-			if err != nil {
-				return runningVersions{}, err
-			}
-			versions = append(versions, versionsOfReleaseWorkloads(workloads)...)
+	workloads, err := s.listOwned(ctx, deploymentType, statefulSetType)
+	if err != nil {
+		return runningVersions{}, err
+	}
+	var running runningVersions
+	for _, workload := range workloads {
+		if version, shown := chartVersion(text(workload.live, "metadata", "labels", chartLabel)); shown {
+			running.ascending = append(running.ascending, version)
+		}
+		if origin := workload.annotation(OriginAnnotation); origin != "" {
+			running.origins = append(running.origins, origin)
 		}
 	}
-	slices.SortFunc(versions, compareVersions)
-	return runningVersions{ascending: slices.Compact(versions)}, nil
+	slices.SortFunc(running.ascending, compareVersions)
+	running.ascending = slices.Compact(running.ascending)
+	slices.Sort(running.origins)
+	running.origins = slices.Compact(running.origins)
+	return running, nil
 }
 
-func versionsOfReleaseWorkloads(workloads []map[string]any) []string {
-	var versions []string
-	for _, workload := range workloads {
-		version, shown := chartVersion(text(workload, "metadata", "labels", chartLabel))
-		if shown && isUpdaterOwned(workload) {
-			versions = append(versions, version)
+type ownedObject struct {
+	key  objectKey
+	live map[string]any
+}
+
+func (o ownedObject) annotation(name string) string {
+	return text(o.live, "metadata", "annotations", name)
+}
+
+func (s *session) listOwned(ctx context.Context, resources ...resourceType) ([]ownedObject, error) {
+	listed, err := s.listInPlatform(ctx, resources...)
+	return slices.DeleteFunc(listed, func(object ownedObject) bool { return !isUpdaterOwned(object.live) }), err
+}
+
+func (s *session) listInPlatform(ctx context.Context, resources ...resourceType) ([]ownedObject, error) {
+	var out []ownedObject
+	for _, namespace := range slices.Compact(slices.Clone(s.platformNamespaces)) {
+		for _, resource := range resources {
+			listed, err := s.deps.Cluster.List(ctx, resource, namespace)
+			if err != nil {
+				return nil, err
+			}
+			for _, live := range listed {
+				key := objectKey{apiVersion: resource.apiVersion, kind: resource.kind, namespace: namespace, name: text(live, "metadata", "name")}
+				out = append(out, ownedObject{key: key, live: live})
+			}
 		}
 	}
-	return versions
+	return out, nil
 }
 
 func chartVersion(label string) (string, bool) {

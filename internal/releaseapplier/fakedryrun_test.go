@@ -13,7 +13,12 @@ func patched(live map[string]any, raw []byte) map[string]any {
 	for _, operation := range operations {
 		keys := strings.Split(strings.TrimPrefix(operation.Path, "/"), "/")
 		last := len(keys) - 1
-		child(next, keys[:last]...)[strings.ReplaceAll(keys[last], "~1", "/")] = operation.Value
+		parent, name := child(next, keys[:last]...), strings.ReplaceAll(keys[last], "~1", "/")
+		if operation.Op == "remove" {
+			delete(parent, name)
+			continue
+		}
+		parent[name] = operation.Value
 	}
 	return next
 }

@@ -691,7 +691,7 @@ func TestTheReleaseAfterAnAdoptionRemovesWhatItDrops(t *testing.T) {
 		r.templates["web"] = strings.Replace(deploymentYAML("web", appImage(appDigest)), "env: [", `env: [{name: LEGACY, value: "on"}, `, 1)
 	}), installedRevision)
 	h.wantApplied("1.0.0")
-	steady := h.get(deploymentResource, h.computeNS, "steady").Metadata.Generation
+	steady := h.raw(deploymentResource, h.computeNS, "steady")["spec"]
 	if _, found := h.get(configMapResource, h.computeNS, "settings").Data["legacy"]; !found {
 		t.Fatal("control: Helm did not install the key legacy")
 	}
@@ -708,8 +708,8 @@ func TestTheReleaseAfterAnAdoptionRemovesWhatItDrops(t *testing.T) {
 	if data := h.get(configMapResource, h.computeNS, "settings").Data; data["legacy"] != "" || data["domain"] == "" {
 		t.Errorf("settings after the next release = %v, want them without legacy", data)
 	}
-	if now := h.get(deploymentResource, h.computeNS, "steady").Metadata.Generation; now != steady {
-		t.Errorf("generation of the unchanged Deployment went from %d to %d", steady, now)
+	if now := h.raw(deploymentResource, h.computeNS, "steady")["spec"]; !reflect.DeepEqual(now, steady) {
+		t.Errorf("spec of the unchanged Deployment went from %v to %v", steady, now)
 	}
 }
 

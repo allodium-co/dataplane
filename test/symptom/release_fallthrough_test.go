@@ -396,6 +396,7 @@ func TestApplierInstallsOlderPatchWhileNewerIsHeldAndRespectsHalfInstalledNewerP
 		h.verifierPoll()
 		h.wantPromoted("1.2.7")
 
+		h.restart(withoutAutomaticRollback)
 		h.kubelet.setMigrateFate("Failed")
 		h.wantEnded(releaseapplier.PhaseFailed, releaseapplier.ReasonJobFailed)
 		h.kubelet.setMigrateFate("Complete")

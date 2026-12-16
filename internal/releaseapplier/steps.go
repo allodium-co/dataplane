@@ -15,16 +15,13 @@ const (
 )
 
 func (s *session) runSteps(ctx context.Context, plan plannedRelease) error {
-	steps := plan.manifest.Steps
-	for i := s.state.Status.Operation.StepIndex; i < len(steps); i++ {
-		if err := s.enterStep(ctx, i, steps[i].Name); err != nil {
-			return err
-		}
-		if err := s.runStep(ctx, plan, steps[i]); err != nil {
-			return err
-		}
+	if err := s.stopOtherJobs(ctx); err != nil {
+		return err
 	}
-	pruneIndex, watchIndex := len(steps), len(steps)+1
+	if err := s.runReleaseSteps(ctx, plan); err != nil {
+		return err
+	}
+	pruneIndex, watchIndex := len(plan.manifest.Steps), len(plan.manifest.Steps)+1
 	if s.state.Status.Operation.StepIndex < watchIndex {
 		if err := s.enterStep(ctx, pruneIndex, pruneStepName); err != nil {
 			return err
@@ -37,6 +34,19 @@ func (s *session) runSteps(ctx context.Context, plan plannedRelease) error {
 		return err
 	}
 	return s.watch(ctx, plan.objects)
+}
+
+func (s *session) runReleaseSteps(ctx context.Context, plan plannedRelease) error {
+	steps := plan.manifest.Steps
+	for i := s.state.Status.Operation.StepIndex; i < len(steps); i++ {
+		if err := s.enterStep(ctx, i, steps[i].Name); err != nil {
+			return err
+		}
+		if err := s.runStep(ctx, plan, steps[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (op *Operation) isAt(index int, name string) bool {
@@ -68,7 +78,7 @@ func (s *session) stepAge() time.Duration {
 func (s *session) runStep(ctx context.Context, plan plannedRelease, step release.Step) error {
 	switch step.Kind {
 	case release.StepApply:
-		return s.applyComponent(ctx, plan.objects, step.Component)
+		return s.applyComponent(ctx, plan, step.Component)
 	case release.StepWait:
 		workloads := scalableKeys(plan.objects, func(obj releaseverifier.RenderedObject) bool { return obj.Component == step.Component })
 		return s.waitUntil(ctx, step, func(ctx context.Context) (waitProgress, error) {
@@ -80,7 +90,7 @@ func (s *session) runStep(ctx context.Context, plan plannedRelease, step release
 			return nil
 		}
 		return s.waitUntil(ctx, step, func(ctx context.Context) (waitProgress, error) {
-			return s.jobProgress(ctx, job)
+			return s.jobProgress(ctx, plan, job)
 		})
 	default:
 		return blocked(ReasonObjectRefused, "step %s has unknown kind %q", step.Name, step.Kind)

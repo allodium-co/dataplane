@@ -80,6 +80,9 @@ type kubeObject struct {
 	Spec struct {
 		Replicas int64 `json:"replicas"`
 		Template struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
 			Spec struct {
 				Containers []struct {
 					Image string `json:"image"`
@@ -201,6 +204,7 @@ type fakeKubelet struct {
 	migrateFate string
 	podFates    map[string]podFate
 	timeline    []kubeletEvent
+	podGrace    time.Duration
 }
 
 func (k *fakeKubelet) setMigrateFate(condition string) {
@@ -259,6 +263,9 @@ func (k *fakeKubelet) run(ctx context.Context) error {
 func (k *fakeKubelet) sync(ctx context.Context, ns string) error {
 	jobs, err := k.cluster.list(ctx, jobResource, ns)
 	if err != nil {
+		return err
+	}
+	if err := k.endPodsOfDeletedJobs(ctx, ns); err != nil {
 		return err
 	}
 	for _, job := range jobs {
@@ -334,7 +341,11 @@ func (k *fakeKubelet) patchStatus(ctx context.Context, resource kubeResource, ob
 	if err != nil {
 		return err
 	}
-	return k.cluster.admin.Patch(ctx, resource.item(object.Metadata.Namespace, object.Metadata.Name)+"/status", raw)
+	err = k.cluster.admin.Patch(ctx, resource.item(object.Metadata.Namespace, object.Metadata.Name)+"/status", raw)
+	if err != nil && strings.HasSuffix(err.Error(), "returned 404") {
+		return nil
+	}
+	return err
 }
 
 type movableClock struct {

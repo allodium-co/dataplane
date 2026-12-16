@@ -261,6 +261,48 @@ func podOfJob(job kubeObject) string {
 	return job.Metadata.Name + "-" + job.Metadata.UID[:8]
 }
 
+func (k *fakeKubelet) endPodsOfDeletedJobs(ctx context.Context, ns string) error {
+	raw, st, err := k.cluster.admin.Get(ctx, podResource.collection(ns))
+	if err != nil || st != http.StatusOK {
+		return fmt.Errorf("list pods in %s: HTTP %d, %w", ns, st, err)
+	}
+	var pods struct {
+		Items []struct {
+			Metadata struct {
+				Name            string `json:"name"`
+				OwnerReferences []struct {
+					Kind string `json:"kind"`
+					Name string `json:"name"`
+					UID  string `json:"uid"`
+				} `json:"ownerReferences"`
+			} `json:"metadata"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &pods); err != nil {
+		return err
+	}
+	for _, pod := range pods.Items {
+		if len(pod.Metadata.OwnerReferences) == 0 || pod.Metadata.OwnerReferences[0].Kind != "Job" {
+			continue
+		}
+		owner := pod.Metadata.OwnerReferences[0]
+		if job, exists := k.cluster.find(jobResource, ns, owner.Name); exists && job.Metadata.UID == owner.UID {
+			continue
+		}
+		ending := owner.UID + "/ending"
+		if _, seen := k.firstSeen[ending]; !seen {
+			k.firstSeen[ending] = time.Now()
+		}
+		if time.Since(k.firstSeen[ending]) < k.podGrace {
+			continue
+		}
+		if err := k.cluster.admin.Delete(ctx, podResource.item(ns, pod.Metadata.Name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (k *fakeKubelet) recordRefusal(ctx context.Context, job kubeObject, message string) error {
 	now := k.now().Format(time.RFC3339)
 	events := kubeResource{"Event", "/api/v1", "events"}

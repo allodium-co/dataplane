@@ -379,7 +379,8 @@ kubectl -n <updater namespace> get platformstate platform -o yaml
 
 **Failed** means the release is bad. `status.failure` says which step failed and
 why, and `status.applied` still names the release before it. The applier does not
-try this release again, and it does not put the old release back.
+try this release again. When a release was installed before, it puts that one
+back (see "Automatic rollback" below).
 
 | Reason | Meaning |
 |---|---|
@@ -428,13 +429,119 @@ kubectl -n <updater namespace> annotate platformstate platform \
   lakehouse.allodium.dev/retry="$(date +%s)" --overwrite
 ```
 
-A newer release is installed without this.
+A newer release is installed without this. A release that was rolled back is not
+tried again, with or without the annotation.
 
 **Events and metrics.** Each new outcome creates one Event on the
-`PlatformState`: `ReleaseApplied`, `ReleaseFailed` or `ReleaseBlocked`. The
-metrics port serves `/metrics` with
+`PlatformState`. The metrics port serves `/metrics` with
 `allodium_release_applier_outcomes_total{outcome,reason}` and
 `allodium_release_applier_phase{phase}`.
+
+| Event | `outcome` | Meaning |
+|---|---|---|
+| `ReleaseApplied` | `applied` | A release, or a settings change of it, was applied. |
+| `ReleaseFailed` | `failed` | A release failed. |
+| `ReleaseBlocked` | `blocked` | Something has to change before the applier can go on. |
+| `ReleaseRolledBack` | `rolled_back` | The release before the update is back. |
+| `RollbackFailed` | `rollback_failed` | The rollback itself failed. |
+| `RollbackHalted` | `rollback_halted` | The failed update is not rolled back. `reason` says why. |
+
+### Automatic rollback
+
+When an update fails, the applier puts back the release that `status.applied`
+names, once, and then waits for a newer release. It does this on the next
+reconcile, under every update policy and without a `ReleaseApproval`.
+
+A rollback goes to an older release, so the applier first needs proof from the
+cluster that the update started from that release. The `PlatformState` alone is
+not enough. One of these must hold:
+
+- **The update changed a workload.** Then the workloads carry the annotation
+  `allodium.io/updated-from`, and every one that carries it names the release to
+  go back to.
+- **The update changed no workload**, for example because its first Job failed.
+  Then no workload carries the annotation, every workload that shows a version
+  shows the version to go back to, at least one does, and that version is older
+  than the failed one.
+
+The release must also still be in the feed, not revoked and not held, and pass
+the same checks as any release. With cosign keys configured, its cosigned
+`ReleaseApproval` must still exist.
+
+The rollback first stops the Jobs of the failed update that still run, and waits
+until their pods are gone (step `stop-jobs`). Then it runs the steps of the old
+release, removes what only the failed release had, and watches the platform like
+after an update.
+
+**Turning it off.** Set `APPLIER_AUTOMATIC_ROLLBACK=false` (or
+`--automatic-rollback=false`). A failed release then stays as it is until you
+act.
+
+**Going back by hand.** Under the `manual` policy, set `release_version` back to
+the version in `status.applied` while the update is unfinished or failed. This
+also works when automatic rollback is off. It needs the same proof, and no
+approval. Once the update has completed, this way back is closed.
+
+**After a rollback** the status is `Failed` with the reason `rolled_back`, and
+`status.rollback` names the failed release and why it failed. Under `manual`
+with `release_version` set to the old release it is `Idle`. From then on:
+
+- The failed release, and every release older than it, stays out. Only the old
+  release itself may be applied. An approval or the retry annotation does not
+  change that.
+- A change of settings still reaches the old release.
+- A newer release is installed as usual, and then clears `status.rollback`.
+
+**When it is not rolled back.** The status is `Failed`, or `Blocked` when you
+asked for the rollback before the update had failed. Nothing is changed, and the
+applier checks again on every reconcile. A newer release, or a new value of the
+retry annotation, still works, except while `release_version` asks for the old
+release.
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `point_of_no_return` | The update started a migration that cannot be undone. | Install a newer release, or fix the cause and try the failed one again. |
+| `origin_not_shown` | The cluster does not prove which release the update started from. | The same. |
+| `revoked`, `held` | The old release may not be installed. | Wait for a newer release, or until the hold ends. |
+| `cosignature_missing` | No `ReleaseApproval` with a valid cosignature exists for the old release. | Create it again. The rollback then goes on by itself. |
+| `rollback` | The signed feed does not have the recorded release under that version and digest, or serves older data. | Check the feed and the `PlatformState`. |
+| `repository_unavailable` | The feed cannot be read. | Fix the connection. The rollback then goes on by itself. |
+| `trust_record_unreadable` | The `PlatformState` CRD is too old to record a rollback. | Upgrade the CRD. |
+| Any other | The old release does not pass the checks for any release, such as `requirements_unmet` or `image_not_allowed`. | Do what the message says. |
+
+**When the rollback fails.** The status is `Failed` with the reason
+`rollback_failed`, and the message names both releases and the cause. The applier
+does not try it again by itself. Fix the cause and change the retry annotation,
+change the settings, or install a release newer than the failed one. When your
+cluster does not let the rollback run, it is `Blocked` and goes on by itself,
+like an update.
+
+**The point of no return.** Some migrations cannot be undone: those of class
+`contract` or `irreversible`. Right before the applier creates the Job of such a
+migration, it records the migration in `status.operation.pointOfNoReturn`. From
+then on the update is not rolled back, also when the Job did not start or failed.
+A migration that the old release already had does not count.
+
+**The annotations.** Both hold a manifest digest, `sha256:` and 64 lowercase hex
+digits:
+
+- `allodium.io/updated-from` on a Deployment or StatefulSet, only while an update
+  or a rollback runs: the release the update started from. It is never on the
+  pods, so adding or removing it restarts nothing. The applier removes it before
+  it records a release as applied.
+- `allodium.io/no-return-to` on a Job: the release that the update can no longer
+  go back to.
+
+**Limits.**
+
+- Whoever may edit the workloads or Jobs in the platform namespaces can forge
+  this proof. Give that right only to people who may also choose the release.
+- Only workloads with the version label `helm.sh/chart` show a version. A changed
+  workload without it goes unnoticed when no workload carries
+  `allodium.io/updated-from`. When no workload shows a version and none carries
+  that annotation, there is no rollback.
+- Finished Jobs expire after a day. After that, the `PlatformState` is the only
+  marker of the point of no return.
 
 ## Repairing the applier's record
 

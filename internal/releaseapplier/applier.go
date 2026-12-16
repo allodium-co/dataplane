@@ -52,6 +52,8 @@ type Config struct {
 	ResetFloorForRoot     string
 	CosignPublicKeys      []crypto.PublicKey
 	Now                   func() time.Time
+
+	DisableAutomaticRollback bool
 }
 
 type ReleaseLister interface {
@@ -248,7 +250,7 @@ func (a *Applier) blockUndecodableState(ctx context.Context, decodable PlatformS
 		return PlatformState{}, errors.Join(cause, err)
 	}
 	a.metrics.observePhase(status.Phase)
-	a.reportSettled(ctx, a.reportedBefore(decodable), status)
+	a.reportSettled(ctx, a.reportedBefore(decodable), kindByPhase, status)
 	return PlatformState{Status: status}, nil
 }
 
@@ -258,28 +260,34 @@ func (s *session) reconcileAndSettle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.show(result)
+	if err := s.persistIfChanged(ctx); err != nil {
+		return err
+	}
+	s.reportSettled(ctx, before, result.kind, s.state.Status)
+	return nil
+}
+
+func (s *session) show(result outcome) {
 	status := &s.state.Status
 	status.Phase = result.phase
 	status.Reason = result.reason
 	status.Message = s.statusMessage(result.message, result.hint)
 	status.Target = result.target
-	if err := s.persistIfChanged(ctx); err != nil {
-		return err
-	}
-	s.reportSettled(ctx, before, s.state.Status)
-	return nil
 }
 
 func (s *session) reconcile(ctx context.Context) (outcome, error) {
-	if err := checkTrustRecord(s.state.Status); err != nil {
+	if err := cmp.Or(checkTrustRecord(s.state.Status), checkRollbackRecord(s.state.Status)); err != nil {
 		return blockedOutcome(err, nil)
 	}
 	result, err := s.reconcileReleases(ctx)
+	nothingToDo := result.phase == PhaseIdle
+	result = s.atRest(result)
 	if err != nil || s.feedRead {
 		return result, err
 	}
 	problem, err := s.readFeedWithoutRelease(ctx)
-	if problem != nil && result.phase == PhaseIdle {
+	if problem != nil && nothingToDo {
 		result.message = joinSentences(result.message, "the feed was not accepted: "+problem.message)
 		result.hint = problem.hint
 	}
@@ -295,7 +303,10 @@ func (s *session) reconcileReleases(ctx context.Context) (outcome, error) {
 		return outcome{}, err
 	}
 	filter := s.releaseFilter()
-	sel := filter.choose(releases)
+	return s.reconcileRollback(ctx, filter, s.withoutRolledBack(filter.choose(releases)))
+}
+
+func (s *session) reconcileOffers(ctx context.Context, filter releaseFilter, sel selection) (outcome, error) {
 	if resumed, ok := s.resumableOperation(); ok {
 		return s.resume(ctx, resumed, sel)
 	}
@@ -392,7 +403,12 @@ func (s *session) idle(ctx context.Context, message string) outcome {
 
 func (s *session) failedOutcome() outcome {
 	failure := s.state.Status.Failure
+	kind := kindByPhase
+	if s.rollbackInFlight() {
+		kind = kindRollbackFailed
+	}
 	return outcome{
+		kind:    kind,
 		phase:   PhaseFailed,
 		reason:  failure.Reason,
 		message: failure.Message,
@@ -402,6 +418,10 @@ func (s *session) failedOutcome() outcome {
 
 func (s *session) resume(ctx context.Context, unfinished work, sel selection) (outcome, error) {
 	result, err := s.execute(ctx, unfinished)
+	return s.orReplacement(ctx, unfinished, sel, result, err)
+}
+
+func (s *session) orReplacement(ctx context.Context, unfinished work, sel selection, result outcome, err error) (outcome, error) {
 	if err != nil || result.phase != PhaseBlocked || result.reason == string(releasetrust.ReasonRepositoryUnavailable) {
 		return result, err
 	}
@@ -420,11 +440,11 @@ func (s *session) execute(ctx context.Context, w work) (outcome, error) {
 	if err := s.begin(ctx, w, plan); err != nil {
 		return outcome{}, err
 	}
-	if plan.adopting {
-		err = s.adopt(ctx, plan)
-	} else {
-		err = s.runSteps(ctx, plan)
-	}
+	return s.carryOut(ctx, w, plan)
+}
+
+func (s *session) carryOut(ctx context.Context, w work, plan plannedRelease) (outcome, error) {
+	err := s.install(ctx, plan)
 	var failure *stepError
 	if errors.As(err, &failure) {
 		s.recordFailure(failure)
@@ -434,6 +454,17 @@ func (s *session) execute(ctx context.Context, w work) (outcome, error) {
 		return blockedOutcome(err, w.target())
 	}
 	return outcome{phase: PhaseIdle, target: w.target()}, s.complete(ctx, plan)
+}
+
+func (s *session) install(ctx context.Context, plan plannedRelease) error {
+	run := s.runSteps
+	if plan.adopting {
+		run = s.adopt
+	}
+	if err := run(ctx, plan); err != nil {
+		return err
+	}
+	return s.removeOrigins(ctx)
 }
 
 func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
@@ -447,6 +478,10 @@ func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
 	if err := s.checkApproval(ctx, verified); err != nil {
 		return plannedRelease{}, err
 	}
+	return s.plan(ctx, verified)
+}
+
+func (s *session) plan(ctx context.Context, verified verifiedRelease) (plannedRelease, error) {
 	if err := s.checkRequirements(ctx, verified); err != nil {
 		return plannedRelease{}, err
 	}
@@ -454,7 +489,18 @@ func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
 	if err != nil {
 		return plannedRelease{}, err
 	}
-	plan := plannedRelease{verifiedRelease: verified, objects: objects}
+	origin, err := s.originToWrite(ctx, verified.digest)
+	if err != nil {
+		return plannedRelease{}, err
+	}
+	left := s.releaseLeft(origin)
+	plan := plannedRelease{
+		verifiedRelease: verified,
+		objects:         objects,
+		origin:          origin,
+		left:            left,
+		withoutReturn:   s.migrationsWithoutReturn(verified, left),
+	}
 	return plan, s.preflight(ctx, &plan)
 }
 
@@ -464,6 +510,10 @@ func (s *session) begin(ctx context.Context, w work, plan plannedRelease) error 
 		running, err := s.runningCompute(ctx)
 		if err != nil {
 			return err
+		}
+		noReturn := ""
+		if status.Operation != nil {
+			noReturn = status.Operation.PointOfNoReturn
 		}
 		status.Operation = &Operation{
 			ID:              rand.Text(),
@@ -476,6 +526,7 @@ func (s *session) begin(ctx context.Context, w work, plan plannedRelease) error 
 			ConfigHash:      s.facts.Hash,
 			StartedAt:       formatTime(s.cfg.Now()),
 			RunningCompute:  running,
+			PointOfNoReturn: noReturn,
 		}
 		status.Failure = nil
 	}
@@ -489,13 +540,18 @@ func (s *session) begin(ctx context.Context, w work, plan plannedRelease) error 
 
 func (s *session) recordFailure(cause *stepError) {
 	op := s.state.Status.Operation
+	reason, message := cause.reason, cause.message
+	if rollback := s.state.Status.Rollback; s.rollbackInFlight() {
+		message = fmt.Sprintf("%s, and the rollback to %s failed (%s): %s", rollback.howItEnded(), op.Version, reason, message)
+		reason = ReasonRollbackFailed
+	}
 	s.state.Status.Failure = &Failure{
 		Version:    op.Version,
 		Digest:     op.Digest,
 		ConfigHash: op.ConfigHash,
 		Step:       op.StepName,
-		Reason:     cause.reason,
-		Message:    truncateMessage(cause.message),
+		Reason:     reason,
+		Message:    truncateMessage(message),
 		FailedAt:   formatTime(s.cfg.Now()),
 		RetryToken: s.retryToken(),
 	}
@@ -504,8 +560,18 @@ func (s *session) recordFailure(cause *stepError) {
 func (s *session) complete(ctx context.Context, plan plannedRelease) error {
 	status := &s.state.Status
 	op := status.Operation
-	if status.Applied != nil && status.Applied.Digest != op.Digest {
-		status.PreviousApplied = status.Applied
+	floor := Floor{
+		RootFingerprint:       s.pinned,
+		ActiveRootFingerprint: plan.activeRoot,
+		Sequence:              op.Sequence,
+		Digest:                op.Digest,
+	}
+	rollback := status.Rollback
+	if previous := status.Applied; previous != nil && previous.Digest == op.Digest {
+		floor = floor.notBelow(status.Floors)
+	} else {
+		status.PreviousApplied = cmp.Or(previous, status.PreviousApplied)
+		status.Rollback = nil
 	}
 	status.Applied = &AppliedRelease{
 		Version:         op.Version,
@@ -516,22 +582,16 @@ func (s *session) complete(ctx context.Context, plan plannedRelease) error {
 		ConfigHash:      op.ConfigHash,
 		AppliedAt:       formatTime(s.cfg.Now()),
 	}
-	status.Floors = raiseFloor(status.Floors, Floor{
-		RootFingerprint:       s.pinned,
-		ActiveRootFingerprint: plan.activeRoot,
-		Sequence:              op.Sequence,
-		Digest:                op.Digest,
-	})
+	status.Floors = raiseFloor(status.Floors, floor)
 	status.Inventory = inventoryOf(plan.objects)
 	status.Operation = nil
 	status.Failure = nil
-	status.Phase = PhaseIdle
-	status.Target = &Target{Version: op.Version, Digest: op.Digest}
+	s.show(s.atRest(outcome{phase: PhaseIdle, target: &Target{Version: op.Version, Digest: op.Digest}}))
 	s.rendered = renderedRelease{digest: op.Digest, configHash: op.ConfigHash, objects: plan.objects}
 	s.driftAttemptedAt = time.Time{}
 	if err := s.persist(ctx); err != nil {
 		return err
 	}
-	s.reportApplied(ctx, *op)
+	s.reportApplied(ctx, *op, rollback)
 	return nil
 }
