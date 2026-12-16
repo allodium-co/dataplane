@@ -900,7 +900,7 @@ func TestRepositoryHTTPFSAndHelpers(t *testing.T) {
 	if data, err := httpRepo.Fetch(context.Background(), "ok.txt", 10); err != nil || string(data) != "12345" {
 		t.Fatalf("http ok fetch = (%q, %v)", string(data), err)
 	}
-	if _, err := httpRepo.Fetch(context.Background(), "ok.txt", 3); !errors.Is(err, errResponseTooLarge) {
+	if _, err := httpRepo.Fetch(context.Background(), "ok.txt", 3); !errors.Is(err, ErrResponseTooLarge) {
 		t.Fatalf("expected size limit error, got %v", err)
 	}
 	if _, err := httpRepo.Fetch(context.Background(), "missing.txt", 10); !errors.Is(err, fs.ErrNotExist) {
@@ -961,7 +961,7 @@ func TestRepositoryHTTPFSAndHelpers(t *testing.T) {
 	if got := metadataRoleFromFilename("notjson"); got != "" {
 		t.Fatalf("metadataRoleFromFilename non-json = %q", got)
 	}
-	if err := translateFetchError("u", errResponseTooLarge); !errors.Is(err, &metadata.ErrDownloadLengthMismatch{}) {
+	if err := translateFetchError("u", ErrResponseTooLarge); !errors.Is(err, &metadata.ErrDownloadLengthMismatch{}) {
 		t.Fatalf("expected ErrDownloadLengthMismatch, got %v", err)
 	}
 }
@@ -1228,7 +1228,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 			t.Fatal("expected invalid digest error in checkHold")
 		}
 
-		if r, _ := ReasonOf(classifyTargetFetchError(errResponseTooLarge)); r != ReasonTampered {
+		if r, _ := ReasonOf(classifyTargetFetchError(ErrResponseTooLarge)); r != ReasonTampered {
 			t.Fatalf("oversized target should be tampered, got %q", r)
 		}
 		if r, _ := ReasonOf(classifyTargetFetchError(fs.ErrNotExist)); r != ReasonTampered {
@@ -1240,7 +1240,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 		if r, _ := ReasonOf(classifyProofFetchError(fs.ErrNotExist)); r != ReasonMissingLogProof {
 			t.Fatalf("missing proof should be missing_log_proof, got %q", r)
 		}
-		if r, _ := ReasonOf(classifyProofFetchError(errResponseTooLarge)); r != ReasonInvalidLogProof {
+		if r, _ := ReasonOf(classifyProofFetchError(ErrResponseTooLarge)); r != ReasonInvalidLogProof {
 			t.Fatalf("oversized proof should be invalid_log_proof, got %q", r)
 		}
 		if r, _ := ReasonOf(classifyProofFetchError(errRepositoryFetch)); r != ReasonRepositoryUnavailable {
@@ -1762,21 +1762,44 @@ func TestTwoMinorCandidateIsolation(t *testing.T) {
 		}
 	})
 
-	t.Run("non-candidate-scoped error aborts verification immediately", func(t *testing.T) {
+	t.Run("missing proof on next minor refuses only itself while newest patch stops verification", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
 		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8), true)
 		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10), true)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
+		t143 := repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
 
 		delete(repo.files, "targets/"+t151.Custom.SigsumProof)
-		_, err := Verify(context.Background(), repo.fsRepo(), Request{
+		res, err := Verify(context.Background(), repo.fsRepo(), Request{
+			PinnedRoot:     repo.pinnedRoot,
+			Channel:        release.ChannelStable,
+			RunningVersion: "1.4.2",
+			Now:            func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("expected 1.4.3 offered when 1.5.1 lacks proof, got %v", err)
+		}
+		if res.SameMinor == nil || res.SameMinor.Manifest.Version != "1.4.3" || res.NextMinor != nil {
+			t.Fatalf("got same=%+v next=%+v, want only 1.4.3", res.SameMinor, res.NextMinor)
+		}
+		if len(res.Refusals) != 1 || res.Refusals[0].Target.Custom.Version != "1.5.1" {
+			t.Fatalf("refusals = %+v, want 1.5.1", res.Refusals)
+		}
+		if reason, _ := ReasonOf(res.Refusals[0].Err); reason != ReasonMissingLogProof {
+			t.Fatalf("1.5.1 refusal reason = %s, want %s", reason, ReasonMissingLogProof)
+		}
+
+		delete(repo.files, "targets/"+t143.Custom.SigsumProof)
+		res, err = Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot:     repo.pinnedRoot,
 			Channel:        release.ChannelStable,
 			RunningVersion: "1.4.2",
 			Now:            func() time.Time { return now },
 		})
 		if reason, _ := ReasonOf(err); reason != ReasonMissingLogProof {
-			t.Fatalf("expected ReasonMissingLogProof abort, got %v", err)
+			t.Fatalf("expected ReasonMissingLogProof abort on newest patch, got %v", err)
+		}
+		if len(res.Refusals) != 1 || res.Refusals[0].Target.Custom.Version != "1.4.3" {
+			t.Fatalf("refusals on newest-patch fault = %+v, want 1.4.3", res.Refusals)
 		}
 	})
 }
@@ -1971,8 +1994,20 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 }
 
 func TestTwoMinorHelperEdgeCases(t *testing.T) {
-	if isCandidateScopedRefusal(errors.New("plain")) {
-		t.Fatal("non-refusal error must not be candidate-scoped")
+	if !FeedUnreachable(errors.New("plain")) {
+		t.Fatal("plain error must count as unreachable feed")
+	}
+	if !FeedUnreachable(refuse(ReasonRepositoryUnavailable, "down", nil)) {
+		t.Fatal("repository_unavailable must count as unreachable feed")
+	}
+	if FeedUnreachable(refuse(ReasonHeld, "held", nil)) {
+		t.Fatal("held refusal must not count as unreachable feed")
+	}
+	if isFileFault(nil) || isFileFault(errors.New("plain")) || isFileFault(refuse(ReasonHeld, "held", nil)) || isFileFault(refuseBySignedData(ReasonUpdaterTooOld, "old", nil)) {
+		t.Fatal("nil, transport, held, and signed-data refusals must not count as file faults")
+	}
+	if !isFileFault(refuse(ReasonMissingLogProof, "missing", nil)) {
+		t.Fatal("missing_log_proof must count as a file fault")
 	}
 	if !isNewerCandidate(
 		targetCandidate{ver: SemVer{1, 4, 3, ""}, target: release.Target{Custom: release.TargetCustom{Sequence: 12}}},

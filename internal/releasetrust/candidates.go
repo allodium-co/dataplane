@@ -1,6 +1,7 @@
 package releasetrust
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 
@@ -55,8 +56,66 @@ func feedFloorAfter(sequence int64, revocation release.Revocation, revoked bool)
 	return min(sequence, revocation.MinReplacementSequence)
 }
 
-func (f channelFeed) plan(candidates []targetCandidate) selectionPlan {
-	return selectionPlan{candidates: candidates, admitted: f.admitted(), newest: f.newest, runningSeq: f.runningSeq}
+func (f channelFeed) explicitPlan(cand targetCandidate) selectionPlan {
+	cand.slot = slotSingle
+	return selectionPlan{
+		single:      &cand,
+		newestPatch: cand.target.Digest(),
+		admitted:    f.admitted(),
+		newest:      f.newest,
+		runningSeq:  f.runningSeq,
+	}
+}
+
+func (f channelFeed) channelPlan(vreq validatedRequest, revocations release.RevocationList) selectionPlan {
+	eligible := f.admitted()
+	nonRevoked := filterNonRevoked(eligible, revocations)
+	plan := selectionPlan{
+		extras: distinctTargets(slices.Concat(
+			newestTargets(eligible, vreq),
+			approvedTargets(eligible, vreq.approved),
+		)),
+		admitted:   eligible,
+		newest:     f.newest,
+		runningSeq: f.runningSeq,
+	}
+	if !vreq.hasRunningVer {
+		if len(nonRevoked) > 0 {
+			top := pickHighestSequence(nonRevoked)
+			top.slot = slotSingle
+			plan.single = &top
+			plan.newestPatch = top.target.Digest()
+		}
+		return plan
+	}
+	plan.patches, plan.minors = splitTwoMinorSeries(nonRevoked, vreq.runningVer)
+	if len(plan.patches) > 0 {
+		plan.newestPatch = plan.patches[0].target.Digest()
+	}
+	return plan
+}
+
+func splitTwoMinorSeries(candidates []targetCandidate, runningVer SemVer) ([]targetCandidate, []targetCandidate) {
+	var patches, minors []targetCandidate
+	for _, c := range candidates {
+		if IsPatch(runningVer, c.ver) {
+			c.slot = slotSameMinor
+			patches = append(patches, c)
+		} else {
+			c.slot = slotNextMinor
+			minors = append(minors, c)
+		}
+	}
+	slices.SortFunc(patches, compareTargetsNewestFirst)
+	slices.SortFunc(minors, compareTargetsNewestFirst)
+	return patches, minors
+}
+
+func compareTargetsNewestFirst(a, b targetCandidate) int {
+	if c := CompareSemVer(b.ver, a.ver); c != 0 {
+		return c
+	}
+	return cmp.Compare(b.target.Custom.Sequence, a.target.Custom.Sequence)
 }
 
 func (f channelFeed) admitted() []targetCandidate {
@@ -126,15 +185,6 @@ func (f installFloor) refusal(cand targetCandidate) error {
 	default:
 		return refuse(ReasonRollback, fmt.Sprintf("release %s with sequence %d does not follow the running release", cand.ver, sequence), nil)
 	}
-}
-
-func selectCandidates(feed channelFeed, vreq validatedRequest, revocations release.RevocationList) []targetCandidate {
-	eligible := feed.admitted()
-	return distinctTargets(slices.Concat(
-		newestTargets(filterNonRevoked(eligible, revocations), vreq),
-		newestTargets(eligible, vreq),
-		approvedTargets(eligible, vreq.approved),
-	))
 }
 
 func newestTargets(eligible []targetCandidate, vreq validatedRequest) []targetCandidate {

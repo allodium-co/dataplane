@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 	"strings"
 	"sync"
@@ -286,7 +287,7 @@ func (v *Verifier) poll(ctx context.Context) (Release, error) {
 		return Release{}, syncErr
 	}
 	if err != nil {
-		return v.handleRefusal(ctx, err)
+		return v.handleRefusal(ctx, err, res.Refusals)
 	}
 	return v.handleVerified(ctx, res, currentRel, podDriftCount)
 }
@@ -451,8 +452,13 @@ func classifyRefusalError(err error) (releasetrust.Reason, bool, *HoldInfo) {
 	return reason, releasetrust.IsStale(err), extractHoldInfo(err)
 }
 
-func (v *Verifier) handleRefusal(ctx context.Context, verifyErr error) (Release, error) {
+func (v *Verifier) handleRefusal(ctx context.Context, verifyErr error, refusals []releasetrust.CandidateRefusal) (Release, error) {
 	now := v.cfg.Now().UTC()
+	if len(refusals) > 0 {
+		if err := v.withdrawStalePromotions(ctx, nil); err != nil {
+			return Release{}, err
+		}
+	}
 	reason, stale, holdInfo := classifyRefusalError(verifyErr)
 	rel := v.withCompletedPoll(ctx, v.buildRefusedRelease(reason, stale, verifyErr.Error(), holdInfo, now), now)
 
@@ -460,16 +466,30 @@ func (v *Verifier) handleRefusal(ctx context.Context, verifyErr error) (Release,
 	if err != nil {
 		return Release{}, err
 	}
-	if heldDigest := extractHeldDigest(verifyErr); reason == releasetrust.ReasonHeld && heldDigest != "" {
-		v.markHeldReleases(ctx, heldDigest, holdInfo, verifyErr.Error(), now)
+	if err := v.recordRefusalOutcome(ctx, saved.Metadata.Name, verifyErr.Error(), reason, stale, refusals, now); err != nil {
+		return Release{}, err
 	}
 	if err := v.markReplacedWithoutCandidates(ctx); err != nil {
 		return Release{}, err
 	}
-	v.metrics.ObserveRefused(reason, stale)
-	v.emitRefusalEvent(ctx, stale, saved.Metadata.Name, verifyErr.Error())
 	v.ready.Store(true)
 	return saved, nil
+}
+
+func (v *Verifier) recordRefusalOutcome(
+	ctx context.Context,
+	feedName, msg string,
+	reason releasetrust.Reason,
+	stale bool,
+	refusals []releasetrust.CandidateRefusal,
+	now time.Time,
+) error {
+	if len(refusals) > 0 {
+		return v.saveCandidateRefusals(ctx, refusals, now)
+	}
+	v.metrics.ObserveRefused(reason, stale)
+	v.emitRefusalEvent(ctx, stale, feedName, msg)
+	return nil
 }
 
 func (v *Verifier) buildRefusedRelease(
@@ -503,36 +523,6 @@ func (v *Verifier) buildRefusedRelease(
 	}
 }
 
-func (v *Verifier) markHeldReleases(ctx context.Context, heldDigest string, holdInfo *HoldInfo, msg string, now time.Time) {
-	if v.store == nil {
-		return
-	}
-	items, err := v.store.List(ctx)
-	if err != nil {
-		return
-	}
-	feedName := FeedStatusObjectName(string(v.cfg.Channel))
-	for _, item := range items {
-		if item.Metadata.Name == feedName || item.Status.Digest != heldDigest {
-			continue
-		}
-		_, _ = v.store.Upsert(ctx, markReleaseHeld(item, holdInfo, msg, now))
-	}
-}
-
-func markReleaseHeld(item Release, holdInfo *HoldInfo, msg string, now time.Time) Release {
-	item.Status.Phase = PhaseRefused
-	item.Status.Verified = false
-	item.Status.Reason = string(releasetrust.ReasonHeld)
-	item.Status.Message = msg
-	if holdInfo != nil {
-		item.Status.Hold = holdInfo
-	}
-	item.Status.LastCheckedAt = now.Format(time.RFC3339)
-	item.Status.Checks = buildRefusalChecks(releasetrust.ReasonHeld, msg)
-	return item
-}
-
 type offeredReleases struct {
 	result   releasetrust.Result
 	offer    installOffer
@@ -550,36 +540,13 @@ func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, 
 	}
 	offered, err := v.offerReleases(ctx, res, settled)
 	if _, refused := releasetrust.ReasonOf(err); refused {
-		return v.handleRefusal(ctx, err)
+		return v.handleRefusal(ctx, err, offered.result.Refusals)
 	}
 	if err != nil {
 		return Release{}, err
 	}
 	v.state = offered.result.State
 	return v.commitVerifiedResult(ctx, offered, podDriftCount)
-}
-
-func (v *Verifier) offerReleases(ctx context.Context, res releasetrust.Result, settled settledReplacements) (offeredReleases, error) {
-	if err := v.validateCandidateNamespaces(res.Candidates); err != nil {
-		return offeredReleases{}, wrapNamespaceRefusal(err)
-	}
-	facts, render, err := v.readInstallFacts(ctx)
-	if err != nil {
-		return offeredReleases{}, err
-	}
-	running, err := v.runningInstall(ctx, facts, res)
-	if err != nil {
-		return offeredReleases{}, err
-	}
-	res, offer, err := v.offerEarlierReleases(ctx, res, running, settled)
-	if err != nil {
-		return offeredReleases{}, err
-	}
-	rendered, err := v.renderCandidates(ctx, res.Candidates, render, offer.running)
-	if err != nil {
-		return offeredReleases{}, wrapChartRefusal(err)
-	}
-	return offeredReleases{result: res, offer: offer, rendered: rendered}, nil
 }
 
 func (v *Verifier) commitVerifiedResult(
@@ -591,6 +558,9 @@ func (v *Verifier) commitVerifiedResult(
 	res := offered.result
 	prepared, promotions, err := v.prepareVerifiedCandidates(ctx, offered, now)
 	if err != nil {
+		return Release{}, err
+	}
+	if err := v.withdrawStalePromotions(ctx, offeredDigests(res.Candidates)); err != nil {
 		return Release{}, err
 	}
 	podDriftCount, err = v.promoteVerifiedAllowList(ctx, promotions, podDriftCount)
@@ -651,16 +621,10 @@ func (v *Verifier) runningInstall(ctx context.Context, facts installconfig.Facts
 	return running, nil
 }
 
-func (v *Verifier) validateCandidateNamespaces(candidates []releasetrust.Candidate) error {
-	for _, cand := range candidates {
-		if err := ValidateManifestNamespaces(cand.Manifest, v.cfg.Render.NamespaceMap); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (v *Verifier) handleUpToDate(ctx context.Context, res releasetrust.Result, currentRel Release) (Release, error) {
+	if err := v.withdrawStalePromotions(ctx, nil); err != nil {
+		return Release{}, err
+	}
 	now := v.cfg.Now().UTC()
 	v.state = res.State
 	if err := v.saveCandidateRefusals(ctx, res.Refusals, now); err != nil {
@@ -673,21 +637,6 @@ func (v *Verifier) handleUpToDate(ctx context.Context, res releasetrust.Result, 
 	v.metrics.ObserveFeedFresh(timestampExpiry(res.State.Timestamp), now)
 	v.ready.Store(true)
 	return currentRel, nil
-}
-
-func (v *Verifier) renderCandidates(ctx context.Context, candidates []releasetrust.Candidate, render RenderOptions, running RunningInstall) ([][]RenderedObject, error) {
-	rendered := make([][]RenderedObject, len(candidates))
-	for i, cand := range candidates {
-		if cand.Manifest.Requires.ConfigSchema > running.ConfigSchema {
-			continue
-		}
-		objs, err := v.renderIfNeeded(ctx, cand.Manifest, render)
-		if err != nil {
-			return nil, err
-		}
-		rendered[i] = objs
-	}
-	return rendered, nil
 }
 
 type evaluatedCandidate struct {
@@ -1019,20 +968,48 @@ func wrapNamespaceRefusal(err error) error {
 }
 
 func wrapChartRefusal(err error) error {
-	reason := releasetrust.ReasonInvalidManifest
-	switch {
-	case errors.Is(err, ErrUnmappedNamespace):
-		reason = releasetrust.ReasonUnmappedNamespace
-	case errors.Is(err, ErrChartDigestMismatch):
-		reason = releasetrust.ReasonTampered
-	case errors.Is(err, ErrChartFetch):
-		reason = releasetrust.ReasonRepositoryUnavailable
-	}
 	return &releasetrust.RefusalError{
-		Reason: reason,
+		Reason: chartRefusalReason(err),
 		Detail: err.Error(),
 		Cause:  err,
 	}
+}
+
+func chartRefusalReason(err error) releasetrust.Reason {
+	if reason, ok := chartFetchRefusalReason(err); ok {
+		return reason
+	}
+	switch {
+	case errors.Is(err, ErrUnmappedNamespace):
+		return releasetrust.ReasonUnmappedNamespace
+	case errors.Is(err, ErrChartDigestMismatch):
+		return releasetrust.ReasonInvalidChart
+	default:
+		return releasetrust.ReasonInvalidManifest
+	}
+}
+
+func chartFetchRefusalReason(err error) (releasetrust.Reason, bool) {
+	switch {
+	case isChartTransportErr(err):
+		return releasetrust.ReasonRepositoryUnavailable, true
+	case errors.Is(err, errInvalidChartPath):
+		return releasetrust.ReasonInvalidManifest, true
+	case errors.Is(err, releasetrust.ErrResponseTooLarge):
+		return releasetrust.ReasonInvalidChart, true
+	case errors.Is(err, fs.ErrNotExist):
+		return releasetrust.ReasonMissingChart, true
+	case errors.Is(err, ErrChartFetch):
+		return releasetrust.ReasonRepositoryUnavailable, true
+	default:
+		return "", false
+	}
+}
+
+func isChartTransportErr(err error) bool {
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errChartDirUnavailable)
 }
 
 func (v *Verifier) diffIfNeeded(ctx context.Context, version string, rendered []RenderedObject) (*DiffStatus, *DriftStatus, error) {
@@ -1139,20 +1116,6 @@ func (v *Verifier) emitVerifiedEvents(ctx context.Context, rel Release) {
 	}
 }
 
-func extractHeldDigest(err error) string {
-	var ref *releasetrust.RefusalError
-	if !errors.As(err, &ref) {
-		return ""
-	}
-	if ref.Digest != "" {
-		return string(ref.Digest)
-	}
-	if ref.Hold != nil {
-		return string(ref.Hold.Digest)
-	}
-	return ""
-}
-
 func extractHoldInfo(err error) *HoldInfo {
 	var ref *releasetrust.RefusalError
 	if !errors.As(err, &ref) || ref.Hold == nil {
@@ -1174,6 +1137,8 @@ var reasonCheckMap = map[releasetrust.Reason]string{
 	releasetrust.ReasonHeld:                  "hold",
 	releasetrust.ReasonInvalidHoldsIndex:     "hold",
 	releasetrust.ReasonUnmappedNamespace:     "namespaces",
+	releasetrust.ReasonMissingChart:          "chart_digests",
+	releasetrust.ReasonInvalidChart:          "chart_digests",
 	releasetrust.ReasonUpdaterTooOld:         "requirements",
 }
 

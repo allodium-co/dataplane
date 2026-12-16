@@ -20,7 +20,7 @@ func TestVerifierRemembersAFeedWhoseReleaseItRefused(t *testing.T) {
 		"unmapped namespace": {func(m *release.Manifest) { m.Components[0].Namespace = "kube-system" }, releasetrust.ReasonUnmappedNamespace},
 		"missing chart": {func(m *release.Manifest) {
 			m.Components[0].Chart = &release.Chart{Name: "app", Version: m.Version, Digest: release.Digest(testDigest("c"))}
-		}, releasetrust.ReasonRepositoryUnavailable},
+		}, releasetrust.ReasonMissingChart},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

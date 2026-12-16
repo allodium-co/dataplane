@@ -84,6 +84,8 @@ type Result struct {
 
 	InstalledManifest *release.Manifest
 	RunningSequence   int64
+	NewestPatch       release.Digest
+	PatchWalkEnded    string
 	Feed              Feed
 }
 
@@ -127,10 +129,14 @@ type targetCandidate struct {
 }
 
 type selectionPlan struct {
-	candidates []targetCandidate
-	admitted   []targetCandidate
-	newest     targetCandidate
-	runningSeq int64
+	single      *targetCandidate
+	patches     []targetCandidate
+	minors      []targetCandidate
+	extras      []targetCandidate
+	newestPatch release.Digest
+	admitted    []targetCandidate
+	newest      targetCandidate
+	runningSeq  int64
 }
 
 type verifiedCandidate struct {
@@ -152,6 +158,12 @@ type trustContext struct {
 
 func (tc trustContext) withoutCandidates() Result {
 	return Result{Revocations: tc.revocations, State: tc.state, Versions: tc.versions, Served: tc.served}
+}
+
+func (tc trustContext) withRefusals(refusals []CandidateRefusal) Result {
+	res := tc.withoutCandidates()
+	res.Refusals = refusals
+	return res
 }
 
 func Verify(ctx context.Context, repo Repository, req Request) (Result, error) {
@@ -242,37 +254,25 @@ func verifyPlan(
 	plan selectionPlan,
 	vreq validatedRequest,
 ) (Result, error) {
-	verified, refusals, err := verifySelectedCandidates(ctx, repo, tc, plan, vreq)
-	if err != nil {
-		return tc.withoutCandidates(), err
-	}
-	installed, err := loadInstalledManifest(ctx, repo, tc, plan, vreq)
-	if err != nil {
-		return tc.withoutCandidates(), err
-	}
-	res := buildResult(verified, refusals, tc, plan.newest)
-	res.InstalledManifest = installed
-	res.RunningSequence = plan.runningSeq
-	res.Feed = newFeed(repo, tc, vreq, plan.admitted)
-	return res, nil
+	return newPlanWalker(repo, tc, vreq).walk(ctx, plan)
 }
 
 func loadInstalledManifest(
 	ctx context.Context,
 	repo Repository,
 	tc trustContext,
-	plan selectionPlan,
+	hasCandidates bool,
 	vreq validatedRequest,
 ) (*release.Manifest, error) {
 	running := findRunningChannelTarget(tc.targets, vreq)
-	if len(plan.candidates) == 0 || len(running) == 0 || !isRunningDigest(running[0], vreq) {
+	if !hasCandidates || len(running) == 0 || !isRunningDigest(running[0], vreq) {
 		return nil, nil
 	}
 	_, manifest, err := fetchAndVerifyManifest(ctx, repo, tc.root, running[0], vreq)
 	if err == nil {
 		return &manifest, nil
 	}
-	if reason, _ := ReasonOf(err); reason == ReasonRepositoryUnavailable {
+	if FeedUnreachable(err) {
 		return nil, err
 	}
 	return nil, nil
@@ -280,32 +280,6 @@ func loadInstalledManifest(
 
 func isRunningDigest(cand targetCandidate, vreq validatedRequest) bool {
 	return vreq.runningDigest == "" || cand.target.Digest() == vreq.runningDigest
-}
-
-func verifySelectedCandidates(
-	ctx context.Context,
-	repo Repository,
-	tc trustContext,
-	plan selectionPlan,
-	vreq validatedRequest,
-) ([]verifiedCandidate, []CandidateRefusal, error) {
-	var verified []verifiedCandidate
-	var refusals []CandidateRefusal
-	for _, cand := range plan.candidates {
-		vc, err := verifySingleCandidate(ctx, repo, tc, cand, vreq)
-		if err != nil {
-			if shouldIsolateCandidateError(len(plan.candidates), err) {
-				refusals = append(refusals, CandidateRefusal{Target: cand.target, Err: err})
-				continue
-			}
-			return nil, nil, err
-		}
-		verified = append(verified, verifiedCandidate{slot: cand.slot, candidate: vc})
-	}
-	if err := checkAllCandidatesRefused(verified, refusals); err != nil {
-		return nil, nil, err
-	}
-	return verified, refusals, nil
 }
 
 func verifySingleCandidate(
@@ -344,30 +318,6 @@ func checkCandidatePreconditions(cand targetCandidate, revocations release.Revoc
 	}
 	if revocations.IsRevoked(cand.target.Digest()) {
 		return refuseBySignedData(ReasonRevoked, fmt.Sprintf("release %s (%s) is revoked", cand.target.Custom.Version, cand.target.Digest()), nil)
-	}
-	return nil
-}
-
-func shouldIsolateCandidateError(totalCandidates int, err error) bool {
-	return totalCandidates > 1 && isCandidateScopedRefusal(err)
-}
-
-func isCandidateScopedRefusal(err error) bool {
-	reason, ok := ReasonOf(err)
-	if !ok {
-		return false
-	}
-	switch reason {
-	case ReasonHeld, ReasonUpdaterTooOld, ReasonRevoked:
-		return true
-	default:
-		return false
-	}
-}
-
-func checkAllCandidatesRefused(verified []verifiedCandidate, refusals []CandidateRefusal) error {
-	if len(verified) == 0 && len(refusals) > 0 {
-		return refusals[0].Err
 	}
 	return nil
 }
@@ -597,8 +547,7 @@ func selectExplicitPlan(
 	if err := feed.checkExplicitTarget(cand, vreq); err != nil {
 		return selectionPlan{}, err
 	}
-	cand.slot = slotSingle
-	return feed.plan([]targetCandidate{cand}), nil
+	return feed.explicitPlan(cand), nil
 }
 
 func findRunningChannelTarget(targets map[string]*metadata.TargetFiles, vreq validatedRequest) []targetCandidate {
@@ -653,7 +602,7 @@ func selectChannelPlan(
 			return selectionPlan{}, err
 		}
 	}
-	return feed.plan(selectCandidates(feed, vreq, revocations)), nil
+	return feed.channelPlan(vreq, revocations), nil
 }
 
 func parseChannelTargets(
@@ -910,7 +859,7 @@ func fetchAndVerifyManifest(
 }
 
 func classifyTargetFetchError(err error) error {
-	if errors.Is(err, errResponseTooLarge) {
+	if errors.Is(err, ErrResponseTooLarge) {
 		return refuse(ReasonTampered, "manifest length exceeds signed target length", err)
 	}
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1013,7 +962,7 @@ func classifyProofFetchError(err error) error {
 	if errors.Is(err, fs.ErrNotExist) {
 		return refuse(ReasonMissingLogProof, "sigsum inclusion proof missing", err)
 	}
-	if errors.Is(err, errResponseTooLarge) {
+	if errors.Is(err, ErrResponseTooLarge) {
 		return refuse(ReasonInvalidLogProof, "sigsum inclusion proof exceeds size limit", err)
 	}
 	return refuse(ReasonRepositoryUnavailable, "fetch sigsum proof", err)
@@ -1064,7 +1013,7 @@ func checkListedHold(
 }
 
 func classifyListedHoldFetchError(digest release.Digest, err error) error {
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errResponseTooLarge) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrResponseTooLarge) {
 		return unverifiableListedHold(digest, "hold file is missing or oversized", err)
 	}
 	return refuse(ReasonRepositoryUnavailable, "fetch hold status", err)
@@ -1104,7 +1053,7 @@ func classifyUnlistedHoldFetchError(digest release.Digest, err error) error {
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	if errors.Is(err, errResponseTooLarge) {
+	if errors.Is(err, ErrResponseTooLarge) {
 		return heldWithoutVerifiedHold(digest, fmt.Sprintf("hold file for release %s exceeds the size limit and cannot be verified", digest), err)
 	}
 	return refuse(ReasonRepositoryUnavailable, "fetch hold status", err)

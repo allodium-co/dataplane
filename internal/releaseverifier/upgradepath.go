@@ -104,6 +104,12 @@ type pathSearch struct {
 	running  RunningInstall
 	kube     KubeVersionReader
 
+	install          Install
+	patchWalkEnded   string
+	patchWalkStopVer releasetrust.SemVer
+	hasPatchStop     bool
+	exempt           map[release.Digest]bool
+
 	verified map[release.Digest]verification
 	paths    map[release.Digest]upgradePath
 	refusals []releasetrust.CandidateRefusal
@@ -190,7 +196,37 @@ func (s *pathSearch) leadingTo(next release.Manifest) []release.Target {
 	return leading
 }
 
+func (s *pathSearch) limitPatchWalk(install Install, endedVersion string, offered []releasetrust.Candidate) {
+	if endedVersion == "" {
+		return
+	}
+	stopVer, err := releasetrust.ParseSemVer(endedVersion)
+	if err != nil {
+		return
+	}
+	s.install = install
+	s.patchWalkEnded = endedVersion
+	s.patchWalkStopVer = stopVer
+	s.hasPatchStop = true
+	s.exempt = make(map[release.Digest]bool, len(offered))
+	for _, cand := range offered {
+		s.exempt[cand.Digest] = true
+	}
+}
+
+func (s *pathSearch) refuseStep(target release.Target, err error) {
+	s.verified[target.Digest()] = verification{err: err}
+	s.refusals = append(s.refusals, releasetrust.CandidateRefusal{Target: target, Err: err})
+}
+
+func (s *pathSearch) resetPaths() {
+	clear(s.paths)
+}
+
 func (s *pathSearch) examine(ctx context.Context, target release.Target) (pathStep, error) {
+	if s.blockedByPatchWalk(target) {
+		return pathStep{state: stepUnverifiable, why: "blocked by " + s.patchWalkEnded}, nil
+	}
 	checked, err := s.verify(ctx, target)
 	if err != nil {
 		return pathStep{}, err
@@ -220,13 +256,21 @@ func refusedStep(err error) pathStep {
 	return pathStep{state: stepUnverifiable, why: string(reason)}
 }
 
+func (s *pathSearch) blockedByPatchWalk(target release.Target) bool {
+	if !s.hasPatchStop || s.exempt[target.Digest()] || !s.install.IsPatch(target.Custom.Version) {
+		return false
+	}
+	ver, err := releasetrust.ParseSemVer(target.Custom.Version)
+	return err == nil && releasetrust.CompareSemVer(ver, s.patchWalkStopVer) < 0
+}
+
 func (s *pathSearch) verify(ctx context.Context, target release.Target) (verification, error) {
 	digest := target.Digest()
 	if known, found := s.verified[digest]; found {
 		return known, nil
 	}
 	cand, err := s.feed.Verify(ctx, target)
-	if feedUnreachable(err) {
+	if releasetrust.FeedUnreachable(err) {
 		return verification{}, &releasetrust.RefusalError{
 			Reason: releasetrust.ReasonRepositoryUnavailable,
 			Detail: fmt.Sprintf("verify release %s, which may have to be installed first", target.Custom.Version),
@@ -240,11 +284,6 @@ func (s *pathSearch) verify(ctx context.Context, target release.Target) (verific
 	return s.verified[digest], nil
 }
 
-func feedUnreachable(err error) bool {
-	reason, refused := releasetrust.ReasonOf(err)
-	return err != nil && (!refused || reason == releasetrust.ReasonRepositoryUnavailable)
-}
-
 func (s *pathSearch) requirements(ctx context.Context, manifest release.Manifest) (Requirements, error) {
 	if s.running.KubeVersion == "" {
 		version, err := ReadKubeVersion(ctx, s.kube, manifest)
@@ -254,32 +293,6 @@ func (s *pathSearch) requirements(ctx context.Context, manifest release.Manifest
 		s.running.KubeVersion = version
 	}
 	return EvaluateRequirements(manifest, s.running), nil
-}
-
-func (v *Verifier) offerEarlierReleases(
-	ctx context.Context,
-	res releasetrust.Result,
-	running RunningInstall,
-	settled settledReplacements,
-) (releasetrust.Result, installOffer, error) {
-	if _, known := v.install.Known(); !known {
-		return res, installOffer{running: running}, nil
-	}
-	search := newPathSearch(res.Feed, res, running, v.cfg.KubeVersion)
-	search.releases = slices.DeleteFunc(search.releases, func(target release.Target) bool { return settled[target.Digest()] })
-	paths, err := search.pathsTo(ctx, res.Candidates)
-	if err != nil {
-		return releasetrust.Result{}, installOffer{}, err
-	}
-	if v.cfg.UpdatePolicy != UpdatePolicyManual {
-		added := stepsBeside(res.Candidates, paths)
-		if err := v.validateCandidateNamespaces(added); err != nil {
-			return releasetrust.Result{}, installOffer{}, wrapNamespaceRefusal(err)
-		}
-		res.Candidates = slices.Concat(res.Candidates, added)
-	}
-	res.Refusals = slices.Concat(res.Refusals, search.refusals)
-	return res, installOffer{running: search.running, hints: hintsFor(paths, v.cfg.UpdatePolicy)}, nil
 }
 
 func (s *pathSearch) pathsTo(ctx context.Context, candidates []releasetrust.Candidate) (map[release.Digest]upgradePath, error) {

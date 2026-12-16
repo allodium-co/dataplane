@@ -221,9 +221,23 @@ func verifierManifest(version string, seq int64, chart release.Chart) release.Ma
 }
 
 type liveFeedServer struct {
-	mu   sync.RWMutex
-	repo *testReleaseRepo
-	srv  *httptest.Server
+	mu     sync.RWMutex
+	repo   *testReleaseRepo
+	status map[string]int
+	srv    *httptest.Server
+}
+
+func (s *liveFeedServer) setStatus(path string, code int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status == nil {
+		s.status = make(map[string]int)
+	}
+	if code == 0 {
+		delete(s.status, path)
+		return
+	}
+	s.status[path] = code
 }
 
 func newLiveFeedServer(t *testing.T, repo *testReleaseRepo) (*liveFeedServer, releasetrust.Repository) {
@@ -232,8 +246,13 @@ func newLiveFeedServer(t *testing.T, repo *testReleaseRepo) (*liveFeedServer, re
 	lfs.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		key := strings.TrimPrefix(req.URL.Path, "/")
 		lfs.mu.RLock()
+		code := lfs.status[key]
 		data, ok := lfs.repo.files[key]
 		lfs.mu.RUnlock()
+		if code != 0 {
+			w.WriteHeader(code)
+			return
+		}
 		if !ok {
 			http.NotFound(w, req)
 			return
@@ -515,7 +534,7 @@ func TestReleaseVerifierRefusesInvalidAndStaleReleasesWithReasons(t *testing.T) 
 	tamperedChartRepo.files["charts/allodium-dataplane-compute-1.2.0.tgz"] = alteredChart
 	tamperedChartRepo.publishRelease(verifierManifest("1.2.1", 11, chartMeta), tamperedChartRepo.targetKeys[:2], true)
 	got, _ = pollBadFeed(t, tamperedChartRepo, func() time.Time { return baseTime })
-	if got.Status.Phase != releaseverifier.PhaseRefused || got.Status.Stale || got.Status.Reason != string(releasetrust.ReasonTampered) {
+	if got.Status.Phase != releaseverifier.PhaseRefused || got.Status.Stale || got.Status.Reason != string(releasetrust.ReasonInvalidChart) {
 		t.Errorf("tampered chart status = %+v", got.Status)
 	}
 

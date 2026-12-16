@@ -305,6 +305,11 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
     --key "piv:serial=<T1_SERIAL>,slot=9c"
   ```
 
+  Hold or revoke every affected version. Holding a newer patch (such as 1.2.7)
+  does not stop the patch below it (1.2.6): the verifier moves past a listed,
+  valid hold to the next patch down, which may install at once if its waiting
+  time has already passed.
+
 ## Changing the root an install pins
 
 The release applier remembers the highest feed metadata versions it accepted
@@ -539,6 +544,20 @@ The in-cluster verifier enforces this:
 - A valid, active, signed hold file for a release the index does not list
   still refuses that release as `held`, and an oversized hold file refuses it
   too.
+- When an install has a known running version, the verifier searches patches
+  and higher minors separately from newest to oldest. It moves past a release
+  to an older one only when signed data says so: a revoked release,
+  `updater_too_old`, or an active, valid hold listed in the signed holds index.
+  An unlisted, missing, altered or unreadable hold refuses the release and ends
+  that search so an untrusted feed server cannot steer an install to an older
+  patch.
+- A missing or invalid manifest, log proof or chart, a render error, or an
+  unmapped namespace refuses only that release and ends its search, unless it
+  is the newest non-revoked patch (or the single newest release when no running
+  version is known), which stops the whole poll so a withheld fix stays
+  visible. A missing chart reports `missing_chart`, an oversized or altered
+  chart reports `invalid_chart`, and transport or feed-level failures stop the
+  poll without changing stored release records.
 - A feed whose snapshot does not list `revocations.json` is refused with reason
   `invalid_revocation_list`. So is a feed whose copy of the list is missing,
   oversized, malformed or not signed by the root threshold, or does not match
