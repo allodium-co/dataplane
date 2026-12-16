@@ -318,3 +318,25 @@ func TestAnAdministratorStartsTheRecordOverAsTheApplier(t *testing.T) {
 	administrator.wantFenced(deletedOnlyWithItsSpace, http.MethodDelete, h.statePath(), jsonType, map[string]any{})
 	h.wantStatusWritesFenced(administrator)
 }
+
+func TestTheRecordOfAnAdoptedInstallStartsOverOnlyWithTheSettingsThatRun(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.installStateFence()
+	h.installWithHelm(h.offer("1.0.0", 1, installable), installedRevision)
+	h.wantApplied("1.0.0")
+	running := h.facts.Domain
+	administrator := h.administrator()
+	administrator.as(h.applierUsername()).wantAllowed(http.MethodPut, h.statePath()+"/status", jsonType, h.stateWithStatus(map[string]any{"phase": "Idle"}))
+
+	h.changeDomain("moved.acme.internal")
+	if status := h.wantRefused(releaseapplier.ReasonNotAdoptable); status.Applied != nil {
+		t.Errorf("applied = %+v, want nothing recorded yet", status.Applied)
+	}
+	h.wantLiveDomain(running)
+	h.changeDomain(running)
+	h.wantApplied("1.0.0")
+	h.changeDomain("moved.acme.internal")
+	h.wantApplied("1.0.0")
+	h.wantLiveDomain("moved.acme.internal")
+}

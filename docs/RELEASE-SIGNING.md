@@ -399,6 +399,12 @@ Do this only when there is no backup. The policy stays on here too.
 4. Write it with the same `kubectl replace` command as for a backup.
 5. Start the applier again. It installs `release_version` and records it.
 
+An install that the applier took over from Helm is taken over again here. That
+works only when what runs matches `release_version` and the current settings.
+If the applier reports `not_adoptable`, its message names what differs. Set it
+back to what runs, let the applier record the release, and then make the change
+again.
+
 The applier then forgets every floor and feed record. Until it has read the feed
 again, it no longer notices a feed that serves older data or an older release
 list. That is why a backup is better.
