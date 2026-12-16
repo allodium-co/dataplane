@@ -19,29 +19,30 @@ const (
 type appliedHistory struct {
 	floor   Floor
 	applied *AppliedRelease
-	carried releasetrust.MetadataVersions
+	carried []releasetrust.MetadataVersions
 }
 
 func (s *session) history() appliedHistory {
 	status := s.state.Status
-	if floor, known := floorFor(status.Floors, s.pinned); known {
-		history := appliedHistory{floor: floor}
-		if appliedUnderRoot(status, s.pinned) {
-			history.applied = status.Applied
+	if s.pinnedRootIsForeign() && !s.resetInEffect() {
+		return appliedHistory{
+			floor:   highestFloor(status.Floors),
+			applied: status.Applied,
+			carried: versionsOfEvery(status.FeedRecords),
 		}
-		return history
 	}
-	if !s.pinnedRootIsForeign() || s.resetInEffect() {
-		return appliedHistory{}
+	floor, _ := floorFor(status.Floors, s.pinned)
+	history := appliedHistory{floor: floor}
+	if appliedUnderRoot(status, s.pinned) {
+		history.applied = status.Applied
 	}
-	return appliedHistory{
-		floor:   highestFloor(status.Floors),
-		applied: status.Applied,
-		carried: versionsOfAnotherLineage(status.FeedRecords, status.Applied),
-	}
+	return history
 }
 
 func highestFloor(floors []Floor) Floor {
+	if len(floors) == 0 {
+		return Floor{}
+	}
 	return slices.MaxFunc(floors, func(a, b Floor) int { return cmp.Compare(a.Sequence, b.Sequence) })
 }
 
@@ -110,9 +111,12 @@ func appliedUnderRoot(status PlatformStatus, pinned string) bool {
 }
 
 func (s *session) pinnedRootIsForeign() bool {
-	floors := s.state.Status.Floors
-	_, known := floorFor(floors, s.pinned)
-	return len(floors) > 0 && !known
+	status := s.state.Status
+	if slices.ContainsFunc(status.Floors, func(floor Floor) bool { return floor.RootFingerprint == s.pinned }) {
+		return false
+	}
+	return slices.ContainsFunc(status.Floors, func(floor Floor) bool { return !floor.knows(s.pinned) }) ||
+		slices.ContainsFunc(status.FeedRecords, func(record FeedRecord) bool { return !record.knows(s.pinned) })
 }
 
 func (s *session) resetInEffect() bool {
@@ -130,7 +134,21 @@ func (s *session) foreignRootHint() string {
 	if !s.pinnedRootIsForeign() || s.resetInEffect() {
 		return ""
 	}
-	return fmt.Sprintf("no release was applied under the pinned root yet. If it is a rotation of the earlier root, the feed is serving older data and the floor must stay. Only for an unrelated root with its own releases, set %s=%s", ResetFloorVariable, s.pinned)
+	return fmt.Sprintf("no release was applied under the pinned root yet. If it is a rotation of an earlier root, what was recorded must stay: the feed is serving older data, or an unrelated root was pinned in between (see docs/RELEASE-SIGNING.md). Only for an unrelated root with its own releases, set %s=%s", ResetFloorVariable, s.pinned)
+}
+
+func (s *session) floorLiftedByReset() Floor {
+	return highestFloor(slices.DeleteFunc(slices.Clone(s.state.Status.Floors), func(floor Floor) bool {
+		return floor.knows(s.pinned)
+	}))
+}
+
+func liftedByReset(floor Floor) string {
+	lifted := "the feed versions recorded for roots not known to lead to it"
+	if floor.RootFingerprint == "" {
+		return lifted
+	}
+	return fmt.Sprintf("%s and the floor at sequence %d recorded for root %s", lifted, floor.Sequence, floor.RootFingerprint)
 }
 
 func (s *session) announceReset(ctx context.Context) {
@@ -138,12 +156,12 @@ func (s *session) announceReset(ctx context.Context) {
 		return
 	}
 	s.resetAnnounced = true
-	floor := highestFloor(s.state.Status.Floors)
+	floor := s.floorLiftedByReset()
 	slog.Warn("release applier ignores its floor for a new pinned root", "floor_sequence", floor.Sequence, "floor_root", floor.RootFingerprint, "pinned_root", s.pinned)
 	if s.deps.Events == nil {
 		return
 	}
-	message := fmt.Sprintf("%s: the floor at sequence %d recorded for root %s does not hold for pinned root %s", ResetFloorVariable, floor.Sequence, floor.RootFingerprint, s.pinned)
+	message := fmt.Sprintf("%s is in effect for pinned root %s: %s do not hold", ResetFloorVariable, s.pinned, liftedByReset(floor))
 	if err := s.deps.Events.Record(ctx, "Warning", FloorResetEventReason, PlatformStateObjectName, message); err != nil {
 		slog.Warn("release applier could not record the floor reset event", "err", err)
 	}

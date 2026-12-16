@@ -52,16 +52,12 @@ func versionsKnownTo(records []FeedRecord, root string) releasetrust.MetadataVer
 	return known
 }
 
-func versionsOfAnotherLineage(records []FeedRecord, applied *AppliedRelease) releasetrust.MetadataVersions {
-	var carried releasetrust.MetadataVersions
-	if applied != nil {
-		carried = versionsKnownTo(records, applied.RootFingerprint)
-	}
+func versionsOfEvery(records []FeedRecord) []releasetrust.MetadataVersions {
+	versions := make([]releasetrust.MetadataVersions, 0, len(records))
 	for _, record := range records {
-		carried.Targets = max(carried.Targets, record.TargetsVersion)
-		carried.Revocations = max(carried.Revocations, record.RevocationsVersion)
+		versions = append(versions, record.versions())
 	}
-	return carried
+	return versions
 }
 
 func raiseFeedRecords(records []FeedRecord, pinned string, accepted releasetrust.MetadataVersions) ([]FeedRecord, FeedRecord) {
