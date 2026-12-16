@@ -56,7 +56,11 @@ func feedFloorAfter(sequence int64, revocation release.Revocation, revoked bool)
 }
 
 func (f channelFeed) plan(candidates []targetCandidate) selectionPlan {
-	return selectionPlan{candidates: candidates, newest: f.newest, runningSeq: f.runningSeq}
+	return selectionPlan{candidates: candidates, admitted: f.admitted(), newest: f.newest, runningSeq: f.runningSeq}
+}
+
+func (f channelFeed) admitted() []targetCandidate {
+	return slices.DeleteFunc(slices.Clone(f.targets), func(c targetCandidate) bool { return !f.floor.admits(c) })
 }
 
 func (f channelFeed) checkRecoverable() error {
@@ -125,7 +129,7 @@ func (f installFloor) refusal(cand targetCandidate) error {
 }
 
 func selectCandidates(feed channelFeed, vreq validatedRequest, revocations release.RevocationList) []targetCandidate {
-	eligible := slices.DeleteFunc(slices.Clone(feed.targets), func(c targetCandidate) bool { return !feed.floor.admits(c) })
+	eligible := feed.admitted()
 	return distinctTargets(slices.Concat(
 		newestTargets(filterNonRevoked(eligible, revocations), vreq),
 		newestTargets(eligible, vreq),

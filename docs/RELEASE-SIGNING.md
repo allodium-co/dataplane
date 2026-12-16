@@ -180,6 +180,12 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
      --sign-key "piv:serial=<T1_SERIAL>,slot=9c"
    ```
 
+   A release can need an earlier one, through `requires.upgrade_from_sequence`
+   or a migration's `requires_from_version`. `add-release` refuses such a
+   release, before it submits anything to Sigsum, when no listed release on the
+   same channel leads to it. Add the earlier release first. A revoked release
+   does not count, also when `revocations.json` is not signed yet.
+
 7. Second human signer reviews with `allodium-release diff --repo ./staging-repo`
    and adds the second hardware signature:
 
@@ -278,6 +284,16 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
   - `sign timestamp` refuses when the latest snapshot does not list exactly the
     current `revocations.json`. Sign a new snapshot first.
   - `verify` refuses a repository whose snapshot does not cover its list.
+
+  `root revoke` refuses, and writes nothing, when the release is the only one
+  that leads to a newer release: installs could then never get past it. The
+  error names each release that would lose its path. Hold the bad release,
+  publish a newer release that does not need it, and revoke then.
+
+  When the bad release must be stopped at once, add `--allow-stranded`. The
+  command then revokes it and prints the releases that lost their path, so
+  publish a replacement soon. With the flag, manifests that cannot be read
+  give a warning instead of a refusal.
 
 - **Soak hold (single root or targets key, writes `holds/<sha256>.json`):**
 

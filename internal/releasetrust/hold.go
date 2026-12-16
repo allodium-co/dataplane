@@ -105,6 +105,13 @@ const (
 	holdActive
 )
 
+type holdListing bool
+
+const (
+	holdUnlisted holdListing = false
+	holdListed   holdListing = true
+)
+
 func VerifyHold(raw []byte, expected release.Digest, root *metadata.Metadata[metadata.RootType], now time.Time) (*Hold, bool) {
 	hold, status := verifySignedHold(raw, expected, root, now)
 	if status != holdActive {

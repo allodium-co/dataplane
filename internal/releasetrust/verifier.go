@@ -84,6 +84,7 @@ type Result struct {
 
 	InstalledManifest *release.Manifest
 	RunningSequence   int64
+	Feed              Feed
 }
 
 type validatedRequest struct {
@@ -127,6 +128,7 @@ type targetCandidate struct {
 
 type selectionPlan struct {
 	candidates []targetCandidate
+	admitted   []targetCandidate
 	newest     targetCandidate
 	runningSeq int64
 }
@@ -251,6 +253,7 @@ func verifyPlan(
 	res := buildResult(verified, refusals, tc, plan.newest)
 	res.InstalledManifest = installed
 	res.RunningSequence = plan.runningSeq
+	res.Feed = newFeed(repo, tc, vreq, plan.admitted)
 	return res, nil
 }
 
@@ -340,7 +343,7 @@ func checkCandidatePreconditions(cand targetCandidate, revocations release.Revoc
 		return cand.updaterErr
 	}
 	if revocations.IsRevoked(cand.target.Digest()) {
-		return refuse(ReasonRevoked, fmt.Sprintf("release %s (%s) is revoked", cand.target.Custom.Version, cand.target.Digest()), nil)
+		return refuseBySignedData(ReasonRevoked, fmt.Sprintf("release %s (%s) is revoked", cand.target.Custom.Version, cand.target.Digest()), nil)
 	}
 	return nil
 }
@@ -877,7 +880,7 @@ func handleTargetParseError(path string, tf *metadata.TargetFiles, raw []byte, c
 		target:     partial,
 		tuf:        tf,
 		ver:        ver,
-		updaterErr: refuse(ReasonUpdaterTooOld, "target requires newer updater", cause),
+		updaterErr: refuseBySignedData(ReasonUpdaterTooOld, "target requires newer updater", cause),
 	}, nil
 }
 
@@ -923,7 +926,7 @@ func unwrapManifest(
 ) (release.Manifest, error) {
 	if _, err := release.ParseManifestForUpdater(raw, vreq.runningUpdater); err != nil {
 		if errors.Is(err, release.ErrUpdaterTooOld) {
-			return release.Manifest{}, refuse(ReasonUpdaterTooOld, "manifest requires newer updater", err)
+			return release.Manifest{}, refuseBySignedData(ReasonUpdaterTooOld, "manifest requires newer updater", err)
 		}
 		return release.Manifest{}, refuse(ReasonInvalidManifest, "invalid release manifest", err)
 	}
@@ -1052,7 +1055,7 @@ func checkListedHold(
 	hold, status := verifySignedHold(raw, digest, root, now)
 	switch status {
 	case holdActive:
-		return heldRefusal(digest, hold)
+		return heldRefusal(digest, hold, holdListed)
 	case holdExpired:
 		return nil
 	default:
@@ -1092,7 +1095,7 @@ func checkUnlistedHold(
 	}
 	hold, status := verifySignedHold(raw, digest, root, now)
 	if status == holdActive {
-		return heldRefusal(digest, hold)
+		return heldRefusal(digest, hold, holdUnlisted)
 	}
 	return nil
 }
@@ -1107,12 +1110,14 @@ func classifyUnlistedHoldFetchError(digest release.Digest, err error) error {
 	return refuse(ReasonRepositoryUnavailable, "fetch hold status", err)
 }
 
-func heldRefusal(digest release.Digest, hold Hold) error {
+func heldRefusal(digest release.Digest, hold Hold, listing holdListing) error {
 	return &RefusalError{
 		Reason: ReasonHeld,
 		Detail: fmt.Sprintf("release %s is held until %s: %s", digest, hold.Expires, hold.Reason),
 		Hold:   &hold,
 		Digest: digest,
+
+		StatedBySignedData: listing == holdListed,
 	}
 }
 

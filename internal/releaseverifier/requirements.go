@@ -3,6 +3,7 @@ package releaseverifier
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -54,6 +55,8 @@ func NewRunningInstall(facts installconfig.Facts, installed Install, sequence in
 type Requirements struct {
 	Status RequirementsStatus
 	unmet  []unmetRequirement
+
+	earlierRelease string
 }
 
 type unmetRequirement struct {
@@ -89,10 +92,25 @@ func EvaluateRequirements(manifest release.Manifest, running RunningInstall) Req
 	return evaluated
 }
 
+func (u unmetRequirement) isEarlierRelease() bool {
+	return u.name == requirementSequence || u.name == RequirementFromVersion
+}
+
+func (r Requirements) needsEarlierRelease() bool {
+	return slices.ContainsFunc(r.unmet, unmetRequirement.isEarlierRelease)
+}
+
+func (r Requirements) onlyNeedsEarlierRelease() bool {
+	return !r.Status.Met && !slices.ContainsFunc(r.unmet, func(u unmetRequirement) bool { return !u.isEarlierRelease() })
+}
+
 func (r Requirements) Message(version string) string {
 	details := make([]string, 0, len(r.unmet))
 	for _, unmet := range r.unmet {
 		details = append(details, unmet.name+" "+unmet.detail)
+	}
+	if r.earlierRelease != "" {
+		details = append(details, r.earlierRelease)
 	}
 	return fmt.Sprintf("release %s blocked by unmet requirements: %s", version, strings.Join(details, "; "))
 }
@@ -142,7 +160,7 @@ func unmetSequence(needed int64, running RunningInstall) string {
 
 func unmetModule(needed, installed string) string {
 	switch {
-	case needed == "" || versionMeets(installed, needed):
+	case needed == "" || releasetrust.VersionMeets(installed, needed):
 		return ""
 	case installed == "":
 		return fmt.Sprintf("needs %s, unknown on this install because install-config has no %s key: %s",
@@ -150,12 +168,6 @@ func unmetModule(needed, installed string) string {
 	default:
 		return fmt.Sprintf("needs %s, the install has %s: %s", needed, installed, applyMatchingModule)
 	}
-}
-
-func versionMeets(installed, needed string) bool {
-	have, errHave := releasetrust.ParseRunningVersion(installed)
-	want, errWant := releasetrust.ParseSemVer(needed)
-	return errHave == nil && errWant == nil && releasetrust.CompareSemVer(have, want) >= 0
 }
 
 func unmetKubernetes(needed, cluster string) string {
@@ -200,29 +212,19 @@ func parseKubeVersion(raw string) (int, int, int, bool) {
 }
 
 func unmetFromVersion(migrations []release.Migration, running RunningInstall) string {
-	needed := highestFromVersion(migrations)
+	needed := releasetrust.HighestFromVersion(migrations)
 	switch {
-	case needed == "" || running.Fresh || versionMeets(running.Version, needed):
+	case needed == "" || running.Fresh || releasetrust.VersionMeets(running.Version, needed):
 		return ""
 	case running.HalfInstalledFirst != "":
 		return fmt.Sprintf("needs %s, %s", needed, completeFirst(running.HalfInstalledFirst))
 	case running.Version == "":
 		return fmt.Sprintf("needs %s, the applied version is unknown", needed)
 	default:
-		return fmt.Sprintf("needs %s, the install has %s: apply %s first", needed, running.Version, needed)
+		return fmt.Sprintf("needs %s, the install has %s: apply a release with version %s or higher first", needed, running.Version, needed)
 	}
 }
 
 func completeFirst(version string) string {
 	return fmt.Sprintf("the first release %s is only half-installed: complete it first", version)
-}
-
-func highestFromVersion(migrations []release.Migration) string {
-	highest := ""
-	for _, migration := range migrations {
-		if candidate := migration.RequiresFromVersion; candidate != "" && !versionMeets(highest, candidate) {
-			highest = candidate
-		}
-	}
-	return highest
 }
