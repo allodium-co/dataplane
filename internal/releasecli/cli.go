@@ -404,6 +404,7 @@ func refreshRevocationsCmd(deps CLIDeps, repoDir string, expiresDays int, signSp
 		return failCommand(deps.Stderr, err)
 	}
 	_, _ = fmt.Fprintf(deps.Stdout, "Refreshed %s (v%d)\nSignatures: %d/%d\n", res.Path, res.Version, res.Signatures, res.Threshold)
+	_, _ = io.WriteString(deps.Stdout, revocationsPublishHint)
 	return exitOK
 }
 
@@ -456,6 +457,7 @@ func revokeManifestDigest(deps CLIDeps, repoDir, digestStr, version string, sequ
 		return failCommand(deps.Stderr, err)
 	}
 	_, _ = fmt.Fprintf(deps.Stdout, "Updated %s (v%d)\nSignatures: %d/%d\n", res.Path, res.Version, res.Signatures, res.Threshold)
+	_, _ = io.WriteString(deps.Stdout, revocationsPublishHint)
 	return exitOK
 }
 
@@ -574,6 +576,9 @@ func executeSignRole(deps CLIDeps, role, repoDir, keySpec string, expiresDays in
 		return failCommand(deps.Stderr, err)
 	}
 	_, _ = fmt.Fprintf(deps.Stdout, "Signed %s v%d (%s)\nKey ID: %s\nSignatures: %d/%d\n", res.Role, res.Version, res.Path, res.KeyID, res.Signatures, res.Threshold)
+	if res.Role == "revocations" {
+		_, _ = io.WriteString(deps.Stdout, revocationsPublishHint)
+	}
 	return exitOK
 }
 

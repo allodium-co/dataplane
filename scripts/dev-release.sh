@@ -131,42 +131,67 @@ ensure_stack() {
 
 verify_feed() { "$WORK/allodium-release" verify --repo "$FEED_DIR" --pinned-root "$PINNED_ROOT"; }
 
-# The version of $2 that the metadata file $1 names.
-named_version() { jq -er --arg name "$2" '.signed.meta[$name].version' "$FEED_DIR/metadata/$1"; }
+# The timestamp goes last: clients read only what it names, so until then they
+# keep seeing what it named before.
+sign_online_roles() {
+  release_cli sign snapshot --repo "$FEED_DIR" --key "$(key online)" --expires-days "$METADATA_DAYS" \
+    && release_cli sign timestamp --repo "$FEED_DIR" --key "$(key online)" --expires-days "$METADATA_DAYS"
+}
+
+# The version of $2 that the metadata file $1 names. Fails unless it is a number.
+named_version() { jq -er --arg name "$2" '.signed.meta[$name].version | numbers' "$FEED_DIR/metadata/$1"; }
 
 drop_newer_than() {
   local role="$1" published="$2" file version
   for file in "$FEED_DIR/metadata/"*."$role.json"; do
     version="$(basename "$file" ".$role.json")"
-    if [[ $version =~ ^[0-9]+$ ]] && [ "$version" -gt "$published" ]; then rm -f "$file"; fi
+    if [[ $version =~ ^[0-9]+$ ]] && [ "$version" -gt "$published" ]; then rm -f "$file" || return 1; fi
   done
 }
 
 # A publish that died before its timestamp leaves metadata no client has seen,
 # perhaps cut short. The CLI continues from the highest version it finds, so
 # that metadata would block this publish or ship the abandoned release with it.
-continue_feed() {
-  local snapshot targets
-  snapshot="$(named_version timestamp.json snapshot.json)"
-  targets="$(named_version "$snapshot.snapshot.json" targets.json)"
-  drop_newer_than targets "$targets"
-  drop_newer_than snapshot "$snapshot"
-  drop_newer_than holds-index "$snapshot"
-  LAST_SEQUENCE="$(jq -er '[.signed.targets[].custom.sequence] | max // 0' "$FEED_DIR/metadata/$targets.targets.json")"
+# The copies of revocations.json stay: signing a snapshot writes its own again.
+#
+# Sets PUBLISHED_TARGETS. errexit is off here and in continue_feed, which run
+# as conditions, so each step that can fail is followed by its own return.
+drop_unpublished() {
+  local snapshot
+  snapshot="$(named_version timestamp.json snapshot.json)" || return 1
+  PUBLISHED_TARGETS="$(named_version "$snapshot.snapshot.json" targets.json)" || return 1
+  drop_newer_than targets "$PUBLISHED_TARGETS" || return 1
+  drop_newer_than snapshot "$snapshot" || return 1
+  drop_newer_than holds-index "$snapshot" || return 1
 }
 
-# Only a feed that verifies under the stack's root is continued. One that does
-# not (another root's, expired, cut short) starts over, which loses nothing a
-# tenant needs: sequences come from the clock, so the next is still higher.
+# verify fails when the snapshot does not cover revocations.json: a CLI that
+# does not list the file signed it, or a publish died after signing a newer
+# list. A new snapshot and timestamp cover it. They must come after the drop:
+# a snapshot lists the newest targets file there is, abandoned or not.
+continue_feed() {
+  drop_unpublished || return 1
+  if ! verify_feed >/dev/null; then
+    log "$FEED_DIR does not verify under $PINNED_ROOT; signing a new snapshot and timestamp"
+    sign_online_roles || return 1
+    verify_feed >/dev/null || return 1
+  fi
+  LAST_SEQUENCE="$(jq -er '[.signed.targets[].custom.sequence] | max // 0' \
+    "$FEED_DIR/metadata/$PUBLISHED_TARGETS.targets.json")" || return 1
+}
+
+# A feed is continued whenever it can be: starting over resets its metadata
+# versions, which a verifier that has seen the old ones refuses as a rollback.
+# A feed that does not verify even with a new snapshot and timestamp (another
+# root's, expired, cut short) starts over. Sequences do not go back with it:
+# they come from the clock, so the next is still higher.
 ensure_feed() {
   local new
   LAST_SEQUENCE=0
   if [ -f "$FEED_DIR/metadata/timestamp.json" ]; then
-    if verify_feed >/dev/null; then
-      continue_feed
-      return 0
-    fi
-    log "$FEED_DIR does not verify under $PINNED_ROOT; starting it over"
+    if continue_feed; then return 0; fi
+    LAST_SEQUENCE=0
+    log "$FEED_DIR cannot be continued under $PINNED_ROOT; starting it over"
   fi
   new="$(dirname "$FEED_DIR")/.new.$TENANT"
   mkdir -p "$(dirname "$FEED_DIR")"
@@ -238,8 +263,6 @@ push_charts() {
   echo "$VERSION" >"$CHARTS_VERSION_FILE"
 }
 
-# The timestamp goes last: clients read only what it names, so until then the
-# verifier keeps seeing the release before this one.
 sign_release() {
   mkdir -p "$FEED_DIR/charts"
   cp "$WORK/release/charts/"*.tgz "$FEED_DIR/charts/"
@@ -247,8 +270,7 @@ sign_release() {
     --expires-days "$METADATA_DAYS" --sign-key "$(key targets-1)" --sign-key "$(key targets-2)"
   release_cli root revoke --repo "$FEED_DIR" --refresh --expires-days "$METADATA_DAYS" \
     --sign-key "$(key root-1)" --sign-key "$(key root-2)"
-  release_cli sign snapshot --repo "$FEED_DIR" --key "$(key online)" --expires-days "$METADATA_DAYS"
-  release_cli sign timestamp --repo "$FEED_DIR" --key "$(key online)" --expires-days "$METADATA_DAYS"
+  sign_online_roles
 }
 
 check_release() {
@@ -256,6 +278,8 @@ check_release() {
   snapshot="$(named_version timestamp.json snapshot.json)"
   named_version "$snapshot.snapshot.json" holds-index.json >/dev/null \
     || die "snapshot $snapshot in $FEED_DIR lists no holds-index.json, so the verifier would refuse the feed"
+  named_version "$snapshot.snapshot.json" revocations.json >/dev/null \
+    || die "snapshot $snapshot in $FEED_DIR lists no revocations.json, so the verifier would refuse the feed"
   summary="$(verify_feed)" || die "the feed in $FEED_DIR does not verify under $PINNED_ROOT"
   grep -qF "  $VERSION seq=$SEQUENCE " <<<"$summary" || die "the feed in $FEED_DIR verifies but does not offer $VERSION"
   echo "$summary" >&2

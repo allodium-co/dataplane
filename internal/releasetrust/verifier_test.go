@@ -68,6 +68,13 @@ type unitRepo struct {
 	files       map[string][]byte
 	targets     map[string]*metadata.TargetFiles
 	listedHolds map[release.Digest]release.Digest
+	revocations publishedRevocations
+}
+
+type publishedRevocations struct {
+	version  int64
+	raw      []byte
+	unlisted bool
 }
 
 func makeECDSAKey(t *testing.T, curve elliptic.Curve, h crypto.Hash) unitKey {
@@ -278,7 +285,12 @@ func (r *unitRepo) writeRevocations(rl release.RevocationList, signers []unitKey
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	r.revocations.version, r.revocations.raw = rl.Version, raw
 	r.files[RevocationsPath] = raw
+	r.files[RevocationListPath(rl.Version)] = raw
+	if r.snapVersion > 0 {
+		r.resignSnapshotAndTimestamp()
+	}
 }
 
 func unitManifest(ch release.Channel, version string, seq int64) release.Manifest {
@@ -366,12 +378,19 @@ func (r *unitRepo) resignOnline(targetSigners []unitKey) {
 	} else {
 		r.files["metadata/targets.json"] = tgtRaw
 	}
+	r.resignSnapshotAndTimestamp()
+}
 
+func (r *unitRepo) resignSnapshotAndTimestamp() {
+	r.t.Helper()
 	r.snapVersion++
 	snap := metadata.Snapshot(r.now.Add(30 * 24 * time.Hour))
 	snap.Signed.Version = r.snapVersion
 	snap.Signed.Meta["targets.json"] = metadata.MetaFile(r.tgtVersion)
 	r.writeHoldsIndex(snap)
+	if !r.revocations.unlisted {
+		snap.Signed.Meta[RevocationsPath] = snapshotEntryFor(r.revocations.version, r.revocations.raw)
+	}
 	if _, err := snap.Sign(r.snapKey.signer); err != nil {
 		r.t.Fatal(err)
 	}
@@ -405,13 +424,17 @@ func (r *unitRepo) writeHoldsIndex(snap *metadata.Metadata[metadata.SnapshotType
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	snap.Signed.Meta[HoldsIndexMetaKey] = snapshotEntryFor(snap.Signed.Version, raw)
+	r.files[HoldsIndexPath(snap.Signed.Version)] = raw
+}
+
+func snapshotEntryFor(version int64, raw []byte) *metadata.MetaFiles {
 	sum := sha256.Sum256(raw)
-	snap.Signed.Meta[HoldsIndexMetaKey] = &metadata.MetaFiles{
-		Version: snap.Signed.Version,
+	return &metadata.MetaFiles{
+		Version: version,
 		Length:  int64(len(raw)),
 		Hashes:  metadata.Hashes{release.HashSHA256: sum[:]},
 	}
-	r.files[HoldsIndexPath(snap.Signed.Version)] = raw
 }
 
 func (r *unitRepo) placeListedHold(d release.Digest, raw []byte) {
@@ -1068,7 +1091,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 		for k, v := range repo.files {
 			noRev.files[k] = append([]byte(nil), v...)
 		}
-		delete(noRev.files, RevocationsPath)
+		delete(noRev.files, RevocationListPath(1))
 		_, err := Verify(context.Background(), noRev.fsRepo(), Request{
 			PinnedRoot: noRev.pinnedRoot,
 			Channel:    release.ChannelStable,

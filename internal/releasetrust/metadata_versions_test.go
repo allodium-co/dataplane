@@ -163,7 +163,20 @@ func TestRefusalKeepsWhatWasAcceptedBeforeIt(t *testing.T) {
 			delete(f.files, fmt.Sprintf("metadata/%d.targets.json", f.tgtVersion))
 		}, ReasonTampered, acceptedRoles{root: true, timestamp: true, snapshot: true}},
 		"no holds index": {func(f *versionedFeed, _ *Request) { delete(f.files, HoldsIndexPath(f.snapVersion)) }, ReasonInvalidHoldsIndex, allMetadata},
-		"no revocations": {func(f *versionedFeed, _ *Request) { delete(f.files, RevocationsPath) }, ReasonInvalidRevocationList, allMetadata},
+		"no revocations": {func(f *versionedFeed, _ *Request) { delete(f.files, RevocationListPath(2)) }, ReasonInvalidRevocationList, allMetadata},
+		"revocation list older than the snapshot lists": {func(f *versionedFeed, _ *Request) {
+			older := f.files[RevocationListPath(1)]
+			f.files[RevocationsPath], f.files[RevocationListPath(2)] = older, older
+		}, ReasonInvalidRevocationList, allMetadata},
+		"snapshot lists no revocation list": {func(f *versionedFeed, req *Request) {
+			f.revocations.unlisted = true
+			f.resign()
+			req.State.Snapshot = nil
+		}, ReasonInvalidRevocationList, allMetadata},
+		"snapshot stops listing the revocation list": {func(f *versionedFeed, _ *Request) {
+			f.revocations.unlisted = true
+			f.resign()
+		}, ReasonTampered, acceptedRoles{root: true, timestamp: true}},
 		"no such release": {func(_ *versionedFeed, req *Request) {
 			req.TargetPath = "releases/stable/9.9.9.json"
 		}, ReasonNoRelease, everything},
