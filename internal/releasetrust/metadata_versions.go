@@ -55,6 +55,23 @@ func (v MetadataVersions) checkMetadata(floor MetadataVersions) error {
 	return admitted.checkRoles()
 }
 
+func (v MetadataVersions) checkMetadataAgainst(recorded []MetadataVersions) error {
+	for _, floor := range recorded {
+		if err := v.checkMetadata(floor); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func highestRevocations(recorded []MetadataVersions) int64 {
+	var highest int64
+	for _, versions := range recorded {
+		highest = max(highest, versions.Revocations)
+	}
+	return highest
+}
+
 func (v MetadataVersions) advancedBy(served MetadataVersions) MetadataVersions {
 	admitted, err := v.admitRoot(served)
 	if err != nil {

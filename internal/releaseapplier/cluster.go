@@ -62,6 +62,8 @@ func isWritable(apiVersion, kind string) bool {
 	return ok
 }
 
+var errListForbidden = errors.New("not allowed")
+
 type WriteRefusedError struct {
 	Action  string
 	Object  string
@@ -76,9 +78,11 @@ func (e *WriteRefusedError) Error() string {
 type Cluster interface {
 	GetObject(ctx context.Context, apiVersion, kind, namespace, name string) (map[string]any, bool, error)
 	List(ctx context.Context, resource resourceType, namespace string) ([]map[string]any, error)
+	ListPods(ctx context.Context, namespace string) ([]map[string]any, error)
 	Probe(ctx context.Context, key objectKey, object map[string]any) (map[string]any, error)
 	Apply(ctx context.Context, key objectKey, object map[string]any) error
 	Patch(ctx context.Context, key objectKey, operations []patchOperation) error
+	PatchDryRun(ctx context.Context, key objectKey, operations []patchOperation) (map[string]any, error)
 	Create(ctx context.Context, key objectKey, object map[string]any) error
 	Delete(ctx context.Context, key objectKey, uid string) error
 }
@@ -109,12 +113,16 @@ func resourcePath(resource resourceType, namespace string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("%s %s is not a kind the applier manages", resource.apiVersion, resource.kind)
 	}
+	return namespacedPath(resource.apiVersion, plural, namespace)
+}
+
+func namespacedPath(apiVersion, plural, namespace string) (string, error) {
 	if namespace == "" {
 		return "", errors.New("object namespace is required")
 	}
-	root := "/apis/" + resource.apiVersion
-	if !strings.Contains(resource.apiVersion, "/") {
-		root = "/api/" + resource.apiVersion
+	root := "/apis/" + apiVersion
+	if !strings.Contains(apiVersion, "/") {
+		root = "/api/" + apiVersion
 	}
 	return root + "/namespaces/" + url.PathEscape(namespace) + "/" + plural, nil
 }
@@ -155,18 +163,33 @@ func (c *K8sCluster) List(ctx context.Context, resource resourceType, namespace 
 	if err != nil {
 		return nil, err
 	}
+	return c.listAt(ctx, path, resource.kind, namespace)
+}
+
+func (c *K8sCluster) ListPods(ctx context.Context, namespace string) ([]map[string]any, error) {
+	path, err := namespacedPath("v1", "pods", namespace)
+	if err != nil {
+		return nil, err
+	}
+	return c.listAt(ctx, path, "Pod", namespace)
+}
+
+func (c *K8sCluster) listAt(ctx context.Context, path, kind, namespace string) ([]map[string]any, error) {
 	body, status, err := c.client.Get(ctx, path)
 	if err != nil {
-		return nil, fmt.Errorf("list %s in %s: %w", resource.kind, namespace, err)
+		return nil, fmt.Errorf("list %s in %s: %w", kind, namespace, err)
+	}
+	if status == http.StatusForbidden {
+		return nil, fmt.Errorf("list %s in %s: %w: %s", kind, namespace, errListForbidden, apiMessage(body))
 	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("list %s in %s: HTTP %d: %s", resource.kind, namespace, status, apiMessage(body))
+		return nil, fmt.Errorf("list %s in %s: HTTP %d: %s", kind, namespace, status, apiMessage(body))
 	}
 	var list struct {
 		Items []map[string]any `json:"items"`
 	}
 	if err := json.Unmarshal(body, &list); err != nil {
-		return nil, fmt.Errorf("decode %s list of %s: %w", resource.kind, namespace, err)
+		return nil, fmt.Errorf("decode %s list of %s: %w", kind, namespace, err)
 	}
 	return list.Items, nil
 }
@@ -186,27 +209,48 @@ func (c *K8sCluster) Probe(ctx context.Context, key objectKey, object map[string
 		return nil, fmt.Errorf("marshal %s: %w", key, err)
 	}
 	body, status, err := c.client.PostWithResponse(ctx, path+"?dryRun=All&fieldManager="+FieldManager, raw)
-	if err := checkWrite("dry-run create", key, body, status, err); err != nil {
-		return nil, err
-	}
-	var created map[string]any
-	if err := json.Unmarshal(body, &created); err != nil {
-		return nil, fmt.Errorf("decode dry-run of %s: %w", key, err)
-	}
-	return created, nil
+	return decodeDryRun("dry-run create", key, body, status, err)
 }
 
-func (c *K8sCluster) Patch(ctx context.Context, key objectKey, operations []patchOperation) error {
+func decodeDryRun(action string, key objectKey, body []byte, status int, err error) (map[string]any, error) {
+	if err := checkWrite(action, key, body, status, err); err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("decode %s of %s: %w", action, key, err)
+	}
+	return result, nil
+}
+
+func patchRequest(key objectKey, operations []patchOperation) (string, []byte, error) {
 	path, err := itemPath(key)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	raw, err := json.Marshal(operations)
 	if err != nil {
-		return fmt.Errorf("marshal patch of %s: %w", key, err)
+		return "", nil, fmt.Errorf("marshal patch of %s: %w", key, err)
+	}
+	return path, raw, nil
+}
+
+func (c *K8sCluster) Patch(ctx context.Context, key objectKey, operations []patchOperation) error {
+	path, raw, err := patchRequest(key, operations)
+	if err != nil {
+		return err
 	}
 	body, status, err := c.client.JSONPatch(ctx, path, raw, FieldManager)
 	return checkWrite("patch", key, body, status, err)
+}
+
+func (c *K8sCluster) PatchDryRun(ctx context.Context, key objectKey, operations []patchOperation) (map[string]any, error) {
+	path, raw, err := patchRequest(key, operations)
+	if err != nil {
+		return nil, err
+	}
+	body, status, err := c.client.JSONPatchDryRun(ctx, path, raw, FieldManager)
+	return decodeDryRun("dry-run patch", key, body, status, err)
 }
 
 func (c *K8sCluster) Apply(ctx context.Context, key objectKey, object map[string]any) error {

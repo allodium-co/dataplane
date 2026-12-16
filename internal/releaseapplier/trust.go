@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 
 	"github.com/allodium-co/contract/release"
@@ -27,8 +28,7 @@ func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
 	s.announceReset(ctx)
 	recordsBefore := s.state.Status.FeedRecords
 	res, refusal := releasetrust.Verify(ctx, s.deps.Repo, s.trustRequest(path))
-	s.trusted = res.State
-	if err := s.recordFeed(ctx, res.Versions); err != nil {
+	if err := s.rememberFeed(ctx, res); err != nil {
 		return verifiedRelease{}, err
 	}
 	if refusal != nil {
@@ -45,6 +45,26 @@ func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
 		runningSequence:   res.RunningSequence,
 	}
 	return verified, s.checkVerified(w, verified, res.SigsumMode)
+}
+
+func (s *session) rememberFeed(ctx context.Context, res releasetrust.Result) error {
+	s.feedRead = true
+	s.trusted = res.State
+	return s.recordFeed(ctx, res.Versions)
+}
+
+func (s *session) readFeedWithoutRelease(ctx context.Context) (*blockedError, error) {
+	res, refusal := releasetrust.Refresh(ctx, s.deps.Repo, s.trustRequest(""))
+	err := s.rememberFeed(ctx, res)
+	if err == nil && refusal != nil {
+		err = s.feedRefusal(refusal)
+	}
+	var problem *blockedError
+	if errors.As(err, &problem) {
+		slog.Warn("release applier did not accept the feed while it had no release to verify", "err", err)
+		return problem, nil
+	}
+	return nil, err
 }
 
 func (s *session) trustRequest(targetPath string) releasetrust.Request {
@@ -76,13 +96,20 @@ func (s *session) trustRequest(targetPath string) releasetrust.Request {
 }
 
 func (s *session) trustRefusal(w work, err error) error {
+	refusal := s.feedRefusal(err)
+	if s.isBelowAppliedVersion(w) {
+		refusal.hint = ""
+	}
+	return refusal
+}
+
+func (s *session) feedRefusal(err error) *blockedError {
 	reason, ok := releasetrust.ReasonOf(err)
 	if !ok {
-		return blocked(ReasonVerificationFailed, "%v", err)
+		return &blockedError{reason: ReasonVerificationFailed, message: err.Error()}
 	}
 	refusal := &blockedError{reason: string(reason), message: err.Error()}
-	liftedByReset := reason == releasetrust.ReasonRollback || errors.Is(err, release.ErrRevocationReplay)
-	if liftedByReset && !s.isBelowAppliedVersion(w) {
+	if reason == releasetrust.ReasonRollback || errors.Is(err, release.ErrRevocationReplay) {
 		refusal.hint = s.foreignRootHint()
 	}
 	return refusal

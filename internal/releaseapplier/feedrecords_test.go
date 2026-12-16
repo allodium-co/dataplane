@@ -55,16 +55,45 @@ func TestRaisingMovesEveryRecordOfTheLineage(t *testing.T) {
 	}
 }
 
-func TestVersionsOfAnotherLineage(t *testing.T) {
+func TestOnlyARootWithoutAnAppliedReleaseAnswersForEveryRecord(t *testing.T) {
 	t.Parallel()
-	applied, other := feedRecord("applied", "applied", 4, 5), feedRecord("other", "other", 8, 9)
-	want := applied.versions()
-	want.Targets, want.Revocations = 9, 9
-	if got := versionsOfAnotherLineage([]FeedRecord{other, applied}, &AppliedRelease{RootFingerprint: fingerprint("applied")}); got != want {
-		t.Errorf("carried = %+v, want %+v", got, want)
+	seen, other := feedRecord("pinned", "pinned", 1, 2), feedRecord("other", "later", 4, 5)
+	ancestor := feedRecord("ancestor", "pinned", 1, 2)
+	floorOf := func(root string) []Floor {
+		return []Floor{{RootFingerprint: fingerprint(root), ActiveRootFingerprint: fingerprint(root), Sequence: 7}}
 	}
-	if got := versionsOfAnotherLineage([]FeedRecord{other}, nil); got != (releasetrust.MetadataVersions{Targets: 9, Revocations: 9}) {
-		t.Errorf("carried without an applied release = %+v", got)
+	rotatedFloor := []Floor{{RootFingerprint: fingerprint("ancestor"), ActiveRootFingerprint: fingerprint("pinned"), Sequence: 7}}
+	cases := map[string]struct {
+		status  PlatformStatus
+		reset   bool
+		foreign bool
+		carried int
+		floor   int64
+	}{
+		"nothing recorded":                         {PlatformStatus{}, false, false, 0, 0},
+		"only its own record":                      {PlatformStatus{FeedRecords: []FeedRecord{seen}}, false, false, 0, 0},
+		"seen as the active root of its ancestor":  {PlatformStatus{FeedRecords: []FeedRecord{ancestor}}, false, false, 0, 0},
+		"another root recorded":                    {PlatformStatus{FeedRecords: []FeedRecord{other}}, false, true, 1, 0},
+		"both recorded":                            {PlatformStatus{FeedRecords: []FeedRecord{other, seen}}, false, true, 2, 0},
+		"both recorded and told to reset":          {PlatformStatus{FeedRecords: []FeedRecord{other, seen}}, true, true, 0, 0},
+		"applied under another root":               {PlatformStatus{FeedRecords: []FeedRecord{other, seen}, Floors: floorOf("other")}, false, true, 2, 7},
+		"only an active root of what was applied":  {PlatformStatus{FeedRecords: []FeedRecord{other, ancestor}, Floors: rotatedFloor}, false, true, 2, 7},
+		"the same and told to reset":               {PlatformStatus{FeedRecords: []FeedRecord{other, ancestor}, Floors: rotatedFloor}, true, true, 0, 7},
+		"applied under it":                         {PlatformStatus{FeedRecords: []FeedRecord{other, seen}, Floors: floorOf("pinned")}, false, false, 0, 7},
+		"applied under it and still told to reset": {PlatformStatus{FeedRecords: []FeedRecord{other, seen}, Floors: floorOf("pinned")}, true, false, 0, 7},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := &session{Applier: &Applier{pinned: fingerprint("pinned")}, state: PlatformState{Status: tc.status}}
+			if tc.reset {
+				s.cfg.ResetFloorForRoot = s.pinned
+			}
+			history := s.history()
+			if s.pinnedRootIsForeign() != tc.foreign || len(history.carried) != tc.carried || history.floor.Sequence != tc.floor {
+				t.Errorf("foreign %t history %+v, want foreign %t, %d records and floor %d", s.pinnedRootIsForeign(), history, tc.foreign, tc.carried, tc.floor)
+			}
+		})
 	}
 }
 
@@ -156,6 +185,39 @@ func TestRefusedReleaseKeepsTheRevocationListInMemory(t *testing.T) {
 	h.feed.revoke()
 	h.wantBlocked(string(releasetrust.ReasonInvalidRevocationList))
 	h.wantNoPlatformWrites()
+}
+
+func TestIdleReadOfAnUnchangedFeedWritesNoExtraStatus(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.publish("1.0.0", 1)
+	applied := h.wantApplied("1.0.0")
+	h.tick()
+	countIdleWrites := func() int {
+		h.api.forgetWrites()
+		h.tick()
+		return h.api.countWrites(http.MethodPut, statePath+"/status")
+	}
+	unchanged := countIdleWrites()
+	h.publish("1.1.0", 2)
+	h.api.drop(releasePath("1.1.0"))
+	if changed := countIdleWrites(); unchanged != 1 || changed != 2 {
+		t.Errorf("status writes = %d on an unchanged feed and %d on a changed one, want 1 and 2", unchanged, changed)
+	}
+	if status := h.status(); !reflect.DeepEqual(status.Floors, applied.Floors) || !reflect.DeepEqual(status.Applied, applied.Applied) || status.FeedRecords[0].TargetsVersion != h.feed.tgtVersion {
+		t.Errorf("floors = %+v applied = %+v records = %+v, want only the record raised", status.Floors, status.Applied, status.FeedRecords)
+	}
+}
+
+func TestIdleReadThatCannotBeRecordedKeepsTheInstallIdle(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.publish("1.0.0", 1)
+	h.api.drop(releasePath("1.0.0"))
+	h.api.pruned = "feedRecords"
+	if status := h.tick(); status.Phase != PhaseIdle || !strings.Contains(status.Message, "upgrade the CRD") {
+		t.Errorf("status = %s %q, want Idle that names the CRD", status.Phase, status.Message)
+	}
 }
 
 func TestRequestThatNeverReachedTheFeedIsNotRecorded(t *testing.T) {
@@ -294,6 +356,28 @@ func TestResetIsAnnouncedOnceAndNeverLowersAFloor(t *testing.T) {
 	}
 	if status := h.status(); !reflect.DeepEqual(status.Floors, before.Floors) || status.FeedRecords[0] != before.FeedRecords[0] {
 		t.Errorf("floors = %+v records = %+v, want the old root's kept", status.Floors, status.FeedRecords)
+	}
+}
+
+func TestResetNamesOnlyAFloorItLifts(t *testing.T) {
+	t.Parallel()
+	kept := Floor{RootFingerprint: fingerprint("ancestor"), ActiveRootFingerprint: fingerprint("pinned"), Sequence: 9}
+	lifted := Floor{RootFingerprint: fingerprint("other"), ActiveRootFingerprint: fingerprint("other"), Sequence: 4}
+	for name, tc := range map[string]struct {
+		floors []Floor
+		want   Floor
+	}{
+		"no floor":           {nil, Floor{}},
+		"only one it keeps":  {[]Floor{kept}, Floor{}},
+		"one lower than its": {[]Floor{kept, lifted}, lifted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := &session{Applier: &Applier{pinned: fingerprint("pinned")}, state: PlatformState{Status: PlatformStatus{Floors: tc.floors}}}
+			if got := s.floorLiftedByReset(); got != tc.want {
+				t.Errorf("lifted floor = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

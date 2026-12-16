@@ -428,6 +428,11 @@ func TestUpdaterIdentitiesHoldOnlyTheirOwnRights(t *testing.T) {
 		ask(h.applierClient, h.updaterNS, group, resource, "", false, write...)
 		ask(h.applierClient, h.updaterNS, group, resource, "status", false, write...)
 	}
+	for _, ns := range h.platformNamespaces() {
+		ask(h.applierClient, ns, "", "pods", "", true, "list")
+		ask(h.applierClient, ns, "", "pods", "", false, "get", "watch")
+	}
+	ask(h.applierClient, h.updaterNS, "", "pods", "", false, "get", "list", "watch")
 	ask(h.applierClient, h.updaterNS, "", "configmaps", "", false, write...)
 	ask(h.applierClient, h.updaterNS, "", "events", "", true, "create")
 	ask(h.applierClient, h.updaterNS, "", "events", "", false, "get", "list", "watch", "update", "patch", "delete")

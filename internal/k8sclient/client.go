@@ -216,8 +216,14 @@ func (c *Client) ServerSideApply(ctx context.Context, path string, body []byte, 
 }
 
 func (c *Client) JSONPatch(ctx context.Context, path string, body []byte, fieldManager string) ([]byte, int, error) {
-	query := url.Values{}
-	query.Set("fieldManager", fieldManager)
+	return c.sendJSONPatch(ctx, path, body, url.Values{"fieldManager": {fieldManager}})
+}
+
+func (c *Client) JSONPatchDryRun(ctx context.Context, path string, body []byte, fieldManager string) ([]byte, int, error) {
+	return c.sendJSONPatch(ctx, path, body, url.Values{"dryRun": {"All"}, "fieldManager": {fieldManager}})
+}
+
+func (c *Client) sendJSONPatch(ctx context.Context, path string, body []byte, query url.Values) ([]byte, int, error) {
 	return c.send(ctx, http.MethodPatch, path+"?"+query.Encode(), "application/json-patch+json", body)
 }
 

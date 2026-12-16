@@ -7,6 +7,14 @@ locals {
   updater_pinned_root_json = var.updater_pinned_root != "" ? var.updater_pinned_root : file("${path.module}/files/staging-root.json")
   updater_image_digest     = regex("@(sha256:[0-9a-f]{64})$", var.updater_image)[0]
 
+  # The verifier checks only releases newer than the version it is told runs.
+  # A dev feed offers the very release Helm installs, as 0.0.0-dev.<sequence>,
+  # and that one must be checked too, so on that channel it is told the same
+  # sequence as 0.0.0-base.<sequence>: "base" sorts below "dev" in semver. The
+  # sequence stays in, because the verifier records the running images again
+  # only when this version changes, which every install has to cause.
+  updater_running_version = var.updater_channel == "dev" ? replace(var.chart_version, "-dev.", "-base.") : var.chart_version
+
   updater_feed_scheme = try(regex("^(https?)://", var.updater_feed_url)[0], "https")
   updater_feed_explicit_port = try(
     tonumber(regex("^https?://(?:\\[[0-9A-Fa-f:]+\\]|[^/:]+):([0-9]+)", var.updater_feed_url)[0]),
@@ -658,7 +666,7 @@ resource "kubernetes_deployment" "updater" {
 
           env {
             name  = "VERIFIER_RUNNING_VERSION"
-            value = var.chart_version
+            value = local.updater_running_version
           }
 
           env {

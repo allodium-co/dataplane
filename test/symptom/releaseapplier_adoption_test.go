@@ -536,17 +536,7 @@ func (h *applierHarness) setNetworkPolicyPatching(allowed bool) {
 			rules[i].Verbs = slices.DeleteFunc(slices.Clone(rule.Verbs), func(verb string) bool { return verb == "patch" })
 		}
 	}
-	raw, err := json.Marshal(map[string]any{"rules": rules})
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	h.patch("/apis/rbac.authorization.k8s.io/v1/namespaces/"+h.computeNS+"/roles/release-applier-platform", string(raw))
-	question := accessQuestion{Namespace: h.computeNS, Verb: "patch", Group: "networking.k8s.io", Resource: netpolResource.plural}
-	for deadline := time.Now().Add(15 * time.Second); mayAccess(h.t, h.applierClient, question) != allowed; time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			h.t.Fatalf("patching NetworkPolicies allowed = %t never took effect", allowed)
-		}
-	}
+	h.setPlatformRules(rules, accessQuestion{Namespace: h.computeNS, Verb: "patch", Group: "networking.k8s.io", Resource: netpolResource.plural}, allowed)
 }
 
 func TestAnInterruptedAdoptionIsFinishedWithoutRunningAStep(t *testing.T) {
@@ -556,7 +546,7 @@ func TestAnInterruptedAdoptionIsFinishedWithoutRunningAStep(t *testing.T) {
 	installed := h.installedObjects()
 	events := len(h.kubelet.events())
 
-	h.setNetworkPolicyPatching(false)
+	resume := h.interruptAtNetworkPolicies()
 	half := h.wantRefused(releaseapplier.ReasonWriteRefused)
 	if half.Applied != nil || half.Operation == nil {
 		t.Errorf("applied = %+v operation = %+v, want an open operation", half.Applied, half.Operation)
@@ -578,7 +568,7 @@ func TestAnInterruptedAdoptionIsFinishedWithoutRunningAStep(t *testing.T) {
 	}
 	h.wantNothingRestarted(installed)
 
-	h.setNetworkPolicyPatching(true)
+	resume()
 	h.wantTakenOver(h.wantApplied("1.0.0"))
 	h.wantNothingRestarted(installed)
 	adopted := h.platform()
@@ -729,7 +719,7 @@ func TestAnEditUndoneDuringAnInterruptedAdoptionDoesNotOutliveTheNextRelease(t *
 	h.installWithHelm(h.offer("1.0.0", 1, installable, func(r *testRelease) {
 		r.templates["settings"] += "  legacy: \"on\"\n"
 	}), installedRevision)
-	h.setNetworkPolicyPatching(false)
+	resume := h.interruptAtNetworkPolicies()
 	h.wantRefused(releaseapplier.ReasonWriteRefused)
 	settings := configMapResource.item(h.computeNS, "settings")
 	if !claimedByTheUpdater(h.raw(configMapResource, h.computeNS, "settings")) {
@@ -739,7 +729,7 @@ func TestAnEditUndoneDuringAnInterruptedAdoptionDoesNotOutliveTheNextRelease(t *
 	h.patch(settings+"?fieldManager=kubectl-edit", `{"data":{"legacy":"edited"}}`)
 	h.wantRefused(releaseapplier.ReasonNotAdoptable)
 	h.patch(settings+"?fieldManager=kubectl-edit", `{"data":{"legacy":"on"}}`)
-	h.setNetworkPolicyPatching(true)
+	resume()
 	h.wantTakenOver(h.wantApplied("1.0.0"))
 
 	h.offer("1.1.0", 2, installable)

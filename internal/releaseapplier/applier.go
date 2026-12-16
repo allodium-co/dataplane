@@ -260,6 +260,19 @@ func (s *session) reconcile(ctx context.Context) (outcome, error) {
 	if err := checkTrustRecord(s.state.Status); err != nil {
 		return blockedOutcome(err, nil)
 	}
+	result, err := s.reconcileReleases(ctx)
+	if err != nil || s.feedRead {
+		return result, err
+	}
+	problem, err := s.readFeedWithoutRelease(ctx)
+	if problem != nil && result.phase == PhaseIdle {
+		result.message = joinSentences(result.message, "the feed was not accepted: "+problem.message)
+		result.hint = problem.hint
+	}
+	return result, err
+}
+
+func (s *session) reconcileReleases(ctx context.Context) (outcome, error) {
 	if err := s.loadFacts(ctx); err != nil {
 		return blockedOutcome(err, nil)
 	}

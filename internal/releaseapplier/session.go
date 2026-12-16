@@ -16,6 +16,7 @@ type session struct {
 	facts installconfig.Facts
 
 	renewedAt time.Time
+	feedRead  bool
 }
 
 func (a *Applier) openSession(ctx context.Context) (*session, bool, error) {

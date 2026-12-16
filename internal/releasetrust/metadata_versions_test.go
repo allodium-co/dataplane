@@ -283,7 +283,7 @@ func TestFloorRefusesLowerVersions(t *testing.T) {
 			f := newVersionedFeed(t)
 			floor := f.served()
 			tc.change(&floor)
-			for field, req := range map[string]Request{"floor": {Floor: floor}, "carried": {Carried: floor}} {
+			for field, req := range map[string]Request{"floor": {Floor: floor}, "carried": {Carried: []MetadataVersions{{}, floor, {}}}} {
 				req.PinnedRoot, req.Channel, req.Now = f.req.PinnedRoot, f.req.Channel, f.req.Now
 				if tc.reason == "" {
 					f.accept(req)
@@ -305,11 +305,11 @@ func TestCarriedVersionsStayOutOfTheResult(t *testing.T) {
 	t.Parallel()
 	f := newVersionedFeed(t)
 	req := f.req
-	req.Carried = MetadataVersions{Targets: 1, Revocations: 1, Timestamp: 99, TimestampKeys: release.DigestBytes(nil)}
+	req.Carried = []MetadataVersions{{Targets: 1, Revocations: 1, Timestamp: 99, TimestampKeys: release.DigestBytes(nil)}}
 	if got := f.accept(req).Versions; got != f.served() {
 		t.Errorf("versions = %+v, want only the served %+v", got, f.served())
 	}
-	req.Carried.Targets = 50
+	req.Carried[0].Targets = 50
 	want := f.served()
 	want.Revocations = 0
 	if got := f.refused(req, ReasonRollback, "targets version 3 is below recorded version 50").Versions; got != want {

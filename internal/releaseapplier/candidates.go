@@ -96,7 +96,11 @@ func (s *session) installEarlierReplacement(ctx context.Context, sel selection) 
 func (s *session) refusedAsRollback(ctx context.Context, w work) bool {
 	_, err := s.verify(ctx, w)
 	var refusal *blockedError
-	return errors.As(err, &refusal) && refusal.reason == string(releasetrust.ReasonRollback)
+	if !errors.As(err, &refusal) || refusal.reason != string(releasetrust.ReasonRollback) {
+		return false
+	}
+	s.feedRead = false
+	return true
 }
 
 func (s *session) replacementsFor(unfinished work, sel selection) []work {

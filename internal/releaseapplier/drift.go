@@ -47,6 +47,7 @@ func buildDrift(version string, drifted []releaseverifier.ObjectDiff, now time.T
 func (s *session) appliedObjects(ctx context.Context, applied AppliedRelease) ([]releaseverifier.RenderedObject, bool) {
 	cached := s.rendered.digest == applied.Digest && s.rendered.configHash == applied.ConfigHash
 	verified, err := s.verify(ctx, work{trigger: TriggerFacts, version: applied.Version, digest: applied.Digest})
+	s.feedRead = err == nil
 	if err != nil || cached {
 		return s.rendered.objects, cached
 	}

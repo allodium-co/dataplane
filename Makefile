@@ -78,8 +78,8 @@ CATALOG_ADMIN_GROUP ?= lakehouse-admins
 # public certificate for the control-plane CA bundle.
 CONTROLPLANE_DIR ?= ../controlplane
 
-# Local chart registry (make chart-registry) and the version
-# make push-local-charts last pushed.
+# Local chart registry (make chart-registry) and the version of the charts
+# last pushed to it, by a dev release or make push-local-charts.
 LOCAL_CHART_REGISTRY      := charts.localhost:5001/allodium/charts
 LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 
@@ -166,7 +166,7 @@ up-tenant:
 # Usage: make dev-release TENANT=<name> [IMAGE_TAG=<tag>]
 # ---------------------------------------------------------------------------
 dev-release: chart-registry
-	@TENANT='$(TENANT)' KUBE_CONTEXT='$(KUBE_CONTEXT)' \
+	@TENANT='$(TENANT)' KUBE_CONTEXT='$(KUBE_CONTEXT)' CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' \
 	AGENT_IMAGE='$(AGENT_IMAGE)' SPARK_IMAGE='$(SPARK_IMAGE)' MARIMO_IMAGE='$(MARIMO_IMAGE)' \
 	QUERY_LOG_IMAGE='$(QUERY_LOG_IMAGE)' ISSUER_IMAGE='$(ISSUER_IMAGE)' \
 	RELEASE_VERIFIER_IMAGE='$(RELEASE_VERIFIER_IMAGE)' SOURCE_TAG='$(IMAGE_TAG)' \
@@ -423,12 +423,10 @@ chart-registry:
 
 # ---------------------------------------------------------------------------
 # push-local-charts — package the data-plane charts from the working tree and
-#   push them to the local registry as version 0.0.0-base.<unix seconds>.
-#   The version is written to $(LOCAL_CHARTS_VERSION_FILE). The release
-#   verifier reports only releases newer than the version it runs, which is the
-#   version Terraform installed from here. "base" sorts below "dev" in semver,
-#   so every dev release (0.0.0-dev.<sequence>) counts as newer than these
-#   charts, whichever of the two was made first.
+#   push them to the local registry as version 0.0.0-base.<unix seconds>, for
+#   an install without a dev release: up-tenant with RELEASE_FEED=staging, or a
+#   cluster of its own. A dev release pushes the charts it signed instead.
+#   The version is written to $(LOCAL_CHARTS_VERSION_FILE).
 #   publish-charts.sh sets the agent chart's marimo image the way a release
 #   does, to MARIMO_IMAGE pinned by digest; scripts/local-images.sh resolves a
 #   tag. MARIMO_IMAGE= keeps the chart's empty image, which offers no marimo.
