@@ -410,6 +410,8 @@ The in-cluster verifier enforces this:
   the version, length or hash in the snapshot. This also protects an install
   that has never polled: a mirror cannot serve it an old list beside a current
   feed. A list that matches the snapshot but has expired is refused as `stale`.
+  Once a verifier has accepted a snapshot that lists the file, it refuses a
+  later snapshot that does not as `tampered`.
 
 `sign snapshot` copies `revocations.json` to `metadata/<v>.revocations.json`,
 byte for byte. `<v>` is the version of the list, not of the snapshot, so several
@@ -423,7 +425,10 @@ snapshot. So publish both. Keep each copy published for as long as a published
 snapshot lists it. A feed must list `revocations.json` before an install runs a
 verifier that reads the copy: sign a new snapshot and timestamp first.
 
-To change a published list, use `root revoke`, with `--refresh` when there is
-nothing to revoke: adding a signature with `sign revocations` keeps the version,
-so the next snapshot replaces the published copy and older snapshots no longer
-match it.
+The content of a listed version never changes: `sign snapshot` refuses a
+`revocations.json` that is older than the one the latest snapshot lists, or
+that has other content under the same version. To recover, copy
+`metadata/<v>.revocations.json` over `revocations.json`, then make any change
+with `root revoke`, which gives the list a new version. Adding a signature with
+`sign revocations` keeps the version and is allowed, but the next snapshot then
+replaces the published copy, and older snapshots no longer match it.

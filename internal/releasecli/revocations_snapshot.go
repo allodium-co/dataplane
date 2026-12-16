@@ -63,26 +63,49 @@ func revocationsForNextSnapshot(opts SignRoleOptions, root *metadata.RootType) (
 	if err != nil {
 		return revocationsFile{}, err
 	}
-	if err := requireNoRevocationsRollback(opts.RepoDir, list.version()); err != nil {
+	if err := list.requireSuccessorOfListed(opts.RepoDir); err != nil {
 		return revocationsFile{}, err
 	}
 	return list, nil
 }
 
-func requireNoRevocationsRollback(repoDir string, version int64) error {
+func (f revocationsFile) requireSuccessorOfListed(repoDir string) error {
 	latest, _, err := loadLatestSnapshotWithBytes(repoDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("read the latest snapshot: %w", err)
+		return fmt.Errorf("read the latest snapshot, %d.snapshot.json: %w", latestMetadataVersion(repoDir, metadata.SNAPSHOT), err)
 	}
 	listed := latest.Signed.Meta[RevocationsMetaKey]
-	if listed == nil || version >= listed.Version {
+	if listed == nil || f.version() > listed.Version {
 		return nil
 	}
-	return fmt.Errorf("%w: revocations.json v%d is older than the v%d that snapshot v%d lists, and clients would refuse the rollback; restore v%d or sign a newer list",
-		ErrInvalidRevocation, version, listed.Version, latest.Signed.Version, listed.Version)
+	if f.version() < listed.Version {
+		return f.notSuccessor(&latest.Signed, "is older than")
+	}
+	if !f.hasContentOfListed(repoDir, listed) {
+		return f.notSuccessor(&latest.Signed, "is not shown to have the content of")
+	}
+	return nil
+}
+
+func (f revocationsFile) hasContentOfListed(repoDir string, listed *metadata.MetaFiles) bool {
+	if checkListedBytes(RevocationsMetaKey, f.raw, listed) == nil {
+		return true
+	}
+	raw, err := readListedFile(versionedRevocationsPath(repoDir, listed.Version), listed)
+	if err != nil {
+		return false
+	}
+	published, err := ParseRevocationEnvelope(raw)
+	return err == nil && f.envelope.Signed.Equal(published.Signed)
+}
+
+func (f revocationsFile) notSuccessor(latest *metadata.SnapshotType, difference string) error {
+	listed := latest.Meta[RevocationsMetaKey].Version
+	return fmt.Errorf("%w: revocations.json v%d %s the v%d that snapshot v%d lists, and clients would refuse it; copy metadata/%d.%s over revocations.json, then make any change to it with `allodium-release root revoke`, which gives it a new version",
+		ErrInvalidRevocation, f.version(), difference, listed, latest.Version, listed, RevocationsMetaKey)
 }
 
 func requireLatestRevocationsCovered(repoDir string, snap *metadata.SnapshotType) error {
@@ -90,7 +113,17 @@ func requireLatestRevocationsCovered(repoDir string, snap *metadata.SnapshotType
 	if err != nil {
 		return err
 	}
-	return list.requireCoveredBy(snap)
+	if err := list.requireCoveredBy(snap); err != nil {
+		return err
+	}
+	return requireListedRevocationsCopy(repoDir, snap.Meta[RevocationsMetaKey])
+}
+
+func requireListedRevocationsCopy(repoDir string, listed *metadata.MetaFiles) error {
+	if _, err := readListedFile(versionedRevocationsPath(repoDir, listed.Version), listed); err != nil {
+		return fmt.Errorf("%w: %w; signing a new snapshot writes the copy again", ErrRevocationsNotCovered, err)
+	}
+	return nil
 }
 
 func (f revocationsFile) requireCoveredBy(snap *metadata.SnapshotType) error {
@@ -131,8 +164,5 @@ func (f revocationsFile) requirePublishedBy(repoDir string, snap *metadata.Snaps
 	if err := f.requireCoveredBy(snap); err != nil {
 		return err
 	}
-	if _, err := readListedFile(versionedRevocationsPath(repoDir, listed.Version), listed); err != nil {
-		return fmt.Errorf("%w: %w", ErrRevocationsNotCovered, err)
-	}
-	return nil
+	return requireListedRevocationsCopy(repoDir, listed)
 }

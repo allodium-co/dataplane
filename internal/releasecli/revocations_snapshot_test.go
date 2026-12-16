@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/theupdateframework/go-tuf/v2/metadata"
+
+	"github.com/allodium-co/contract/release"
 )
 
 const revocationsTestImage = "1111111111111111111111111111111111111111111111111111111111111111"
@@ -46,6 +48,22 @@ func writeRepoFileForTest(t *testing.T, path string, raw []byte) {
 	if err := writeRepoFile(path, raw); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
+}
+
+func revokeForTest(t *testing.T, f *stagingFixture, digestChar string) {
+	t.Helper()
+	_, err := RevokeRelease(RevokeReleaseOptions{
+		RepoDir: f.repoDir, Digest: release.Digest("sha256:" + strings.Repeat(digestChar, 64)),
+		MinReplacementSequence: 11, Reason: "defect", Signers: openSignersFromSpecs(t, f.opener, f.rootSpecs[:2]), Now: f.now,
+	})
+	if err != nil {
+		t.Fatalf("RevokeRelease: %v", err)
+	}
+}
+
+func addWhitespaceForTest(t *testing.T, path string) {
+	t.Helper()
+	writeRepoFileForTest(t, path, append(readRepoFileForTest(t, path), '\n'))
 }
 
 func removeForTest(t *testing.T, path string) {
@@ -133,6 +151,33 @@ func TestSignSnapshotRefusesARevocationListClientsWouldRefuse(t *testing.T) {
 				writeRepoFileForTest(t, revocationsPath(f.repoDir), older)
 			},
 		},
+		{
+			name: "other content under the version the latest snapshot lists", want: ErrInvalidRevocation,
+			message: "revocations.json v2 is not shown to have the content of the v2 that snapshot v2 lists",
+			breakIt: func(t *testing.T, f *stagingFixture) {
+				older := readRepoFileForTest(t, revocationsPath(f.repoDir))
+				refreshRevocationsForTest(t, f, f.rootSpecs[:2])
+				signOnlineRoles(t, f, f.now)
+				writeRepoFileForTest(t, revocationsPath(f.repoDir), older)
+				revokeForTest(t, f, "b")
+			},
+		},
+		{
+			name: "other signatures while the published copy is gone", want: ErrInvalidRevocation,
+			message: "revocations.json v1 is not shown to have the content of the v1",
+			breakIt: func(t *testing.T, f *stagingFixture) {
+				addWhitespaceForTest(t, revocationsPath(f.repoDir))
+				removeForTest(t, versionedRevocationsPath(f.repoDir, 1))
+			},
+		},
+		{
+			name: "other signatures while the published copy is altered", want: ErrInvalidRevocation,
+			message: "revocations.json v1 is not shown to have the content of the v1",
+			breakIt: func(t *testing.T, f *stagingFixture) {
+				addWhitespaceForTest(t, revocationsPath(f.repoDir))
+				addWhitespaceForTest(t, versionedRevocationsPath(f.repoDir, 1))
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -156,7 +201,7 @@ func TestSignSnapshotRefusesWhenTheLatestSnapshotCannotShowWhichListClientsHold(
 	before := repoFiles(t, f.repoDir)
 
 	err := signOnlineRole(t, f, metadata.SNAPSHOT, f.snapFile, f.now)
-	if err == nil || !strings.Contains(err.Error(), "read the latest snapshot") {
+	if err == nil || !strings.Contains(err.Error(), "read the latest snapshot, 2.snapshot.json") {
 		t.Fatalf("got %v, want a refusal to read the latest snapshot", err)
 	}
 	assertRepoFilesUnchanged(t, before, repoFiles(t, f.repoDir))
@@ -198,6 +243,10 @@ func TestSignTimestampRefusesUntilASnapshotCoversTheCurrentRevocationList(t *tes
 				raw[len(raw)-1] = ' '
 				writeRepoFileForTest(t, path, raw)
 			},
+		},
+		{
+			name: "published copy is missing", want: ErrRevocationsNotCovered, message: "signing a new snapshot writes the copy again",
+			breakIt: func(t *testing.T, f *stagingFixture) { removeForTest(t, versionedRevocationsPath(f.repoDir, 1)) },
 		},
 		{
 			name: "list is missing", want: ErrInvalidRevocation, message: "revocations.json is missing",
@@ -299,5 +348,31 @@ func TestCLISaysARevocationListReachesInstallsOnlyThroughSnapshotAndTimestamp(t 
 		if strings.HasSuffix(out, hint) != c.wantHint {
 			t.Fatalf("%s: out=%q, want hint=%t", name, out, c.wantHint)
 		}
+	}
+}
+
+func TestRepoFilesAreReplacedWholeAndReadable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metadata", "revocations.json")
+	for _, want := range []string{"a longer first version", "second"} {
+		writeRepoFileForTest(t, path, []byte(want))
+		if got := string(readRepoFileForTest(t, path)); got != want {
+			t.Fatalf("content = %q, want %q", got, want)
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("mode = %v, err = %v, want 0644", info, err)
+	}
+
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.MkdirAll(filepath.Join(blocked, "child"), 0o750); err != nil {
+		t.Fatalf("make a directory in the way: %v", err)
+	}
+	if err := writeRepoFile(blocked, []byte("x")); err == nil {
+		t.Fatal("replaced a directory, want an error")
+	}
+	if left, err := filepath.Glob(filepath.Join(dir, ".new-*")); err != nil || len(left) != 0 {
+		t.Fatalf("left %v behind, err = %v", left, err)
 	}
 }

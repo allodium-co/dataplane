@@ -231,6 +231,7 @@ func writeUnsignedTargetsAndSnapshot(t *testing.T, f *stagingFixture) {
 	}
 	snap := metadata.Snapshot(f.now.AddDate(0, 0, 1))
 	snap.Signed.Meta[RevocationsMetaKey] = metaFilesForBytes(list.version(), list.raw)
+	writeRepoFileForTest(t, versionedRevocationsPath(f.repoDir, list.version()), list.raw)
 	if _, _, err := writeVersionedMetadata(f.repoDir, metadata.SNAPSHOT, 1, snap); err != nil {
 		t.Fatalf("write unsigned snapshot: %v", err)
 	}
