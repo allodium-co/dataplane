@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
@@ -15,6 +16,7 @@ type verifiedRelease struct {
 	digest            string
 	activeRoot        string
 	installedManifest *release.Manifest
+	runningSequence   int64
 }
 
 func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
@@ -40,6 +42,7 @@ func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
 		digest:            string(res.Digest),
 		activeRoot:        string(res.Versions.RootDigest),
 		installedManifest: res.InstalledManifest,
+		runningSequence:   res.RunningSequence,
 	}
 	return verified, s.checkVerified(w, verified, res.SigsumMode)
 }
@@ -155,46 +158,18 @@ func (s *session) currentInstall(manifest *release.Manifest) releaseverifier.Ins
 	}, manifest)
 }
 
-func (s *session) checkRequirements(manifest release.Manifest) error {
-	running := releaseverifier.Config{
-		RunningUpdater:      releasetrust.UpdaterVersion,
-		CurrentConfigSchema: s.facts.Config.SchemaVersion,
-		CurrentKubeVersion:  s.cfg.Render.KubeVersion,
+func (s *session) checkRequirements(ctx context.Context, verified verifiedRelease) error {
+	running := releaseverifier.NewRunningInstall(s.facts, s.currentInstall(verified.installedManifest), verified.runningSequence)
+	if verified.manifest.Requires.Kubernetes != "" {
+		running.KubeVersion = releaseverifier.ReadKubeVersion(ctx, s.deps.KubeVersion)
 	}
-	applied := s.state.Status.Applied
-	if applied != nil {
-		running.CurrentSequence = applied.Sequence
-	}
-	if reqs := releaseverifier.EvaluateRequirements(manifest.Requires, running); !reqs.Met {
-		return blocked(ReasonRequirementsUnmet, "release %s has unmet requirements: %v", manifest.Version, reqs.BlockedBy)
-	}
-	if applied == nil {
+	reqs := releaseverifier.EvaluateRequirements(verified.manifest, running)
+	if reqs.Status.Met {
 		return nil
 	}
-	return checkMigrationBase(manifest.Migrations, applied.Version)
-}
-
-func checkMigrationBase(migrations []release.Migration, appliedVersion string) error {
-	required, err := releasetrust.ParseRunningVersion(appliedVersion)
-	if err != nil {
-		return blocked(ReasonRequiresVersion, "applied version %q is not a semantic version", appliedVersion)
+	reason := ReasonRequirementsUnmet
+	if slices.Equal(reqs.Status.BlockedBy, []string{releaseverifier.RequirementFromVersion}) {
+		reason = ReasonRequiresVersion
 	}
-	missing := ""
-	for _, migration := range migrations {
-		if migration.RequiresFromVersion == "" {
-			continue
-		}
-		base, err := releasetrust.ParseSemVer(migration.RequiresFromVersion)
-		if err != nil {
-			return blocked(ReasonRequiresVersion, "migration %s: %v", migration.ID, err)
-		}
-		if releasetrust.CompareSemVer(base, required) > 0 {
-			required = base
-			missing = migration.RequiresFromVersion
-		}
-	}
-	if missing != "" {
-		return blocked(ReasonRequiresVersion, "apply %s first", missing)
-	}
-	return nil
+	return blocked(reason, "%s", reqs.Message(verified.manifest.Version))
 }

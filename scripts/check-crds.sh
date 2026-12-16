@@ -10,6 +10,15 @@
 # positive integer and must increase whenever the CRD changes; an unbumped
 # change would leave clusters on the old schema without anyone noticing.
 #
+# A release manifest requires the sum of these revisions, and an install
+# states the sum of its own. The two compare only while the sum never falls
+# and every change raises it, so a CRD must never be removed either.
+#
+# The sum orders the schemas of one line of history only. Two branches that
+# each change another CRD reach the same sum with different schemas. So a patch
+# for an older minor must not change any CRD: on such a branch, pass its last
+# release tag as base-ref and expect no CRD in the diff.
+#
 # Usage:
 #   scripts/check-crds.sh [base-ref]   # base-ref defaults to main
 #
@@ -77,6 +86,24 @@ for f in "${crds[@]}"; do
     err "$f changed since $BASE (merge-base ${merge_base:0:12}) but its $ANNOTATION is $rev, not above $base_rev. Bump it in both copies."
   fi
 done
+
+# 4. Every CRD at the merge-base still ships, whatever its file is called now,
+#    with a revision that is not lower.
+if [ -n "$merge_base" ]; then
+  while IFS= read -r base_file; do
+    name="$(git show "$merge_base:$base_file" | yq '.metadata.name' -)"
+    base_rev="$(git show "$merge_base:$base_file" | revision -)"
+    rev=""
+    for f in "${crds[@]}"; do
+      [ "$(yq '.metadata.name' "$f")" = "$name" ] && rev="$(revision "$f")"
+    done
+    if [ -z "$rev" ]; then
+      err "$name ships at $BASE (merge-base ${merge_base:0:12}, $base_file) but no longer does. Keep the CRD: removing one lowers the sum of the revisions that releases and installs compare."
+    elif [[ "$rev" =~ ^[0-9]+$ && "$base_rev" =~ ^[0-9]+$ ]] && [ "$rev" -lt "$base_rev" ]; then
+      err "$name has $ANNOTATION $rev, below $base_rev at $BASE. A revision never goes down."
+    fi
+  done < <(git ls-tree --name-only "$merge_base" "$CHART_DIR/" | grep '\.yaml$' || true)
+fi
 
 if [ "$failed" -ne 0 ]; then
   exit 1

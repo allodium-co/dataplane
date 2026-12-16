@@ -228,9 +228,10 @@ func TestApplierNamesTheVersionAMigrationStartsFrom(t *testing.T) {
 
 	h.publish("1.0.1", 2)
 	h.restart(pin("1.0.2"))
-	digest := h.offer("1.0.2", 3, func(r *testRelease) {
+	digest := h.publish("1.0.2", 3, func(r *testRelease) {
 		r.addMigration(release.Migration{Class: release.MigrationExpand, RequiresFromVersion: "1.0.1"})
 	})
+	h.forgePromotion("1.0.2", 3, digest)
 	if status := h.wantRefused(releaseapplier.ReasonRequiresVersion); !strings.Contains(status.Message, "apply 1.0.1 first") || status.Target.Digest != string(digest) {
 		t.Errorf("message = %q target = %+v", status.Message, status.Target)
 	}

@@ -20,18 +20,21 @@ import (
 )
 
 type memInstallConfigReader struct {
-	mu  sync.Mutex
-	cfg installconfig.Config
-	err error
+	mu    sync.Mutex
+	cfg   installconfig.Config
+	facts installconfig.Facts
+	err   error
 }
 
-func (m *memInstallConfigReader) Read(context.Context) (installconfig.Config, error) {
+func (m *memInstallConfigReader) ReadFacts(context.Context) (installconfig.Facts, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.err != nil {
-		return installconfig.Config{}, m.err
+		return installconfig.Facts{}, m.err
 	}
-	return m.cfg, nil
+	facts := m.facts
+	facts.Config = m.cfg
+	return facts, nil
 }
 
 func (m *memInstallConfigReader) set(cfg installconfig.Config, err error) {

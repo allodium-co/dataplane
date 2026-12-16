@@ -57,7 +57,7 @@ func (h *installedReleaseHarness) publish(entry feedEntry) {
 	h.feed.mu.Lock()
 	defer h.feed.mu.Unlock()
 	image := versionRuleImage("123456789"[len(h.images) : len(h.images)+1])
-	target := h.feed.repo.publishRelease(twoMinorVerifierManifest(entry.version, entry.sequence, 1, image), h.feed.repo.targetKeys[:2], true)
+	target := h.feed.repo.publishRelease(twoMinorVerifierManifest(entry.version, entry.sequence, 0, image), h.feed.repo.targetKeys[:2], true)
 	extendPolicyRepoExpiry(h.feed.repo, versionRuleStart.Add(30*24*time.Hour))
 	h.images[entry.version] = image
 	h.digests[entry.version] = target.Digest()

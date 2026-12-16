@@ -15,23 +15,6 @@ import (
 	"github.com/allodium-co/contract/release"
 )
 
-func TestEvaluateRequirements(t *testing.T) {
-	t.Parallel()
-	running := Config{RunningUpdater: 1, CurrentConfigSchema: 1, CurrentSequence: 5}
-	if got := EvaluateRequirements(release.Requirements{Updater: 1, ConfigSchema: 1, UpgradeFromSequence: 5}, running); !got.Met {
-		t.Errorf("met requirements = %+v", got)
-	}
-	for name, req := range map[string]release.Requirements{
-		"updater":  {Updater: 2},
-		"config":   {Updater: 1, ConfigSchema: 2},
-		"sequence": {Updater: 1, UpgradeFromSequence: 6},
-	} {
-		if got := EvaluateRequirements(req, running); got.Met || len(got.BlockedBy) == 0 {
-			t.Errorf("%s = %+v, want unmet", name, got)
-		}
-	}
-}
-
 func TestCommonFlagsOpen(t *testing.T) {
 	t.Parallel()
 	feed := newTestFeedRepo(t, time.Now())

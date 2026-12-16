@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"go.yaml.in/yaml/v3"
 	"helm.sh/helm/v3/pkg/chart"
@@ -59,6 +61,27 @@ spec:
 type chartSpec struct {
 	values map[string]any
 	plan   map[string]any
+	crds   []string
+}
+
+func crdFiles(crds []string) []*chart.File {
+	files := make([]*chart.File, 0, len(crds))
+	for i, crd := range crds {
+		files = append(files, &chart.File{Name: fmt.Sprintf("crds/%d.yaml", i), Data: []byte(crd)})
+	}
+	return files
+}
+
+func testCRD(name, group, revision string) string {
+	return fmt.Sprintf(`apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: %s.%s
+  annotations:
+    lakehouse.allodium.dev/schema-revision: %q
+spec:
+  group: %s
+`, name, group, revision, group)
 }
 
 func defaultSpecs() map[string]chartSpec {
@@ -84,6 +107,11 @@ func defaultSpecs() map[string]chartSpec {
 				"initImage": polarisRef,
 			},
 			plan: plan("compute", 6, applyStep("compute-apply", "compute")),
+			crds: []string{
+				testCRD("clusterspecs", "lakehouse.allodium.dev", "5"),
+				testCRD("releases", "lakehouse.allodium.dev", "6"),
+				testCRD("scaledobjects", "keda.sh", ""),
+			},
 		},
 	}
 }
@@ -131,6 +159,12 @@ func writeChartsAt(t *testing.T, version string, specs map[string]chartSpec) str
 			Templates: []*chart.File{{Name: "templates/deployment.yaml", Data: []byte(podTemplate)}},
 			Files:     []*chart.File{{Name: "release-steps.json", Data: steps}},
 			Raw:       []*chart.File{{Name: chartutil.ValuesfileName, Data: values}},
+		}
+		if len(spec.crds) > 0 {
+			ch.AddDependency(&chart.Chart{
+				Metadata: &chart.Metadata{APIVersion: chart.APIVersionV2, Name: "allodium-agent", Version: version},
+				Files:    crdFiles(spec.crds),
+			})
 		}
 		if _, err := chartutil.Save(ch, dir); err != nil {
 			t.Fatal(err)
@@ -214,6 +248,9 @@ func TestGenerateListsEveryRenderedImageAndPasses(t *testing.T) {
 	}
 	if m.Kind != "" || m.Requires.Updater != releasetrust.UpdaterVersion {
 		t.Errorf("kind = %q requires.updater = %d, want no kind and updater %d", m.Kind, m.Requires.Updater, releasetrust.UpdaterVersion)
+	}
+	if m.Requires.CRDRevision != 11 || m.Requires.ConfigSchema != installconfig.CurrentSchemaVersion {
+		t.Errorf("requires = %+v, want the sum of the platform CRD revisions (11) and config schema %d", m.Requires, installconfig.CurrentSchemaVersion)
 	}
 	if err := Check(raw, CheckOptions{Inputs: testInputs(dir)}); err != nil {
 		t.Fatalf("Check: %v", err)

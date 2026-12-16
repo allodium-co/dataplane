@@ -233,10 +233,10 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 	img143 := "sha256:" + strings.Repeat("3", 64)
 	img151 := "sha256:" + strings.Repeat("4", 64)
 
-	m141 := twoMinorVerifierManifest("1.4.1", 7, 1, img141)
-	m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
-	m151 := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
-	m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+	m141 := twoMinorVerifierManifest("1.4.1", 7, 0, img141)
+	m142 := twoMinorVerifierManifest("1.4.2", 8, 0, img142)
+	m151 := twoMinorVerifierManifest("1.5.1", 10, 0, img151)
+	m143 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 
 	repo := newTestReleaseRepo(t, t0)
 	repo.publishRelease(m141, repo.targetKeys[:2], true)
@@ -398,8 +398,8 @@ func TestPolicyGateBackdatedReleaseAndExpandMigrationWaitFullSoak(t *testing.T) 
 	t.Run("backdated-release-counts-from-first-verified", func(t *testing.T) {
 		signedAt := t0.Add(-10 * 24 * time.Hour)
 		repo := newTestReleaseRepo(t, signedAt)
-		m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
-		m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+		m142 := twoMinorVerifierManifest("1.4.2", 8, 0, img142)
+		m143 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
 		repo.publishRelease(m143, repo.targetKeys[:2], true)
 		repo.signTargetsSnapshotTimestamp(
@@ -435,8 +435,8 @@ func TestPolicyGateBackdatedReleaseAndExpandMigrationWaitFullSoak(t *testing.T) 
 
 	t.Run("patch-with-expand-migration-waits-for-the-patch-soak-and-minor-for-its-own", func(t *testing.T) {
 		repo := newTestReleaseRepo(t, t0)
-		m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
-		m143Mig := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+		m142 := twoMinorVerifierManifest("1.4.2", 8, 0, img142)
+		m143Mig := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 		m143Mig.Migrations = []release.Migration{{
 			ID:        "expand-001",
 			Component: "agent",
@@ -444,7 +444,7 @@ func TestPolicyGateBackdatedReleaseAndExpandMigrationWaitFullSoak(t *testing.T) 
 			Job:       "polaris-expand",
 			Class:     release.MigrationExpand,
 		}}
-		m152 := twoMinorVerifierManifest("1.5.2", 12, 1, img152)
+		m152 := twoMinorVerifierManifest("1.5.2", 12, 0, img152)
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
 		repo.publishRelease(m143Mig, repo.targetKeys[:2], true)
 		repo.publishRelease(m152, repo.targetKeys[:2], true)
@@ -487,8 +487,8 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	img142 := "sha256:" + strings.Repeat("5", 64)
 	img143 := "sha256:" + strings.Repeat("6", 64)
-	m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
-	m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+	m142 := twoMinorVerifierManifest("1.4.2", 8, 0, img142)
+	m143 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 
 	newPairRepo := func(t *testing.T) (*testReleaseRepo, *liveFeedServer, releasetrust.Repository, release.Digest) {
 		t.Helper()
@@ -671,11 +671,11 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	img143 := "sha256:" + strings.Repeat("3", 64)
 	img151 := "sha256:" + strings.Repeat("4", 64)
 
-	m141 := twoMinorVerifierManifest("1.4.1", 7, 1, img141)
-	m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
+	m141 := twoMinorVerifierManifest("1.4.1", 7, 0, img141)
+	m142 := twoMinorVerifierManifest("1.4.2", 8, 0, img142)
 
 	t.Run("ring-delay-48h-and-0h", func(t *testing.T) {
-		mDelay48 := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
+		mDelay48 := twoMinorVerifierManifest("1.5.1", 10, 0, img151)
 		mDelay48.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
 		repo48 := newTestReleaseRepo(t, t0)
 		repo48.publishRelease(m142, repo48.targetKeys[:2], true)
@@ -706,7 +706,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		assertGate(t, h48.release("release-1.5.1"), true)
 		h48.assertAllowList(img142, img151)
 
-		mDelay0 := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
+		mDelay0 := twoMinorVerifierManifest("1.5.1", 10, 0, img151)
 		mDelay0.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 0}}
 		repo0 := newTestReleaseRepo(t, t0)
 		repo0.publishRelease(m142, repo0.targetKeys[:2], true)
@@ -729,7 +729,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		assertGate(t, h0.release("release-1.5.1"), true)
 		h0.assertAllowList(img142, img151)
 
-		mPatchDelay48 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+		mPatchDelay48 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 		mPatchDelay48.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
 		repoPatch := newTestReleaseRepo(t, t0)
 		repoPatch.publishRelease(m142, repoPatch.targetKeys[:2], true)
@@ -753,7 +753,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		assertGate(t, hPatch.release("release-1.4.3"), true)
 		hPatch.assertAllowList(img142, img143)
 
-		mOverflow := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
+		mOverflow := twoMinorVerifierManifest("1.5.1", 10, 0, img151)
 		mOverflow.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 2562048}}
 		repoOv := newTestReleaseRepo(t, t0)
 		repoOv.publishRelease(m142, repoOv.targetKeys[:2], true)
@@ -776,7 +776,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	})
 
 	t.Run("irreversible-migration-under-auto", func(t *testing.T) {
-		mIrrev := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
+		mIrrev := twoMinorVerifierManifest("1.5.1", 10, 0, img151)
 		mIrrev.Migrations = []release.Migration{{
 			ID:        "drop-legacy-cols",
 			Component: "agent",
@@ -810,7 +810,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	})
 
 	t.Run("fresh-install-zero-soak-and-hold", func(t *testing.T) {
-		mFresh := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
+		mFresh := twoMinorVerifierManifest("1.5.1", 10, 0, img151)
 		mFresh.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
 		repo := newTestReleaseRepo(t, t0)
 		tgtFresh := repo.publishRelease(mFresh, repo.targetKeys[:2], true)
@@ -848,7 +848,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		priv2, pem2 := generateECDSAP256CosignKey(t)
 		unknownPriv, _ := generateECDSAP256CosignKey(t)
 
-		m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+		m143 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 		repo := newTestReleaseRepo(t, t0)
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
 		tgt143 := repo.publishRelease(m143, repo.targetKeys[:2], true)
@@ -923,7 +923,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 
 	t.Run("clock-skew-against-envtest-date-header", func(t *testing.T) {
 		realBase := time.Now().UTC().Truncate(time.Second)
-		m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+		m143 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 		repo := newTestReleaseRepo(t, realBase.Add(-80*time.Hour))
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
 		repo.publishRelease(m143, repo.targetKeys[:2], true)
@@ -1024,7 +1024,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	})
 
 	t.Run("clock-skew-full-soak-after-alignment", func(t *testing.T) {
-		m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+		m143 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 		repo := newTestReleaseRepo(t, t0.Add(-10*24*time.Hour))
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
 		repo.publishRelease(m143, repo.targetKeys[:2], true)
@@ -1069,7 +1069,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	})
 
 	t.Run("allowlist-retains-current-and-previous-and-never-shrinks", func(t *testing.T) {
-		m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+		m143 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 		repo := newTestReleaseRepo(t, t0)
 		repo.publishRelease(m141, repo.targetKeys[:2], true)
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
