@@ -24,7 +24,8 @@ func (h *applierHarness) wantVerifierBlocks(version, requirement string, mention
 	h.verifierPoll()
 	status := getReleaseFromEnvtest(h.t, h.updaterNS, releaseverifier.ReleaseObjectName(version)).Status
 	if status.Phase != releaseverifier.PhaseBlocked || status.Gate == nil || status.Gate.Promoted {
-		h.t.Fatalf("the verifier shows %s as %s, gate %+v, want Blocked and not promoted", version, status.Phase, status.Gate)
+		h.t.Errorf("the verifier shows %s as %s, gate %+v, want Blocked and not promoted", version, status.Phase, status.Gate)
+		return
 	}
 	if got := strings.Join(status.Requirements.BlockedBy, ","); got != requirement {
 		h.t.Errorf("blockedBy = %s, want %s", got, requirement)
