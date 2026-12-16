@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -72,7 +74,7 @@ func writeExportOutput(deps CLIDeps, outFile, keyID string, pubPEM []byte) int {
 		_, _ = fmt.Fprintf(deps.Stdout, "Key ID: %s\n%s", keyID, string(pubPEM))
 		return exitOK
 	}
-	if err := writeRepoFile(outFile, pubPEM); err != nil {
+	if err := writePublicKeyFile(outFile, pubPEM); err != nil {
 		return failCommand(deps.Stderr, err)
 	}
 	_, _ = fmt.Fprintf(deps.Stdout, "Wrote %s\nKey ID: %s\n", outFile, keyID)
@@ -118,7 +120,7 @@ func writePIVKeyOutputs(gen *PIVGeneratedKey, outPub, outAttest string) error {
 		if err != nil {
 			return err
 		}
-		if err := writeRepoFile(outPub, pubPEM); err != nil {
+		if err := writePublicKeyFile(outPub, pubPEM); err != nil {
 			return err
 		}
 	}
@@ -137,7 +139,7 @@ func writePIVAttestationBundle(outAttest string, gen *PIVGeneratedKey) error {
 	if gen.AttestationCert != nil {
 		buf.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gen.AttestationCert.Raw}))
 	}
-	return writeRepoFile(outAttest, buf.Bytes())
+	return writePublicKeyFile(outAttest, buf.Bytes())
 }
 
 func runKeyGenerateSoftware(args []string, deps CLIDeps) int {
@@ -185,7 +187,7 @@ func writeOptionalPublicKeyPEM(s Signer, outPub string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return keyID, writeRepoFile(outPub, pubPEM)
+	return keyID, writePublicKeyFile(outPub, pubPEM)
 }
 
 func runKeyListPIV(args []string, deps CLIDeps) int {
@@ -205,4 +207,11 @@ func runKeyListPIV(args []string, deps CLIDeps) int {
 		_, _ = fmt.Fprintf(deps.Stdout, "serial=%d reader=%s\n", d.Serial, d.Reader)
 	}
 	return exitOK
+}
+
+func writePublicKeyFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644) //nolint:gosec // G306: public keys and attestations are public artifacts
 }

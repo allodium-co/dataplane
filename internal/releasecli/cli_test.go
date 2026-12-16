@@ -163,6 +163,15 @@ func TestCLIFullProductionWorkflowAndHardwareRefusal(t *testing.T) {
 		t.Fatalf("root revoke failed code=%d out=%q err=%q", code, out, errOut)
 	}
 
+	code, _, errOut = runCLIForTest(t, deps, "sign", "snapshot", "--repo", f.repoDir, "--key", f.snapFile)
+	if code != exitOK {
+		t.Fatalf("sign snapshot after revoke failed code=%d err=%q", code, errOut)
+	}
+	code, _, errOut = runCLIForTest(t, deps, "sign", "timestamp", "--repo", f.repoDir, "--key", f.tsFile)
+	if code != exitOK {
+		t.Fatalf("sign timestamp after revoke failed code=%d err=%q", code, errOut)
+	}
+
 	code, out, errOut = runCLIForTest(t, deps, "verify", "--repo", f.repoDir)
 	if code != exitOK || !strings.Contains(out, "status=REVOKED") {
 		t.Fatalf("verify after revoke failed code=%d out=%q err=%q", code, out, errOut)

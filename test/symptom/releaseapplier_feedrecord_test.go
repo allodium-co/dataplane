@@ -35,7 +35,7 @@ func TestRestartedApplierRefusesAnOlderFeed(t *testing.T) {
 				h.changeFeed(func(repo *testReleaseRepo) { repo.revoke() })
 			},
 			stopped: releasetrust.ReasonRevoked,
-			replay:  releasetrust.ReasonInvalidRevocationList,
+			replay:  releasetrust.ReasonRollback,
 		},
 	}
 	for name, tc := range cases {
@@ -341,7 +341,7 @@ func TestAnIdleInstallSaysWhatIsWrongWithTheFeedAndStaysIdle(t *testing.T) {
 		message string
 	}{
 		"unreachable": {unreachable, "the feed was not accepted: "},
-		"older":       {older, "revocation list version 1 is below recorded version 2"},
+		"older":       {older, "release refused (rollback): new timestamp version"},
 	} {
 		h.serve(tc.feed)
 		status := h.wantEnded(releaseapplier.PhaseIdle, "")
