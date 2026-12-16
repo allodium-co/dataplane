@@ -772,7 +772,7 @@ controller, the agent or a cluster administrator. It checks that:
   `kubernetes` in the namespace would replace the API server's address;
 - those pods use only Secret, ConfigMap and projected volumes, and mount them
   only under `/etc/issuer/` or at the standard ServiceAccount token path. So
-  nothing can be mounted over the issuer's program or its trusted
+  no volume can be mounted over the issuer's program or its trusted
   certificates;
 - a projected ServiceAccount token is for the Kubernetes API or one of the
   two audiences the platform uses.

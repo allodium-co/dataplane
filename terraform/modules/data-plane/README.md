@@ -165,9 +165,10 @@ filesystem dependency on anything outside itself.
   On an older cluster Helm refuses the compute release, so the apply fails
   before anything runs, rather than running Spark without the policy.
 - If your cluster injects sidecars or init containers into pods (a service
-  mesh, for example), exclude the three namespaces or make sure what it
-  injects meets their Pod Security level: Kubernetes refuses a pod that
-  doesn't.
+  mesh, for example), exclude the issuer namespace: its pods may run nothing
+  that is injected (see `allodium-updater-pod-fence` above). Exclude the
+  storage and compute namespaces too, or make sure what it injects meets their
+  Pod Security level: Kubernetes refuses a pod that doesn't.
 - The credentials Terraform's Helm and Kubernetes providers use must be able
   to create namespaces, ValidatingAdmissionPolicies and their bindings, and
   ClusterRoles and ClusterRoleBindings, all cluster-scoped. To bind the
@@ -1591,7 +1592,8 @@ private key:
   the active key and any in-progress rotation untouched.
 - **Customer-managed (`issuer_signing_key_secret_name`):** when set, the chart
   mounts that Secret read-only and skips the init Job, rotator RBAC and
-  rotation CronJob.
+  rotation CronJob. Keep the key in a Secret of its own: the plan refuses one
+  that `idp.client_secret_ref` also names.
 
 ### Rotation procedure and timings
 
