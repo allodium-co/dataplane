@@ -74,6 +74,7 @@ type RevokeReleaseOptions struct {
 	Sequence               int64
 	MinReplacementSequence int64
 	Reason                 string
+	AllowStranded          bool
 	ExpiresDays            int
 	Signers                []Signer
 	Now                    time.Time
@@ -84,6 +85,7 @@ type RevokeReleaseResult struct {
 	Path       string
 	Signatures int
 	Threshold  int
+	Stranded   StrandedReleases
 }
 
 type AddReleaseOptions struct {
@@ -406,7 +408,13 @@ func RevokeRelease(opts RevokeReleaseOptions) (RevokeReleaseResult, error) {
 	if err != nil {
 		return RevokeReleaseResult{}, err
 	}
-	return signAndWriteRevocations(opts.RepoDir, rl, root, opts.Signers)
+	stranded, err := checkRevocationStrands(opts, rl)
+	if err != nil {
+		return RevokeReleaseResult{}, err
+	}
+	res, err := signAndWriteRevocations(opts.RepoDir, rl, root, opts.Signers)
+	res.Stranded = stranded
+	return res, err
 }
 
 func buildNextRevocationList(opts RevokeReleaseOptions) (release.RevocationList, error) {
@@ -507,6 +515,9 @@ func prepareReleaseTargets(ctx context.Context, root *metadata.RootType, opts Ad
 		return release.Target{}, release.Manifest{}, nil, err
 	}
 	if err := checkReleaseMonotonicity(targets, target); err != nil {
+		return release.Target{}, release.Manifest{}, nil, err
+	}
+	if err := checkReleaseHasPath(opts.RepoDir, targets.Signed.Targets, target.Digest(), manifest); err != nil {
 		return release.Target{}, release.Manifest{}, nil, err
 	}
 	proofBytes, proofPath, err := maybeSubmitSigsumProof(ctx, root, opts, target)

@@ -19,6 +19,7 @@ var (
 	ErrStaleMetadata          = errors.New("TUF metadata is expired (stale)")
 	ErrSequenceRegression     = errors.New("release sequence must be greater than existing releases")
 	ErrBreaksOlderUpdaters    = errors.New("an older updater would reject the whole channel instead of only this release")
+	ErrStrandedRelease        = errors.New("installs could never reach a release that needs an earlier one")
 	ErrDuplicateRelease       = errors.New("release target already exists")
 	ErrPIVUnavailable         = errors.New("PIV hardware signing is unavailable")
 	ErrPIVKeyNotFound         = errors.New("no matching YubiKey PIV token found")
