@@ -13,6 +13,7 @@ import (
 	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/releaseapplier"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
+	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
 const veryHighVersion = int64(1_000_000_000)
@@ -302,6 +303,78 @@ func TestDroppingALeakedSecondKeyKeepsWhatTheFirstKeyRecordedAlone(t *testing.T)
 			h.wantApplied("1.1.0")
 		})
 	}
+}
+
+func TestARunningVerifierRemembersAHoldWhenASecondSnapshotKeyIsDropped(t *testing.T) {
+	t.Parallel()
+	for _, refreshFailed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refresh failed %t", refreshFailed), func(t *testing.T) {
+			t.Parallel()
+			h := newApplierHarness(t)
+			verifier := h.newVerifier()
+			digest := h.publish("1.0.0", 1)
+			h.poll(verifier)
+			h.wantRelease(releaseverifier.ReleaseObjectName("1.0.0"), releaseverifier.PhaseAvailable, "")
+			beforeHold := h.repo.clone()
+
+			first := h.repo.snapKey
+			h.changeFeed(func(repo *testReleaseRepo) {
+				repo.snapKey = newTestEd25519Key(t)
+				repo.listKeys(metadata.SNAPSHOT, first, repo.snapKey)
+				repo.rotateRoot()
+				repo.hold(digest)
+			})
+			h.poll(verifier)
+			h.wantRelease(releaseverifier.ReleaseObjectName("1.0.0"), releaseverifier.PhaseRefused, releasetrust.ReasonHeld)
+
+			h.changeFeed(func(repo *testReleaseRepo) {
+				repo.snapKey = first
+				repo.listKeys(metadata.SNAPSHOT, first)
+				repo.rotateRoot()
+			})
+			replay := h.repo.replaying(metadata.TIMESTAMP, beforeHold)
+			if refreshFailed {
+				withoutTimestamp := replay.clone()
+				delete(withoutTimestamp.files, "metadata/timestamp.json")
+				h.serve(withoutTimestamp)
+				h.poll(verifier)
+				h.wantRelease("feed-stable", releaseverifier.PhaseRefused, releasetrust.ReasonTampered)
+			}
+			h.serve(replay)
+			h.poll(verifier)
+			h.wantRelease("feed-stable", releaseverifier.PhaseRefused, releasetrust.ReasonRollback)
+			h.wantRelease(releaseverifier.ReleaseObjectName("1.0.0"), releaseverifier.PhaseRefused, releasetrust.ReasonHeld)
+
+			h.liftHold(digest)
+			h.serve(h.repo)
+			h.poll(verifier)
+			h.wantRelease(releaseverifier.ReleaseObjectName("1.0.0"), releaseverifier.PhaseAvailable, "")
+		})
+	}
+}
+
+func (h *applierHarness) wantRelease(name string, phase releaseverifier.Phase, reason releasetrust.Reason) {
+	h.t.Helper()
+	if status := getReleaseFromEnvtest(h.t, h.updaterNS, name).Status; status.Phase != phase || status.Reason != string(reason) {
+		h.t.Fatalf("%s = %s/%s %q, want %s/%s", name, status.Phase, status.Reason, status.Message, phase, reason)
+	}
+}
+
+func TestARunningVerifierRecoversFromALeakedSnapshotKey(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	verifier := h.newVerifier()
+	h.changeFeed(func(repo *testReleaseRepo) { repo.snapVersion = veryHighVersion })
+	h.publish("1.0.0", 1)
+	h.poll(verifier)
+	h.wantRelease(releaseverifier.ReleaseObjectName("1.0.0"), releaseverifier.PhaseAvailable, "")
+	h.changeFeed(func(repo *testReleaseRepo) {
+		repo.replaceKey(metadata.SNAPSHOT)
+		repo.rotateRoot()
+	})
+	h.publish("1.0.1", 2)
+	h.poll(verifier)
+	h.wantRelease(releaseverifier.ReleaseObjectName("1.0.1"), releaseverifier.PhaseAvailable, "")
 }
 
 func (h *applierHarness) rawFeedRecords() []map[string]any {
