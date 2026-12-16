@@ -3,34 +3,23 @@ package releaseverifier
 import (
 	"context"
 	"testing"
-
-	"github.com/allodium-co/contract/release"
 )
 
 func TestMissingIsDriftOnlyForRunningRelease(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
-		candidate, running, installed string
-		want                          bool
+		candidate, running string
+		want               bool
 	}{
-		"running version":             {"1.2.0", "1.2.0", "", true},
-		"leading v":                   {"1.2.0", "v1.2.0", "", true},
-		"newer candidate":             {"1.2.1", "1.2.0", "", false},
-		"prerelease is another":       {"1.2.0", "1.2.0-rc.1", "", false},
-		"installed manifest wins":     {"1.3.0", "1.2.0", "1.3.0", true},
-		"running differs from it":     {"1.2.0", "1.2.0", "1.3.0", false},
-		"unversioned manifest yields": {"1.2.0", "1.2.0", "-", true},
-		"running version unknown":     {"1.2.0", "", "", false},
-		"both unparsable":             {"dev", "dev", "", false},
+		"running version":         {"1.2.0", "1.2.0", true},
+		"leading v":               {"1.2.0", "v1.2.0", true},
+		"newer candidate":         {"1.2.1", "1.2.0", false},
+		"prerelease is another":   {"1.2.0", "1.2.0-rc.1", false},
+		"running version unknown": {"1.2.0", "", false},
+		"both unparsable":         {"dev", "dev", false},
 	} {
-		v := &Verifier{cfg: Config{RunningVersion: tc.running, Diff: DiffOptions{ExcludedConfigMaps: []string{"keep"}}}}
-		switch tc.installed {
-		case "":
-		case "-":
-			v.cfg.InstalledManifest = &release.Manifest{}
-		default:
-			v.cfg.InstalledManifest = &release.Manifest{Version: tc.installed}
-		}
+		v := &Verifier{cfg: Config{RunningVersion: tc.running, Diff: DiffOptions{ExcludedConfigMaps: []string{"keep"}}}, metrics: NewMetrics()}
+		v.resolveInstall(t.Context())
 		got := v.diffOptionsFor(tc.candidate)
 		if got.MissingIsDrift != tc.want || len(got.ExcludedConfigMaps) != 1 {
 			t.Errorf("%s: options = %+v, want MissingIsDrift=%v and configured exclusions kept", name, got, tc.want)

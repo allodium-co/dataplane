@@ -288,29 +288,39 @@ func (s *session) reconcileReleases(ctx context.Context) (outcome, error) {
 	if resumed, ok := s.resumableOperation(); ok {
 		return s.resume(ctx, resumed, sel)
 	}
-	next, found, refusal := s.chooseWork(sel)
+	if candidates := s.candidates(sel); len(candidates) > 0 {
+		return s.installPromoted(ctx, candidates)
+	}
+	if result, settled, err := s.installEarlierReplacement(ctx, sel); settled || err != nil {
+		return result, err
+	}
+	return s.reconcileWithoutCandidates(ctx, filter, sel)
+}
+
+func (s *session) installPromoted(ctx context.Context, candidates []work) (outcome, error) {
+	result, err := s.tryInOrder(ctx, candidates)
+	if err != nil || result.phase != PhaseBlocked {
+		return result, err
+	}
+	return s.applyFactsBehind(ctx, result)
+}
+
+func (s *session) reconcileWithoutCandidates(ctx context.Context, filter releaseFilter, sel selection) (outcome, error) {
+	next, found, refusal := s.workWithoutCandidates(sel)
 	if s.alreadyFailed(next) {
 		return s.failedOutcome(), nil
 	}
 	if !found && refusal == nil {
 		return s.idle(ctx, filter), nil
 	}
-	return s.attempt(ctx, next, refusal)
-}
-
-func (s *session) attempt(ctx context.Context, next work, refusal error) (outcome, error) {
-	result, err := s.executeUnlessRefused(ctx, next, refusal)
-	if err != nil || result.phase != PhaseBlocked || next.trigger != TriggerRelease {
-		return result, err
+	if refusal == nil {
+		return s.execute(ctx, next)
+	}
+	result, err := blockedOutcome(refusal, next.target())
+	if err != nil {
+		return outcome{}, err
 	}
 	return s.applyFactsBehind(ctx, result)
-}
-
-func (s *session) executeUnlessRefused(ctx context.Context, next work, refusal error) (outcome, error) {
-	if refusal != nil {
-		return blockedOutcome(refusal, next.target())
-	}
-	return s.execute(ctx, next)
 }
 
 func (s *session) applyFactsBehind(ctx context.Context, blockedRelease outcome) (outcome, error) {
@@ -351,6 +361,7 @@ func (s *session) releaseFilter() releaseFilter {
 	return releaseFilter{
 		channel:        s.cfg.Channel,
 		policy:         s.cfg.Policy,
+		freshInstall:   s.state.Status.Applied == nil,
 		releaseVersion: s.cfg.ReleaseVersion,
 		pinned:         s.pinned,
 		maxAge:         s.cfg.ReleaseMaxAge,
@@ -383,17 +394,17 @@ func (s *session) resume(ctx context.Context, unfinished work, sel selection) (o
 	if err != nil || result.phase != PhaseBlocked || result.reason == string(releasetrust.ReasonRepositoryUnavailable) {
 		return result, err
 	}
-	newer, found := sel.newerThan(unfinished.sequence)
-	if !found {
+	replacements := s.replacementsFor(unfinished, sel)
+	if len(replacements) == 0 {
 		return result, nil
 	}
-	return s.execute(ctx, newer)
+	return s.tryInOrder(ctx, replacements)
 }
 
 func (s *session) execute(ctx context.Context, w work) (outcome, error) {
 	plan, err := s.prepare(ctx, w)
 	if err != nil {
-		return blockedOutcome(err, w.target())
+		return refusedBeforeBegin(err, w.target())
 	}
 	if err := s.begin(ctx, w, plan); err != nil {
 		return outcome{}, err
@@ -417,6 +428,9 @@ func (s *session) execute(ctx context.Context, w work) (outcome, error) {
 func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
 	verified, err := s.verify(ctx, w)
 	if err != nil {
+		return plannedRelease{}, err
+	}
+	if err := s.guardHalfInstalled(verified.work()); err != nil {
 		return plannedRelease{}, err
 	}
 	if err := s.checkApproval(ctx, w, verified); err != nil {

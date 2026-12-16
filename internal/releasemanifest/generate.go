@@ -9,10 +9,9 @@ import (
 	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/executor"
 	"github.com/allodium-co/dataplane/internal/releasesteps"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
-
-const UpdaterVersion = 1
 
 type PlatformComponent struct {
 	Name  string
@@ -36,7 +35,6 @@ type GenerateOptions struct {
 	Inputs
 	Sequence int64
 	Channel  release.Channel
-	Kind     release.Kind
 	Source   release.Source
 }
 
@@ -47,12 +45,8 @@ type loadedComponent struct {
 	plan    releasesteps.ChartPlan
 }
 
-func DefaultRingDelays(kind release.Kind) map[release.Ring]int {
-	late := 168
-	if kind == release.KindSecurity {
-		late = 0
-	}
-	return map[release.Ring]int{release.RingEarly: 0, release.RingStandard: 0, release.RingLate: late}
+func DefaultRingDelays() map[release.Ring]int {
+	return map[release.Ring]int{release.RingEarly: 0, release.RingStandard: 0, release.RingLate: 168}
 }
 
 func Generate(opts GenerateOptions) (release.Manifest, error) {
@@ -65,10 +59,9 @@ func Generate(opts GenerateOptions) (release.Manifest, error) {
 		Version:  opts.Version,
 		Sequence: opts.Sequence,
 		Channel:  opts.Channel,
-		Kind:     opts.Kind,
 		Source:   opts.Source,
-		Requires: release.Requirements{Updater: UpdaterVersion},
-		Rollout:  &release.Rollout{RingDelayHours: DefaultRingDelays(opts.Kind)},
+		Requires: release.Requirements{Updater: releasetrust.UpdaterVersion},
+		Rollout:  &release.Rollout{RingDelayHours: DefaultRingDelays()},
 	}
 	plans := make([]releasesteps.ChartPlan, 0, len(loaded))
 	for _, lc := range loaded {

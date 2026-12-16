@@ -83,9 +83,8 @@ module "data_plane" {
   updater_poll_interval         = var.updater_poll_interval
   updater_channel               = var.updater_channel
   updater_ring                  = var.updater_ring
-  updater_security_soak         = var.updater_security_soak
-  updater_feature_soak          = var.updater_feature_soak
-  updater_approval_soak         = var.updater_approval_soak
+  updater_soak                  = var.updater_soak
+  updater_minor_soak            = var.updater_minor_soak
   updater_image_registry        = var.updater_image_registry
   updater_extra_allowed_digests = var.updater_extra_allowed_digests
 

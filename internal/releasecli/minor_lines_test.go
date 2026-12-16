@@ -76,9 +76,9 @@ func openSignersFromSpecs(t *testing.T, opener *DefaultSignerOpener, specs []str
 	return out
 }
 
-func manifestBytesWithRequires(t *testing.T, version string, seq int64, kind release.Kind, imgChar string, req release.Requirements) []byte {
+func manifestBytesWithRequires(t *testing.T, version string, seq int64, imgChar string, req release.Requirements) []byte {
 	t.Helper()
-	raw := sampleManifestBytes(t, version, seq, kind, strings.Repeat(imgChar, 64))
+	raw := sampleManifestBytes(t, version, seq, strings.Repeat(imgChar, 64))
 	var m release.Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatalf("unmarshal sample manifest: %v", err)
@@ -137,76 +137,40 @@ func signMinorLineOnlineRoles(t *testing.T, f *stagingFixture) {
 	}
 }
 
-func commitReleaseBypassingSecurityCheck(t *testing.T, f *stagingFixture, raw []byte) {
-	t.Helper()
-	root, err := loadLatestRoot(f.repoDir)
-	if err != nil {
-		t.Fatalf("loadLatestRoot: %v", err)
-	}
-	target, manifest, err := wrapAndValidateRelease(raw)
-	if err != nil {
-		t.Fatalf("wrapAndValidateRelease: %v", err)
-	}
-	targets, err := loadOrInitTargets(f.repoDir, f.now, 0)
-	if err != nil {
-		t.Fatalf("loadOrInitTargets: %v", err)
-	}
-	opts := AddReleaseOptions{
-		RepoDir:      f.repoDir,
-		RawManifest:  raw,
-		SigsumSubmit: f.sigsumLog,
-		SigsumSigner: f.sigsumLog.submitSigner,
-		Now:          f.now,
-	}
-	proofBytes, proofPath, err := maybeSubmitSigsumProof(context.Background(), &root.Signed, opts, target)
-	if err != nil {
-		t.Fatalf("maybeSubmitSigsumProof: %v", err)
-	}
-	target.Custom.SigsumProof = proofPath
-	if err := storeReleaseTarget(f.repoDir, target, raw, proofPath, proofBytes); err != nil {
-		t.Fatalf("storeReleaseTarget: %v", err)
-	}
-	targSigners := openSignersFromSpecs(t, f.opener, f.targSpecs[:2])
-	if _, err := finalizeAndWriteTargets(f.repoDir, selfDescribedRoot(&root.Signed), targets, target, manifest, targSigners); err != nil {
-		t.Fatalf("finalizeAndWriteTargets: %v", err)
-	}
-	signMinorLineOnlineRoles(t, f)
-}
-
-func TestAddReleaseSupportsTwoMinorLinesBackportAndSameMinorSecurityCheck(t *testing.T) {
+func TestAddReleaseSupportsTwoMinorLinesAndBackports(t *testing.T) {
 	f := initMinorLineFixture(t)
 	req14 := release.Requirements{
-		Updater:      1,
+		Updater:      releasetrust.UpdaterVersion,
 		CRDRevision:  1,
 		ConfigSchema: 1,
 		Module:       "0.2.0",
 		Kubernetes:   "1.29",
 	}
 	req15 := release.Requirements{
-		Updater:      1,
+		Updater:      releasetrust.UpdaterVersion,
 		CRDRevision:  3,
 		ConfigSchema: 3,
 		Module:       "0.4.0",
 		Kubernetes:   "1.31",
 	}
 
-	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.4.2", 8, release.KindFeature, "1", req14)); err != nil {
+	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.4.2", 8, "1", req14)); err != nil {
 		t.Fatalf("add 1.4.2: %v", err)
 	}
-	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.5.1", 10, release.KindFeature, "2", req15)); err != nil {
+	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.5.1", 10, "2", req15)); err != nil {
 		t.Fatalf("add 1.5.1: %v", err)
 	}
 
-	regressingSeq := manifestBytesWithRequires(t, "1.4.3", 9, release.KindSecurity, "3", req14)
+	regressingSeq := manifestBytesWithRequires(t, "1.4.3", 9, "3", req14)
 	if err := addSignedRelease(t, f, regressingSeq); !errors.Is(err, ErrSequenceRegression) {
 		t.Fatalf("seq 9 after max 10: err = %v, want ErrSequenceRegression", err)
 	}
 
-	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.4.3", 11, release.KindSecurity, "3", req14)); err != nil {
-		t.Fatalf("add 1.4.3 security backport: %v", err)
+	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.4.3", 11, "3", req14)); err != nil {
+		t.Fatalf("add 1.4.3 backport: %v", err)
 	}
-	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.5.2", 12, release.KindSecurity, "4", req15)); err != nil {
-		t.Fatalf("add 1.5.2 security release: %v", err)
+	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.5.2", 12, "4", req15)); err != nil {
+		t.Fatalf("add 1.5.2: %v", err)
 	}
 
 	res, err := VerifyRepo(VerifyOptions{RepoDir: f.repoDir, Now: f.now})
@@ -218,63 +182,31 @@ func TestAddReleaseSupportsTwoMinorLinesBackportAndSameMinorSecurityCheck(t *tes
 	}
 }
 
-func TestAddReleaseRefusesSecurityBackportRaisingRequiresOverSameMinorEvenBelowOtherMinor(t *testing.T) {
+func TestDiffComparesAPatchWithItsOwnMinorAndANewMinorWithTheLatestRelease(t *testing.T) {
 	f := initMinorLineFixture(t)
 	req14 := release.Requirements{
-		Updater:      1,
-		CRDRevision:  1,
-		ConfigSchema: 1,
-		Module:       "0.2.0",
-		Kubernetes:   "1.29",
-	}
-	req15 := release.Requirements{
-		Updater:      3,
-		CRDRevision:  3,
-		ConfigSchema: 3,
-		Module:       "0.4.0",
-		Kubernetes:   "1.31",
-	}
-
-	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.4.2", 8, release.KindFeature, "1", req14)); err != nil {
-		t.Fatalf("add 1.4.2: %v", err)
-	}
-	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.5.1", 10, release.KindFeature, "2", req15)); err != nil {
-		t.Fatalf("add 1.5.1: %v", err)
-	}
-
-	badReq := req14
-	badReq.CRDRevision = 2
-	err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.4.3", 11, release.KindSecurity, "3", badReq))
-	if !errors.Is(err, release.ErrInvalidSecurityRelease) {
-		t.Fatalf("add 1.4.3 raising crd_revision over 1.4.2: err = %v, want ErrInvalidSecurityRelease", err)
-	}
-}
-
-func TestDiffReleasesComparesSecurityBackportAgainstSameMinorPredecessor(t *testing.T) {
-	f := initMinorLineFixture(t)
-	req14 := release.Requirements{
-		Updater:      1,
+		Updater:      releasetrust.UpdaterVersion,
 		CRDRevision:  2,
 		ConfigSchema: 2,
 		Module:       "0.3.0",
 		Kubernetes:   "1.30",
 	}
 	req15 := release.Requirements{
-		Updater:      1,
+		Updater:      releasetrust.UpdaterVersion,
 		CRDRevision:  1,
 		ConfigSchema: 1,
 		Module:       "0.2.0",
 		Kubernetes:   "1.29",
 	}
 
-	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.4.2", 8, release.KindFeature, "1", req14)); err != nil {
+	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.4.2", 8, "1", req14)); err != nil {
 		t.Fatalf("add 1.4.2: %v", err)
 	}
-	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.5.1", 10, release.KindFeature, "2", req15)); err != nil {
+	if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.5.1", 10, "2", req15)); err != nil {
 		t.Fatalf("add 1.5.1: %v", err)
 	}
 
-	candRaw := manifestBytesWithRequires(t, "1.4.3", 11, release.KindSecurity, "3", req14)
+	candRaw := manifestBytesWithRequires(t, "1.4.3", 11, "3", req14)
 	candPath := filepath.Join(t.TempDir(), "1.4.3.json")
 	if err := os.WriteFile(candPath, candRaw, 0o600); err != nil {
 		t.Fatalf("write candidate manifest: %v", err)
@@ -284,7 +216,7 @@ func TestDiffReleasesComparesSecurityBackportAgainstSameMinorPredecessor(t *test
 	if err != nil {
 		t.Fatalf("DiffReleases candidate: %v", err)
 	}
-	assertSecurityBackportDiff(t, "candidate", candReport)
+	assertBackportDiff(t, "candidate", candReport)
 
 	if err := addSignedRelease(t, f, candRaw); err != nil {
 		t.Fatalf("add 1.4.3: %v", err)
@@ -293,23 +225,24 @@ func TestDiffReleasesComparesSecurityBackportAgainstSameMinorPredecessor(t *test
 	if err != nil {
 		t.Fatalf("DiffReleases latest: %v", err)
 	}
-	assertSecurityBackportDiff(t, "latest", latestReport)
+	assertBackportDiff(t, "latest", latestReport)
 
-	featureRaw := manifestBytesWithRequires(t, "1.5.2", 12, release.KindFeature, "4", req15)
-	featurePath := filepath.Join(t.TempDir(), "1.5.2.json")
-	if err := os.WriteFile(featurePath, featureRaw, 0o600); err != nil {
-		t.Fatalf("write feature manifest: %v", err)
-	}
-	featureReport, err := DiffReleases(DiffOptions{RepoDir: f.repoDir, ManifestPath: featurePath})
-	if err != nil {
-		t.Fatalf("DiffReleases feature: %v", err)
-	}
-	if featureReport.From == nil || featureReport.From.Version != "1.4.3" {
-		t.Fatalf("feature diff From = %v, want 1.4.3", featureReport.From)
+	for version, wantFrom := range map[string]string{"1.5.2": "1.5.1", "1.6.0": "1.4.3", "1.6.1": "1.4.3"} {
+		path := filepath.Join(t.TempDir(), version+".json")
+		if err := os.WriteFile(path, manifestBytesWithRequires(t, version, 12, "4", req15), 0o600); err != nil {
+			t.Fatalf("write %s: %v", version, err)
+		}
+		report, err := DiffReleases(DiffOptions{RepoDir: f.repoDir, ManifestPath: path})
+		if err != nil {
+			t.Fatalf("DiffReleases %s: %v", version, err)
+		}
+		if report.From == nil || report.From.Version != wantFrom {
+			t.Errorf("%s diff From = %v, want %s", version, report.From, wantFrom)
+		}
 	}
 }
 
-func assertSecurityBackportDiff(t *testing.T, label string, rep DiffReport) {
+func assertBackportDiff(t *testing.T, label string, rep DiffReport) {
 	t.Helper()
 	if rep.From == nil || rep.From.Version != "1.4.2" {
 		t.Fatalf("%s diff From = %v, want 1.4.2", label, rep.From)
@@ -317,111 +250,73 @@ func assertSecurityBackportDiff(t *testing.T, label string, rep DiffReport) {
 	if rep.To.Version != "1.4.3" {
 		t.Fatalf("%s diff To = %s, want 1.4.3", label, rep.To.Version)
 	}
-	if rep.SecurityCheck != "PASS" {
-		t.Fatalf("%s diff SecurityCheck = %q, want PASS", label, rep.SecurityCheck)
-	}
 }
 
-func TestVerifyRepoRejectsCommittedSecurityReleaseRaisingAnyRequiresField(t *testing.T) {
-	base14 := release.Requirements{
-		Updater:      1,
-		CRDRevision:  1,
-		ConfigSchema: 1,
-		Module:       "0.2.0",
-		Kubernetes:   "1.29",
-	}
-	higher15 := release.Requirements{
-		Updater:      3,
-		CRDRevision:  3,
-		ConfigSchema: 3,
-		Module:       "0.4.0",
-		Kubernetes:   "1.31",
-	}
-
-	cases := []struct {
-		name   string
-		mutate func(*release.Requirements)
+func TestAddReleaseRefusesWhatAnOlderUpdaterWouldRejectTheChannelFor(t *testing.T) {
+	cases := map[string]struct {
+		kind    string
+		updater int
+		want    error
 	}{
-		{
-			name:   "requires.updater",
-			mutate: func(r *release.Requirements) { r.Updater = 2 },
-		},
-		{
-			name:   "requires.crd_revision",
-			mutate: func(r *release.Requirements) { r.CRDRevision = 2 },
-		},
-		{
-			name:   "requires.config_schema",
-			mutate: func(r *release.Requirements) { r.ConfigSchema = 2 },
-		},
-		{
-			name:   "requires.module",
-			mutate: func(r *release.Requirements) { r.Module = "0.3.0" },
-		},
-		{
-			name:   "requires.kubernetes",
-			mutate: func(r *release.Requirements) { r.Kubernetes = "1.30" },
-		},
+		"no kind and an older updater":    {updater: releasetrust.UpdaterVersion - 1, want: ErrBreaksOlderUpdaters},
+		"no kind and the current updater": {updater: releasetrust.UpdaterVersion},
+		"a kind and an older updater":     {kind: "feature", updater: releasetrust.UpdaterVersion - 1},
+		"no kind and a later updater":     {updater: releasetrust.UpdaterVersion + 1},
+		"a kind and the current updater":  {kind: "feature", updater: releasetrust.UpdaterVersion},
 	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
 			f := initMinorLineFixture(t)
-			if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.4.2", 8, release.KindFeature, "1", base14)); err != nil {
-				t.Fatalf("add 1.4.2: %v", err)
+			var m release.Manifest
+			if err := json.Unmarshal(sampleManifestBytes(t, "1.4.0", 10, strings.Repeat("1", 64)), &m); err != nil {
+				t.Fatalf("unmarshal sample manifest: %v", err)
 			}
-			if err := addSignedRelease(t, f, manifestBytesWithRequires(t, "1.5.1", 10, release.KindFeature, "2", higher15)); err != nil {
-				t.Fatalf("add 1.5.1: %v", err)
+			m.Kind = tc.kind
+			m.Requires.Updater = tc.updater
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatalf("marshal manifest: %v", err)
 			}
-			badReq := base14
-			tc.mutate(&badReq)
-			commitReleaseBypassingSecurityCheck(t, f, manifestBytesWithRequires(t, "1.4.3", 11, release.KindSecurity, "3", badReq))
-
-			_, err := VerifyRepo(VerifyOptions{RepoDir: f.repoDir, Now: f.now})
-			if !errors.Is(err, release.ErrInvalidSecurityRelease) {
-				t.Fatalf("VerifyRepo(%s) = %v, want release.ErrInvalidSecurityRelease", tc.name, err)
+			if err := addSignedRelease(t, f, raw); !errors.Is(err, tc.want) {
+				t.Fatalf("AddRelease = %v, want %v", err, tc.want)
 			}
 		})
 	}
 }
 
-func TestMinorLineHelperEdgeCases(t *testing.T) {
-	v14, err := releasetrust.ParseSemVer("1.4.2")
-	if err != nil {
-		t.Fatalf("ParseSemVer: %v", err)
+func TestDiffPredecessor(t *testing.T) {
+	released := func(channel release.Channel, version string, sequence int64) indexedManifest {
+		return indexedManifest{manifest: release.Manifest{Channel: channel, Version: version, Sequence: sequence}}
 	}
-	if isSameChannelMinor(release.TargetCustom{Channel: release.ChannelBeta, Version: "1.4.2"}, release.ChannelStable, v14) {
-		t.Fatal("different channel must not match")
+	ascending := []indexedManifest{
+		released(release.ChannelStable, "1.4.0", 1),
+		released(release.ChannelStable, "1.4.1", 2),
+		released(release.ChannelStable, "1.5.0", 3),
+		released(release.ChannelBeta, "1.4.9", 4),
+		released(release.ChannelStable, "1.4.7", 9),
 	}
-	if isSameChannelMinor(release.TargetCustom{Channel: release.ChannelStable, Version: "not-a-semver"}, release.ChannelStable, v14) {
-		t.Fatal("invalid version must not match")
+	cases := map[string]struct {
+		version  string
+		channel  release.Channel
+		sequence int64
+		want     string
+	}{
+		"patch compares with its own minor":  {"1.4.2", release.ChannelStable, 5, "1.4.1"},
+		"patch of a minor without releases":  {"1.6.1", release.ChannelStable, 5, "1.5.0"},
+		"new minor compares with the latest": {"1.6.0", release.ChannelStable, 5, "1.5.0"},
+		"x.y.0 ignores its own minor":        {"1.4.0", release.ChannelStable, 5, "1.5.0"},
+		"other channels do not count":        {"1.4.10", release.ChannelBeta, 5, "1.4.9"},
+		"nothing released before":            {"1.4.1", release.ChannelStable, 1, ""},
 	}
-	if sameMinorVersions("not-a-semver", "1.4.2") {
-		t.Fatal("invalid version must not match same minor")
-	}
-	if matchesDiffPredecessor(release.Manifest{Channel: release.ChannelBeta}, release.Manifest{Channel: release.ChannelStable}) {
-		t.Fatal("different channel must not match diff predecessor")
-	}
-
-	v15, _ := releasetrust.ParseSemVer("1.5.0")
-	if compareOrderedReleases(
-		orderedVerifiedRelease{release: VerifiedRelease{Manifest: release.Manifest{Sequence: 5}}, ver: v14},
-		orderedVerifiedRelease{release: VerifiedRelease{Manifest: release.Manifest{Sequence: 5}}, ver: v15},
-	) >= 0 {
-		t.Fatal("equal sequence tie-break must order lower semver first")
-	}
-
-	initialSec := []VerifiedRelease{
-		{Path: "releases/stable/1.4.0.json", Manifest: release.Manifest{Channel: release.ChannelStable, Version: "1.4.0", Sequence: 1, Kind: release.KindSecurity}},
-	}
-	if err := checkCommittedSecurityReleases(initialSec); err != nil {
-		t.Fatalf("initial security release without predecessor failed: %v", err)
-	}
-
-	badVer := []VerifiedRelease{
-		{Path: "releases/stable/bad.json", Manifest: release.Manifest{Channel: release.ChannelStable, Version: "bad", Sequence: 1}},
-	}
-	if err := checkCommittedSecurityReleases(badVer); err == nil {
-		t.Fatal("expected error for invalid semver in checkCommittedSecurityReleases")
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := ""
+			if prev := diffPredecessor(ascending, release.Manifest{Channel: tc.channel, Version: tc.version, Sequence: tc.sequence}); prev != nil {
+				got = prev.Version
+			}
+			if got != tc.want {
+				t.Errorf("diffPredecessor(%s) = %q, want %q", tc.version, got, tc.want)
+			}
+		})
 	}
 }

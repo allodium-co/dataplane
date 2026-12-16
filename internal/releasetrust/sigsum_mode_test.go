@@ -26,7 +26,7 @@ func TestResultReportsTheSigsumModeOfTheRoot(t *testing.T) {
 			repo.embedSigsum = tc.embedded
 			repo.writeRoot(1, now.Add(365*24*time.Hour), repo.rootKeys[:2])
 			repo.pinnedRoot = repo.files["metadata/1.root.json"]
-			repo.publish(unitManifest(release.ChannelStable, "1.0.0", 1, release.KindFeature), true)
+			repo.publish(unitManifest(release.ChannelStable, "1.0.0", 1), true)
 			fallback := repo.sigsum.cfg()
 			res, err := Verify(context.Background(), repo.fsRepo(), Request{
 				PinnedRoot: repo.pinnedRoot,

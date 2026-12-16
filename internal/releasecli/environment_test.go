@@ -169,7 +169,7 @@ func TestEverySigningPathRefusesSoftwareKeysOutsideDevAndStaging(t *testing.T) {
 		{"add release", targetsSpec, func(f *stagingFixture, s Signer) error {
 			_, err := AddRelease(context.Background(), AddReleaseOptions{
 				RepoDir:      f.repoDir,
-				RawManifest:  sampleManifestBytes(t, "1.4.1", 11, release.KindFeature, strings.Repeat("2", 64)),
+				RawManifest:  sampleManifestBytes(t, "1.4.1", 11, strings.Repeat("2", 64)),
 				SigsumSubmit: f.sigsumLog, SigsumSigner: f.sigsumLog.submitSigner,
 				Signers: []Signer{s}, Now: f.now,
 			})
@@ -218,7 +218,7 @@ func writeUnsignedTargetsAndSnapshot(t *testing.T, f *stagingFixture) {
 	t.Helper()
 	if _, err := AddRelease(context.Background(), AddReleaseOptions{
 		RepoDir:      f.repoDir,
-		RawManifest:  sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, strings.Repeat("1", 64)),
+		RawManifest:  sampleManifestBytes(t, "1.4.0", 10, strings.Repeat("1", 64)),
 		SigsumSubmit: f.sigsumLog,
 		SigsumSigner: f.sigsumLog.submitSigner,
 		Now:          f.now,

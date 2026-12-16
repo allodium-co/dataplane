@@ -145,7 +145,7 @@ func newVerifiedFeed(t *testing.T) *verifiedFeed {
 }
 
 func (f *verifiedFeed) offer(version string, sequence int64, image string) release.Digest {
-	target := f.publish(twoMinorTestManifest(version, sequence, release.KindFeature, 1, image), true, f.targetKeys[:2])
+	target := f.publish(twoMinorTestManifest(version, sequence, 1, image), true, f.targetKeys[:2])
 	return target.Digest()
 }
 
@@ -231,6 +231,28 @@ func TestRevocationIsAppliedWhileTheOnlyCandidateIsHeld(t *testing.T) {
 	f.wantListed("older one revoked", newer)
 }
 
+func TestOnlyPromotedCandidatesAreListed(t *testing.T) {
+	t.Parallel()
+	f := newVerifiedFeed(t)
+	approved := f.offer("1.5.0", 8, "a")
+	f.offer("1.5.1", 9, "b")
+	patch := f.offer("1.4.2", 10, "c")
+	immediately := time.Duration(0)
+	approvals := stubApprovalReader{}
+	patchAuto := func(cfg *Config) {
+		cfg.UpdatePolicy, cfg.PolicyGate = UpdatePolicyPatchAuto, nil
+		cfg.Soak, cfg.MinorSoak, cfg.Approvals = &immediately, &immediately, approvals
+	}
+	f.poll(patchAuto)
+	f.wantListed("no approval", patch)
+
+	approvals.items = []ReleaseApproval{{Spec: ReleaseApprovalSpec{
+		Version: "1.5.0", Digest: string(approved), PinnedRootFingerprint: pinnedRootFingerprint(f.pinnedRoot),
+	}}}
+	f.poll(patchAuto)
+	f.wantListed("the older minor approved", patch, approved)
+}
+
 func TestUnverifiedRevocationListChangesNothing(t *testing.T) {
 	t.Parallel()
 	f := newVerifiedFeed(t)
@@ -261,7 +283,7 @@ func TestReleaseIsNotPromotedBeforeItsImagesAreListed(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	feed.publish(twoMinorTestManifest("1.5.0", 9, release.KindFeature, 1, "a"), true, feed.targetKeys[:2])
+	feed.publish(twoMinorTestManifest("1.5.0", 9, 1, "a"), true, feed.targetKeys[:2])
 	allowList := newMemAllowListStore(ImageAllowListSpec{BaselineVersion: "1.4.2"})
 	releases := newMemReleaseStore()
 	poll := func() error {

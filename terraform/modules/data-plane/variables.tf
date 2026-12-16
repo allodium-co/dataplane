@@ -1208,19 +1208,19 @@ variable "updater_min_sequence" {
 }
 
 variable "update_policy" {
-  description = "Release update policy mode enforced by the verifier policy gate: manual (default; verifies and promotes only release_version, plus operator approval for irreversible migrations), approve (requires an explicit ReleaseApproval and updater_approval_soak unless skipSoak is set), security-auto (promotes same-minor security releases without migrations after updater_security_soak plus ring delay; requires approval for feature releases and migrations), or auto (promotes security releases after updater_security_soak and feature releases after updater_feature_soak plus ring delay; still requires approval for irreversible migrations)."
+  description = "Which verified releases the verifier promotes: manual (default; only release_version, without a soak), approve (every release needs a ReleaseApproval), patch-auto (a patch of the installed version, such as 1.2.5 to 1.2.6, promotes itself after updater_soak; any other release needs a ReleaseApproval), or auto (a patch after updater_soak, any other release after updater_minor_soak plus the ring delay). Under every policy, a release with an irreversible or contract migration that the install does not have yet needs a ReleaseApproval. A release that needs approval also waits updater_soak plus the ring delay, unless the approval sets skipSoak; a patch ignores the ring delay. A lower version than the installed one is never promoted. A first install takes only release_version, under every policy and without a soak; only approve also makes it wait for a ReleaseApproval."
   type        = string
   default     = "manual"
   nullable    = false
 
   validation {
-    condition     = contains(["manual", "approve", "security-auto", "auto"], var.update_policy)
-    error_message = "update_policy must be one of manual, approve, security-auto, or auto."
+    condition     = contains(["manual", "approve", "patch-auto", "auto"], var.update_policy)
+    error_message = "update_policy must be one of manual, approve, patch-auto, or auto."
   }
 }
 
 variable "release_version" {
-  description = "Explicit release semver version to verify and promote when update_policy is \"manual\" (e.g. \"1.2.3\" or \"1.2.3-rc.1\"). Empty (the default) leaves manual mode in verify-only observation without promoting candidates to the image allow-list."
+  description = "Explicit release semver version to verify and promote when update_policy is \"manual\", and for a first install under every policy (e.g. \"1.2.3\" or \"1.2.3-rc.1\"). It cannot be lower than the installed version. Empty (the default) leaves manual mode and a first install in verify-only observation without promoting candidates to the image allow-list."
   type        = string
   default     = ""
   nullable    = false
@@ -1243,39 +1243,27 @@ variable "updater_ring" {
   }
 }
 
-variable "updater_security_soak" {
-  description = "Soak duration before promoting verified same-minor security releases in security-auto or auto mode, as a non-negative Go duration (e.g. \"72h\", \"0s\")."
+variable "updater_soak" {
+  description = "How long a verified release waits before it is promoted, when it is a patch of the installed version or needs approval. A ReleaseApproval with skipSoak set ends the wait. Not applied in manual mode or to a first install. A non-negative Go duration (e.g. \"72h\", \"0s\")."
   type        = string
   default     = "72h"
   nullable    = false
 
   validation {
-    condition     = can(regex("^([0-9]+(h|m|s))+$", var.updater_security_soak))
-    error_message = "updater_security_soak must be a non-negative Go duration such as \"72h\", \"30m\", or \"0s\"."
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.updater_soak))
+    error_message = "updater_soak must be a non-negative Go duration such as \"72h\", \"30m\", or \"0s\"."
   }
 }
 
-variable "updater_feature_soak" {
-  description = "Soak duration before promoting verified feature releases in auto mode, as a non-negative Go duration (e.g. \"168h\", \"0s\")."
+variable "updater_minor_soak" {
+  description = "How long any other verified release waits before it is promoted: a release that is not a patch and needs no approval, which only auto mode has. The ring delay comes on top. A non-negative Go duration (e.g. \"168h\", \"0s\")."
   type        = string
   default     = "168h"
   nullable    = false
 
   validation {
-    condition     = can(regex("^([0-9]+(h|m|s))+$", var.updater_feature_soak))
-    error_message = "updater_feature_soak must be a non-negative Go duration such as \"168h\" or \"0s\"."
-  }
-}
-
-variable "updater_approval_soak" {
-  description = "Soak duration before promoting operator-approved releases (unless the ReleaseApproval sets skipSoak), as a non-negative Go duration (e.g. \"72h\", \"0s\")."
-  type        = string
-  default     = "72h"
-  nullable    = false
-
-  validation {
-    condition     = can(regex("^([0-9]+(h|m|s))+$", var.updater_approval_soak))
-    error_message = "updater_approval_soak must be a non-negative Go duration such as \"72h\" or \"0s\"."
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.updater_minor_soak))
+    error_message = "updater_minor_soak must be a non-negative Go duration such as \"168h\" or \"0s\"."
   }
 }
 

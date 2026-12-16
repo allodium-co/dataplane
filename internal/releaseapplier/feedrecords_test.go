@@ -328,14 +328,14 @@ func TestTrustRecordMustBeWhole(t *testing.T) {
 func TestResetIsAnnouncedOnceAndNeverLowersAFloor(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
-	h.publish("1.1.0", 5)
-	before := h.wantApplied("1.1.0")
+	h.publish("1.0.0", 5)
+	before := h.wantApplied("1.0.0")
 	h.feed = newSignedFeed(t, h.clock.Now(), releasetrust.LogProofRequired)
 	h.cfg.PinnedRoot = h.feed.pinnedRoot
 	h.cfg.ResetFloorForRoot = string(release.DigestBytes(h.feed.pinnedRoot))
 	h.restart()
-	h.api.drop(releasePath("1.1.0"))
-	digest := h.publish("1.0.0", 1)
+	h.api.drop(releasePath("1.0.0"))
+	digest := h.publish("1.1.0", 1)
 	h.feed.writeHold(release.Digest(digest))
 	for range 2 {
 		if status := h.wantBlocked(string(releasetrust.ReasonHeld)); strings.Contains(status.Message, ResetFloorVariable) {
@@ -390,15 +390,15 @@ func TestResetWorksWithoutItsEvent(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newHarness(t)
-			h.publish("1.1.0", 5)
-			h.wantApplied("1.1.0")
+			h.publish("1.0.0", 5)
+			h.wantApplied("1.0.0")
 			h.feed = newSignedFeed(t, h.clock.Now(), releasetrust.LogProofRequired)
 			h.cfg.PinnedRoot = h.feed.pinnedRoot
 			h.cfg.ResetFloorForRoot = string(release.DigestBytes(h.feed.pinnedRoot))
 			h.restart()
 			hide(h)
-			h.publish("1.0.0", 1)
-			if status := h.wantApplied("1.0.0"); !strings.Contains(status.Message, "not needed") {
+			h.publish("1.1.0", 1)
+			if status := h.wantApplied("1.1.0"); !strings.Contains(status.Message, "not needed") {
 				t.Errorf("message = %q, want the spent setting named", status.Message)
 			}
 		})

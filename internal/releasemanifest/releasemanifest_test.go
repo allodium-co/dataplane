@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -15,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"go.yaml.in/yaml/v3"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chartutil"
@@ -141,12 +143,11 @@ func testInputs(dir string) Inputs {
 	return Inputs{ChartsDir: dir, Version: testVersion, FirstPartyRegistry: DefaultFirstPartyRegistry}
 }
 
-func testOptions(dir string, kind release.Kind) GenerateOptions {
+func testOptions(dir string) GenerateOptions {
 	return GenerateOptions{
 		Inputs:   testInputs(dir),
 		Sequence: 42,
 		Channel:  release.ChannelStable,
-		Kind:     kind,
 		Source: release.Source{
 			Repo:   "allodium-co/dataplane",
 			Tag:    "v" + testVersion,
@@ -157,7 +158,7 @@ func testOptions(dir string, kind release.Kind) GenerateOptions {
 
 func generateRaw(t *testing.T, dir string) []byte {
 	t.Helper()
-	return generateRawFrom(t, testOptions(dir, release.KindFeature))
+	return generateRawFrom(t, testOptions(dir))
 }
 
 func generateRawFrom(t *testing.T, opts GenerateOptions) []byte {
@@ -207,8 +208,12 @@ func TestGenerateListsEveryRenderedImageAndPasses(t *testing.T) {
 	if len(m.Steps) != 4 || len(m.Migrations) != 1 {
 		t.Errorf("steps=%d migrations=%d, want 4 and 1", len(m.Steps), len(m.Migrations))
 	}
-	if m.Rollout.RingDelayHours[release.RingLate] != 168 {
-		t.Errorf("late ring delay = %d, want 168", m.Rollout.RingDelayHours[release.RingLate])
+	wantDelays := map[release.Ring]int{release.RingEarly: 0, release.RingStandard: 0, release.RingLate: 168}
+	if !maps.Equal(m.Rollout.RingDelayHours, wantDelays) {
+		t.Errorf("ring delays = %v, want %v", m.Rollout.RingDelayHours, wantDelays)
+	}
+	if m.Kind != "" || m.Requires.Updater != releasetrust.UpdaterVersion {
+		t.Errorf("kind = %q requires.updater = %d, want no kind and updater %d", m.Kind, m.Requires.Updater, releasetrust.UpdaterVersion)
 	}
 	if err := Check(raw, CheckOptions{Inputs: testInputs(dir)}); err != nil {
 		t.Fatalf("Check: %v", err)
@@ -225,7 +230,7 @@ func mustRead(t *testing.T, path string) []byte {
 }
 
 func TestGenerateThirdPartyUpstreamIsTheRenderedRef(t *testing.T) {
-	m, err := Generate(testOptions(writeCharts(t, defaultSpecs()), release.KindFeature))
+	m, err := Generate(testOptions(writeCharts(t, defaultSpecs())))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +263,6 @@ func TestGenerateRefuses(t *testing.T) {
 	tests := []struct {
 		name   string
 		mutate func(map[string]chartSpec)
-		kind   release.Kind
 		want   string
 	}{
 		{
@@ -287,22 +291,12 @@ func TestGenerateRefuses(t *testing.T) {
 			},
 			want: "rendered with two digests",
 		},
-		{
-			name:   "security release with a job step",
-			mutate: func(map[string]chartSpec) {},
-			kind:   release.KindSecurity,
-			want:   "must not declare",
-		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			specs := defaultSpecs()
 			tc.mutate(specs)
-			opts := testOptions(writeCharts(t, specs), release.KindFeature)
-			if tc.kind != "" {
-				opts.Kind = tc.kind
-			}
-			_, err := Generate(opts)
+			_, err := Generate(testOptions(writeCharts(t, specs)))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Generate err = %v, want it to contain %q", err, tc.want)
 			}
@@ -311,7 +305,7 @@ func TestGenerateRefuses(t *testing.T) {
 }
 
 func TestGenerateRefusesMissingArchiveAndPlan(t *testing.T) {
-	if _, err := Generate(testOptions(t.TempDir(), release.KindFeature)); err == nil {
+	if _, err := Generate(testOptions(t.TempDir())); err == nil {
 		t.Error("Generate with no archives succeeded")
 	}
 	dir := writeCharts(t, defaultSpecs())
@@ -319,23 +313,8 @@ func TestGenerateRefusesMissingArchiveAndPlan(t *testing.T) {
 	if err := os.WriteFile(bad, []byte("not a tarball"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Generate(testOptions(dir, release.KindFeature)); err == nil {
+	if _, err := Generate(testOptions(dir)); err == nil {
 		t.Error("Generate with a corrupt archive succeeded")
-	}
-}
-
-func TestGenerateSecurityReleaseHasZeroRingDelays(t *testing.T) {
-	specs := defaultSpecs()
-	specs["issuer"] = chartSpec{values: specs["issuer"].values, plan: plan("issuer", 0, applyStep("issuer-apply", "issuer"))}
-	specs["compute"] = chartSpec{values: specs["compute"].values, plan: plan("compute", 0, applyStep("compute-apply", "compute"))}
-	m, err := Generate(testOptions(writeCharts(t, specs), release.KindSecurity))
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
-	for ring, hours := range m.Rollout.RingDelayHours {
-		if hours != 0 {
-			t.Errorf("ring %s delay = %d, want 0 on a security release", ring, hours)
-		}
 	}
 }
 
@@ -404,7 +383,7 @@ func TestCheckRefuses(t *testing.T) {
 			wantErr: ErrImageDigestConflict,
 		},
 		{
-			name:    "feature release with security ring delays",
+			name:    "late ring without its delay",
 			edit:    func(m *release.Manifest) { m.Rollout.RingDelayHours[release.RingLate] = 0 },
 			wantErr: ErrRingDelays,
 		},
@@ -449,7 +428,7 @@ func TestCheckRefuses(t *testing.T) {
 func checkPolarisRelease(t *testing.T, version string, previous int, changed []string) error {
 	t.Helper()
 	dir := writeChartsAt(t, version, defaultSpecs())
-	opts := testOptions(dir, release.KindFeature)
+	opts := testOptions(dir)
 	opts.Version = version
 	return Check(generateRawFrom(t, opts), CheckOptions{Inputs: opts.Inputs, PreviousPolarisSchema: previous, ChangedPaths: changed})
 }

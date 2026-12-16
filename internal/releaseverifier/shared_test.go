@@ -15,38 +15,6 @@ import (
 	"github.com/allodium-co/contract/release"
 )
 
-func TestReleaseNeedsApproval(t *testing.T) {
-	t.Parallel()
-	migration := func(class release.MigrationClass) release.Manifest {
-		return release.Manifest{Migrations: []release.Migration{{ID: "0001-a", Class: class}}}
-	}
-	cases := []struct {
-		policy       UpdatePolicy
-		plain        bool
-		irreversible bool
-	}{
-		{UpdatePolicyManual, false, true},
-		{UpdatePolicyApprove, true, true},
-		{UpdatePolicySecurityAuto, false, true},
-		{UpdatePolicyAuto, false, true},
-		{"unknown", true, true},
-	}
-	installed := &InstalledRelease{Version: "1.0.0", Sequence: 1}
-	for _, tc := range cases {
-		t.Run(string(tc.policy), func(t *testing.T) {
-			t.Parallel()
-			for _, current := range []*InstalledRelease{nil, installed} {
-				if got := ReleaseNeedsApproval(tc.policy, current, migration(release.MigrationExpand)); got != tc.plain {
-					t.Errorf("reversible = %t, want %t", got, tc.plain)
-				}
-				if got := ReleaseNeedsApproval(tc.policy, current, migration(release.MigrationIrreversible)); got != tc.irreversible {
-					t.Errorf("irreversible = %t, want %t", got, tc.irreversible)
-				}
-			}
-		})
-	}
-}
-
 func TestEvaluateRequirements(t *testing.T) {
 	t.Parallel()
 	running := Config{RunningUpdater: 1, CurrentConfigSchema: 1, CurrentSequence: 5}

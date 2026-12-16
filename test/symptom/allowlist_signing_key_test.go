@@ -33,7 +33,7 @@ func TestPromotedReleaseNeverTrustsValkeyWithTheIssuerSigningKey(t *testing.T) {
 	repo.files["charts/allodium-dataplane-issuer-1.2.0.tgz"] = issuerRaw
 	repo.files["charts/allodium-dataplane-compute-1.2.0.tgz"] = computeRaw
 
-	manifest := sampleManifest("1.2.0", 10, release.KindFeature, 1)
+	manifest := sampleManifest("1.2.0", 10, 1)
 	manifest.Disruption = release.DisruptionNone
 	manifest.Components = []release.Component{
 		{

@@ -21,10 +21,6 @@
 #   SOURCE_COMMIT         the commit it points at (default HEAD)
 #   SOURCE_REPO           owner/name (default $GITHUB_REPOSITORY, else allodium-co/dataplane)
 #   CHANNEL               default stable, or beta for a prerelease version
-#   KIND                  feature or security. Default: the Release-Kind trailer
-#                         of the annotated SOURCE_TAG, else feature. Tag a
-#                         security release with:
-#                           git tag -a v1.2.3 -m "<summary>" -m "Release-Kind: security"
 #   SEQUENCE              default the tagger date of SOURCE_TAG in Unix seconds,
 #                         else the commit date of SOURCE_COMMIT, so a later
 #                         release always has a higher sequence
@@ -74,11 +70,6 @@ if [ -z "${CHANNEL:-}" ]; then
 fi
 
 tag_ref="refs/tags/$SOURCE_TAG"
-if [ -z "${KIND:-}" ]; then
-  KIND="$(git for-each-ref --format='%(contents:trailers:key=Release-Kind,valueonly)' "$tag_ref" 2>/dev/null | tr -d '[:space:]')"
-  KIND="${KIND:-feature}"
-fi
-
 if [ -z "${SEQUENCE:-}" ]; then
   SEQUENCE=""
   if git rev-parse -q --verify "$tag_ref" >/dev/null; then
@@ -141,7 +132,7 @@ for f in deployments/common/*/ci/*-values.yaml; do
   values+=(--values "${umbrella#allodium-dataplane-}=$f")
 done
 
-echo "==> release manifest $VERSION: tag=$SOURCE_TAG commit=$SOURCE_COMMIT channel=$CHANNEL kind=$KIND sequence=$SEQUENCE previous=$PREVIOUS_TAG (polaris schema $previous_polaris)"
+echo "==> release manifest $VERSION: tag=$SOURCE_TAG commit=$SOURCE_COMMIT channel=$CHANNEL sequence=$SEQUENCE previous=$PREVIOUS_TAG (polaris schema $previous_polaris)"
 
 mkdir -p "$OUT_DIR/charts"
 manifest="$OUT_DIR/release-manifest.json"
@@ -150,7 +141,6 @@ go run ./cmd/release-manifest generate \
   --version "$VERSION" \
   --sequence "$SEQUENCE" \
   --channel "$CHANNEL" \
-  --kind "$KIND" \
   --source-repo "$SOURCE_REPO" \
   --source-tag "$SOURCE_TAG" \
   --source-commit "$SOURCE_COMMIT" \

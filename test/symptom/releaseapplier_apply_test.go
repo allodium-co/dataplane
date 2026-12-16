@@ -110,7 +110,7 @@ func TestApplierRefusesAReleaseBelowItsFloor(t *testing.T) {
 	for name, hideNewer := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			h := newApplierHarness(t)
+			h := newApplierHarness(t, func(cfg *releaseapplier.Config) { cfg.ReleaseVersion = "1.0.1" })
 			old := h.publish("1.0.0", 1)
 			h.offer("1.0.1", 2)
 			h.wantApplied("1.0.1")
@@ -118,6 +118,12 @@ func TestApplierRefusesAReleaseBelowItsFloor(t *testing.T) {
 			hideNewer(h)
 			h.forgePromotion("1.0.0", 1, old)
 			h.forgeAllowList(appDigest)
+			h.wantApplied("1.0.1")
+			h.wantPlatform(before)
+			h.restart(func(cfg *releaseapplier.Config) {
+				cfg.Policy = releaseverifier.UpdatePolicyManual
+				cfg.ReleaseVersion = "1.0.0"
+			})
 			if status := h.wantRefused(string(releasetrust.ReasonRollback)); status.Target.Version != "1.0.0" || status.Applied.Version != "1.0.1" {
 				t.Errorf("target = %+v applied = %+v", status.Target, status.Applied)
 			}
@@ -129,25 +135,48 @@ func TestApplierRefusesAReleaseBelowItsFloor(t *testing.T) {
 func TestApplierNeedsAMatchingApproval(t *testing.T) {
 	t.Parallel()
 	cases := map[string]struct {
-		policy releaseverifier.UpdatePolicy
-		change func(*testRelease)
+		policy  releaseverifier.UpdatePolicy
+		version string
+		change  func(*testRelease)
 	}{
-		"approve mode":                {releaseverifier.UpdatePolicyApprove, func(*testRelease) {}},
-		"irreversible migration auto": {releaseverifier.UpdatePolicyAuto, irreversibleMigration},
+		"a patch in approve mode":           {releaseverifier.UpdatePolicyApprove, "1.0.1", func(*testRelease) {}},
+		"a minor under patch-auto":          {releaseverifier.UpdatePolicyPatchAuto, "1.1.0", func(*testRelease) {}},
+		"a new irreversible one under auto": {releaseverifier.UpdatePolicyAuto, "1.0.1", irreversibleMigration},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			h := newApplierHarness(t, func(cfg *releaseapplier.Config) { cfg.Policy = tc.policy })
-			digest := h.offer("1.0.0", 1, tc.change)
-			h.wantRefused(releaseapplier.ReasonApprovalMissing)
-			h.approve("1.0.0", release.DigestBytes([]byte("another release")), "")
-			h.wantRefused(releaseapplier.ReasonApprovalMissing)
-			h.wantEmptyPlatform()
-			h.approve("1.0.0", digest, "")
+			h := newApplierHarness(t)
+			h.offer("1.0.0", 1)
 			h.wantApplied("1.0.0")
+			before := h.platform()
+			h.restart(func(cfg *releaseapplier.Config) { cfg.Policy = tc.policy })
+			digest := h.offer(tc.version, 2, tc.change)
+			h.wantRefused(releaseapplier.ReasonApprovalMissing)
+			h.approve("another-release", release.DigestBytes([]byte("another release")), "")
+			h.wantRefused(releaseapplier.ReasonApprovalMissing)
+			h.wantPlatform(before)
+			h.approve(tc.version, digest, "")
+			h.wantApplied(tc.version)
 		})
 	}
+}
+
+func TestApplierInstallsAFreshPlatformOnlyOnceApprovedInApproveMode(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t, func(cfg *releaseapplier.Config) { cfg.Policy = releaseverifier.UpdatePolicyApprove })
+	digest := h.offer("1.0.0", 1)
+	h.wantRefused(releaseapplier.ReasonApprovalMissing)
+	h.wantEmptyPlatform()
+	h.approve("1.0.0", digest, "")
+	h.wantApplied("1.0.0")
+}
+
+func TestApplierInstallsAFreshPlatformWithMigrationsWithoutApproval(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.offer("1.0.0", 1, irreversibleMigration)
+	h.wantApplied("1.0.0")
 }
 
 func TestApplierNeedsTheCustomersCosignature(t *testing.T) {

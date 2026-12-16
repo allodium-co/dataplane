@@ -12,9 +12,10 @@ import (
 )
 
 type verifiedRelease struct {
-	manifest   release.Manifest
-	digest     string
-	activeRoot string
+	manifest          release.Manifest
+	digest            string
+	activeRoot        string
+	installedManifest *release.Manifest
 }
 
 func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
@@ -29,15 +30,16 @@ func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
 		return verifiedRelease{}, err
 	}
 	if refusal != nil {
-		return verifiedRelease{}, s.trustRefusal(refusal)
+		return verifiedRelease{}, s.trustRefusal(w, refusal)
 	}
 	if err := checkActiveRootRecords(recordsBefore, s.pinned, res.Versions); err != nil {
 		return verifiedRelease{}, err
 	}
 	verified := verifiedRelease{
-		manifest:   res.Manifest,
-		digest:     string(res.Digest),
-		activeRoot: string(res.Versions.RootDigest),
+		manifest:          res.Manifest,
+		digest:            string(res.Digest),
+		activeRoot:        string(res.Versions.RootDigest),
+		installedManifest: res.InstalledManifest,
 	}
 	return verified, s.checkVerified(w, verified, res.SigsumMode)
 }
@@ -71,28 +73,41 @@ func (s *session) trustRequest(targetPath string) releasetrust.Request {
 		State:       s.trusted,
 		Now:         s.cfg.Now,
 	}
+	status := s.state.Status
 	history := s.history()
-	req.Floor = versionsKnownTo(s.state.Status.FeedRecords, s.pinned)
+	req.Floor = versionsKnownTo(status.FeedRecords, s.pinned)
 	req.Carried = history.carried
 	req.State.LastSeenSequence = history.floor.Sequence
 	req.State.LastSeenDigest = release.Digest(history.floor.Digest)
+	if status.Applied != nil {
+		req.RunningVersion = status.Applied.Version
+		req.RunningDigest = release.Digest(status.Applied.Digest)
+	}
 	if history.applied != nil {
-		req.RunningVersion = history.applied.Version
 		req.RunningSequence = history.applied.Sequence
+	}
+	if req.RunningSequence < history.floor.Sequence {
+		req.MinSequence = max(req.MinSequence, history.floor.Sequence)
 	}
 	return req
 }
 
-func (s *session) trustRefusal(err error) error {
+func (s *session) trustRefusal(w work, err error) error {
 	reason, ok := releasetrust.ReasonOf(err)
 	if !ok {
 		return blocked(ReasonVerificationFailed, "%v", err)
 	}
 	refusal := &blockedError{reason: string(reason), message: err.Error()}
-	if reason == releasetrust.ReasonRollback || errors.Is(err, release.ErrRevocationReplay) {
+	liftedByReset := reason == releasetrust.ReasonRollback || errors.Is(err, release.ErrRevocationReplay)
+	if liftedByReset && !s.isBelowAppliedVersion(w) {
 		refusal.hint = s.foreignRootHint()
 	}
 	return refusal
+}
+
+func (s *session) isBelowAppliedVersion(w work) bool {
+	applied := s.state.Status.Applied
+	return applied != nil && compareVersions(w.version, applied.Version) < 0
 }
 
 func (s *session) checkVerified(w work, verified verifiedRelease, mode releasetrust.LogProofMode) error {
@@ -113,7 +128,7 @@ func (s *session) checkApproval(ctx context.Context, w work, verified verifiedRe
 	if w.trigger != TriggerRelease {
 		return nil
 	}
-	needsApproval := releaseverifier.ReleaseNeedsApproval(s.cfg.Policy, s.installedRelease(), verified.manifest)
+	needsApproval := releaseverifier.ReleaseNeedsApproval(s.cfg.Policy, s.currentInstall(verified.installedManifest), verified.manifest)
 	needsCosignature := len(s.cfg.CosignPublicKeys) > 0
 	if !needsApproval && !needsCosignature {
 		return nil
@@ -148,21 +163,21 @@ func (s *session) requireCosignature(approvals []releaseverifier.ReleaseApproval
 	return nil
 }
 
-func (s *session) installedRelease() *releaseverifier.InstalledRelease {
+func (s *session) currentInstall(manifest *release.Manifest) releaseverifier.Install {
 	applied := s.state.Status.Applied
 	if applied == nil {
-		return nil
+		return releaseverifier.FreshInstall()
 	}
-	return &releaseverifier.InstalledRelease{
+	return releaseverifier.KnownInstall(releaseverifier.InstalledRelease{
 		Version:  applied.Version,
 		Sequence: applied.Sequence,
 		Digest:   release.Digest(applied.Digest),
-	}
+	}, manifest)
 }
 
 func (s *session) checkRequirements(manifest release.Manifest) error {
 	running := releaseverifier.Config{
-		RunningUpdater:      release.CurrentSchemaVersion,
+		RunningUpdater:      releasetrust.UpdaterVersion,
 		CurrentConfigSchema: s.facts.Config.SchemaVersion,
 		CurrentKubeVersion:  s.cfg.Render.KubeVersion,
 	}

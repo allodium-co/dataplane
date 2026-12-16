@@ -24,7 +24,7 @@ func newVersionedFeed(t *testing.T) *versionedFeed {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	repo := newUnitRepo(t, now)
 	for range 3 {
-		repo.publish(unitManifest(release.ChannelStable, "1.4.0", 10, release.KindFeature), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.0", 10), true)
 	}
 	return &versionedFeed{unitRepo: repo, req: Request{
 		PinnedRoot: repo.pinnedRoot,
@@ -158,7 +158,7 @@ func TestRefusalKeepsWhatWasAcceptedBeforeIt(t *testing.T) {
 			req.TargetPath = "releases/stable/9.9.9.json"
 		}, ReasonNoRelease, everything},
 		"held": {func(f *versionedFeed, req *Request) {
-			digest := f.publish(unitManifest(release.ChannelStable, "1.4.1", 11, release.KindFeature), true).Digest()
+			digest := f.publish(unitManifest(release.ChannelStable, "1.4.1", 11), true).Digest()
 			raw, err := SignHold(Hold{
 				Schema:   release.CurrentSchemaVersion,
 				Digest:   digest,
@@ -202,6 +202,39 @@ func TestRefusalKeepsWhatWasAcceptedBeforeIt(t *testing.T) {
 				t.Errorf("result after %v:\nversions %+v\nwant     %+v\nstate equal: %v", err, res.Versions, want.Versions, reflect.DeepEqual(res.State, want.State))
 			}
 		})
+	}
+}
+
+type repoWithout struct {
+	Repository
+	suffix string
+}
+
+func (r repoWithout) Fetch(ctx context.Context, path string, limit int64) ([]byte, error) {
+	if strings.HasSuffix(path, r.suffix) {
+		return nil, errRepositoryFetch
+	}
+	return r.Repository.Fetch(ctx, path, limit)
+}
+
+func TestUnreachableInstalledManifestKeepsWhatWasAccepted(t *testing.T) {
+	t.Parallel()
+	f := newVersionedFeed(t)
+	prev := f.accept(f.req)
+	list := f.revocationList(2)
+	f.writeRevocations(list, f.rootKeys[:2])
+	f.publish(unitManifest(release.ChannelStable, "1.4.1", 11), true)
+	req := f.req
+	req.State, req.Floor = prev.State, prev.Versions
+	req.RunningVersion, req.RunningSequence = "1.4.0", 10
+
+	res, err := Verify(context.Background(), repoWithout{Repository: f.fsRepo(), suffix: ".1.4.0.json"}, req)
+	if reason, _ := ReasonOf(err); reason != ReasonRepositoryUnavailable {
+		t.Fatalf("Verify = %v, want %s", err, ReasonRepositoryUnavailable)
+	}
+	want := acceptedRoles{root: true, timestamp: true, snapshot: true, targets: true, revocations: true}.expected(f, prev, &list)
+	if !reflect.DeepEqual(res, want) {
+		t.Errorf("result = %+v, want %+v", res, want)
 	}
 }
 

@@ -85,7 +85,7 @@ func TestApplierLetsTimestampVersionsStartOverOnlyUnderNewKeys(t *testing.T) {
 		for _, newKey := range []bool{true, false} {
 			t.Run("restarted "+strconv.FormatBool(restarted)+" new key "+strconv.FormatBool(newKey), func(t *testing.T) {
 				t.Parallel()
-				h := newApplierHarness(t)
+				h := newApplierHarness(t, installing("1.0.1"))
 				h.publish("1.0.0", 1)
 				h.offer("1.0.1", 2)
 				h.wantApplied("1.0.1")
@@ -140,13 +140,13 @@ func TestApplierKeepsItsFloorWhenThePinMoves(t *testing.T) {
 	t.Parallel()
 	t.Run("older release", func(t *testing.T) {
 		t.Parallel()
-		h := newApplierHarness(t)
-		old := h.publish("1.0.0", 1)
+		h := newApplierHarness(t, installing("1.1.0"))
 		h.offer("1.1.0", 2)
 		h.wantApplied("1.1.0")
+		old := h.publish("1.1.5", 1)
 		before := h.platform()
 		h.changeFeed(func(repo *testReleaseRepo) { h.pin(repo.rotateRoot()) })
-		h.offerOnlyOlder("1.0.0", 1, old, "1.1.0")
+		h.offerOnlyOlder("1.1.5", 1, old, "1.1.0")
 		if status := h.wantRefused(string(releasetrust.ReasonRollback)); !strings.HasSuffix(status.Message, h.resetSetting()) {
 			t.Errorf("message = %q, want it to end with %s", status.Message, h.resetSetting())
 		}
@@ -157,7 +157,7 @@ func TestApplierKeepsItsFloorWhenThePinMoves(t *testing.T) {
 	})
 	t.Run("older revocation list", func(t *testing.T) {
 		t.Parallel()
-		h := newApplierHarness(t)
+		h := newApplierHarness(t, installing("1.1.0"))
 		h.offer("1.1.0", 2)
 		older := h.repo.revocations
 		h.changeFeed(func(repo *testReleaseRepo) { repo.revoke() })
@@ -580,13 +580,14 @@ func TestFloorResetHoldsForOneReleaseOnly(t *testing.T) {
 	t.Parallel()
 	h := newDevelopmentHarness(t)
 	h.moveToAnotherRoot()
-	old := h.publish("1.0.1", 1)
 	h.offer("1.1.0", 2)
 	h.resetFloorForPinnedRoot()
 	h.wantApplied("1.1.0")
+	old := h.publish("1.1.5", 1)
+	h.restart(installing("1.1.5"), func(cfg *releaseapplier.Config) { cfg.Policy = releaseverifier.UpdatePolicyManual })
 	before := h.platform()
 
-	h.offerOnlyOlder("1.0.1", 1, old, "1.1.0")
+	h.offerOnlyOlder("1.1.5", 1, old, "1.1.0")
 	h.wantRefused(string(releasetrust.ReasonRollback))
 	h.restart()
 	h.wantRefused(string(releasetrust.ReasonRollback))
