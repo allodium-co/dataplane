@@ -274,6 +274,9 @@ func RotateRoot(opts RootRotateOptions) (RootInitResult, error) {
 	if err != nil {
 		return RootInitResult{}, err
 	}
+	if err := refuseReturningKeysInRoot(opts.RepoDir, next); err != nil {
+		return RootInitResult{}, err
+	}
 	return signAndWriteRoot(opts.RepoDir, next, prev, opts.Signers)
 }
 
@@ -650,6 +653,9 @@ func signRootRole(opts SignRoleOptions) (SignRoleResult, error) {
 		if err != nil {
 			return SignRoleResult{}, err
 		}
+	}
+	if err := refuseReturningKeysInRoot(opts.RepoDir, cur); err != nil {
+		return SignRoleResult{}, err
 	}
 	if err := signRootWith(cur, prev, opts.Signer); err != nil {
 		return SignRoleResult{}, err
