@@ -270,7 +270,8 @@ the pin moves.
   pinned in between (see below).
 - **Moving to an unrelated root**, with its own releases and version numbers,
   is refused with `rollback` or `invalid_revocation_list` when its versions are
-  lower. The status message then ends with the setting that allows it,
+  lower. Unless the release is also older than the applied one, the status
+  message then ends with the setting that allows it,
   `APPLIER_RESET_FLOOR_FOR_ROOT=<fingerprint of the pinned root>`.
 
 What the setting does:
@@ -280,6 +281,8 @@ What the setting does:
   warning event.
 - **It does not lift** what was recorded for the pinned root itself, or for an
   earlier root whose record names the pinned root as its active root.
+- **It never allows a downgrade.** A release with a lower version than the applied
+  one stays refused under every root.
 - **It ends** when the first release is applied under the pinned root. From then
   on the status says the setting is not needed and should be removed. It names
   one root, so it never carries over to the next one.

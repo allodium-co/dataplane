@@ -54,7 +54,7 @@ func (s *session) readFeedWithoutRelease(ctx context.Context) (*blockedError, er
 	res, refusal := releasetrust.Refresh(ctx, s.deps.Repo, s.trustRequest(""))
 	err := s.rememberFeed(ctx, res)
 	if err == nil && refusal != nil {
-		err = s.trustRefusal(refusal)
+		err = s.feedRefusal(refusal)
 	}
 	var problem *blockedError
 	if errors.As(err, &problem) {
@@ -93,13 +93,20 @@ func (s *session) trustRequest(targetPath string) releasetrust.Request {
 }
 
 func (s *session) trustRefusal(w work, err error) error {
+	refusal := s.feedRefusal(err)
+	if s.isBelowAppliedVersion(w) {
+		refusal.hint = ""
+	}
+	return refusal
+}
+
+func (s *session) feedRefusal(err error) *blockedError {
 	reason, ok := releasetrust.ReasonOf(err)
 	if !ok {
-		return blocked(ReasonVerificationFailed, "%v", err)
+		return &blockedError{reason: ReasonVerificationFailed, message: err.Error()}
 	}
 	refusal := &blockedError{reason: string(reason), message: err.Error()}
-	liftedByReset := reason == releasetrust.ReasonRollback || errors.Is(err, release.ErrRevocationReplay)
-	if liftedByReset && !s.isBelowAppliedVersion(w) {
+	if reason == releasetrust.ReasonRollback || errors.Is(err, release.ErrRevocationReplay) {
 		refusal.hint = s.foreignRootHint()
 	}
 	return refusal

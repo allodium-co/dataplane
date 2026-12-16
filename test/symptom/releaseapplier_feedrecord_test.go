@@ -288,6 +288,7 @@ func TestAReleaseRevokedBeforeTheFirstInstallStaysRefusedWhenThePinMoves(t *test
 
 	h.changeFeed(func(repo *testReleaseRepo) { repo.writeRevocations(latest, repo.rootKeys[:2]) })
 	h.wantRefused(string(releasetrust.ReasonRevoked))
+	h.restart(installing("1.0.1"))
 	h.offer("1.0.1", 2)
 	h.wantApplied("1.0.1")
 }
@@ -303,6 +304,7 @@ func TestAnIdleApplierRemembersARevocationTheVerifierSawFirst(t *testing.T) {
 				h.wantApplied("1.0.0")
 			}
 			before := h.platform()
+			h.restart(installing("1.1.0"))
 			digest := h.publish("1.1.0", 2)
 			older := h.repo.revocations
 			h.changeFeed(func(repo *testReleaseRepo) { repo.revoke(digest) })
@@ -436,6 +438,7 @@ func TestAnotherRootBeforeTheFirstInstallNeedsTheReset(t *testing.T) {
 
 	h.serveNewRoot(releasetrust.LogProofRequired)
 	h.pin(h.repo.pinnedRoot)
+	h.restart(installing("1.1.0"))
 	digest := h.offer("1.1.0", 1)
 	h.wantRefusedAcrossRestarts(releasetrust.ReasonInvalidRevocationList)
 
@@ -471,7 +474,7 @@ func TestReturningToTheRootOfTheAppliedReleaseNeedsNoReset(t *testing.T) {
 	})
 	h.pin(h.repo.pinnedRoot)
 	for sequence := int64(2); sequence < 8; sequence++ {
-		h.publish("1.0."+strconv.FormatInt(sequence, 10), sequence)
+		h.publish("0.1."+strconv.FormatInt(sequence, 10), sequence)
 	}
 	h.hold(h.offer("1.1.0", 8))
 	h.wantRefused(string(releasetrust.ReasonHeld))

@@ -242,7 +242,7 @@ func verifyPlan(
 	}
 	installed, err := loadInstalledManifest(ctx, repo, tc, plan, vreq)
 	if err != nil {
-		return tc.refusedResult(), err
+		return tc.withoutCandidates(), err
 	}
 	res := buildResult(verified, refusals, tc, plan.newest)
 	res.InstalledManifest = installed
