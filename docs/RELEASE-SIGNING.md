@@ -213,6 +213,8 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
   A timestamp or snapshot key that a root dropped can never return to that
   role, so use a new key: `root rotate` and `sign root` refuse the old one, and
   a repository whose signed roots brought one back fails `verify` for good.
+  If `sign root` refuses a root that is not published yet, delete its
+  `<n>.root.json` and rotate again from the root before it.
 
 - **Root environment:** mark a root that has no environment yet, or tighten a
   marked one (`dev` to `staging` to `production`), then sign the new root as
