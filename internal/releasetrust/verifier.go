@@ -1,7 +1,6 @@
 package releasetrust
 
 import (
-	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/hex"
@@ -49,7 +48,7 @@ type Request struct {
 	Sigsum          *SigsumConfig
 	State           State
 	Floor           MetadataVersions
-	Carried         MetadataVersions
+	Carried         []MetadataVersions
 	Now             func() time.Time
 }
 
@@ -100,8 +99,12 @@ type validatedRequest struct {
 	sigsum         *SigsumConfig
 	state          State
 	floor          MetadataVersions
-	carried        MetadataVersions
+	carried        []MetadataVersions
 	now            time.Time
+}
+
+func (r validatedRequest) recorded() []MetadataVersions {
+	return append([]MetadataVersions{r.floor}, r.carried...)
 }
 
 type candidateSlot int
@@ -143,7 +146,7 @@ type trustContext struct {
 	holds       HoldsIndex
 }
 
-func (tc trustContext) refusedResult() Result {
+func (tc trustContext) withoutCandidates() Result {
 	return Result{Revocations: tc.revocations, State: tc.state, Versions: tc.versions}
 }
 
@@ -154,13 +157,22 @@ func Verify(ctx context.Context, repo Repository, req Request) (Result, error) {
 	}
 	tc, err := refreshTrustContext(ctx, repo, vreq)
 	if err != nil {
-		return tc.refusedResult(), err
+		return tc.withoutCandidates(), err
 	}
 	plan, err := selectTargets(tc.targets, vreq, tc.revocations)
 	if err != nil {
-		return tc.refusedResult(), err
+		return tc.withoutCandidates(), err
 	}
 	return verifyPlan(ctx, repo, tc, plan, vreq)
+}
+
+func Refresh(ctx context.Context, repo Repository, req Request) (Result, error) {
+	vreq, err := validateRequest(repo, req)
+	if err != nil {
+		return Result{State: req.State, Versions: req.Floor}, err
+	}
+	tc, err := refreshTrustContext(ctx, repo, vreq)
+	return tc.withoutCandidates(), err
 }
 
 func refreshTrustContext(ctx context.Context, repo Repository, vreq validatedRequest) (trustContext, error) {
@@ -199,7 +211,7 @@ func refreshMetadata(ctx context.Context, repo Repository, vreq validatedRequest
 		tc.state = store.stateAfter(vreq.state)
 		return tc, classifyTUFError(trusted, rf.getLastRole(), refreshErr)
 	}
-	if err := cmp.Or(served.checkMetadata(vreq.floor), served.checkMetadata(vreq.carried)); err != nil {
+	if err := served.checkMetadataAgainst(vreq.recorded()); err != nil {
 		return tc, err
 	}
 	tc.state = store.stateAfter(vreq.state)
@@ -226,11 +238,11 @@ func verifyPlan(
 ) (Result, error) {
 	verified, refusals, err := verifySelectedCandidates(ctx, repo, tc, plan, vreq)
 	if err != nil {
-		return tc.refusedResult(), err
+		return tc.withoutCandidates(), err
 	}
 	installed, err := loadInstalledManifest(ctx, repo, tc, plan, vreq)
 	if err != nil {
-		return tc.refusedResult(), err
+		return tc.withoutCandidates(), err
 	}
 	res := buildResult(verified, refusals, tc, plan.newest)
 	res.InstalledManifest = installed

@@ -29,7 +29,7 @@ func loadRevocationList(ctx context.Context, repo Repository, tc trustContext, v
 	if err := list.CheckFresh(vreq.now); err != nil {
 		return release.RevocationList{}, refuse(ReasonStale, "revocation list is expired", err)
 	}
-	if err := checkRevocationsVersion(list, max(vreq.floor.Revocations, vreq.carried.Revocations)); err != nil {
+	if err := checkRevocationsVersion(list, highestRevocations(vreq.recorded())); err != nil {
 		return release.RevocationList{}, err
 	}
 	if err := checkRevocationsUpdate(list, vreq.state.RevocationList); err != nil {

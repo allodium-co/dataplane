@@ -31,6 +31,9 @@ func TestWritesReturnStatusAndBody(t *testing.T) {
 		{"JSON patch", func(ctx context.Context, c *Client, path string) ([]byte, int, error) {
 			return c.JSONPatch(ctx, path, payload, "me")
 		}, `PATCH /x?fieldManager=me application/json-patch+json {"a":1}`},
+		{"dry-run JSON patch", func(ctx context.Context, c *Client, path string) ([]byte, int, error) {
+			return c.JSONPatchDryRun(ctx, path, payload, "me")
+		}, `PATCH /x?dryRun=All&fieldManager=me application/json-patch+json {"a":1}`},
 		{"delete", func(ctx context.Context, c *Client, path string) ([]byte, int, error) {
 			return c.DeleteWithOptions(ctx, path, DeleteOptions{PropagationPolicy: "Background", UID: "u"})
 		}, `DELETE /x application/json {"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"u"},"propagationPolicy":"Background"}`},

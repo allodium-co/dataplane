@@ -9,6 +9,7 @@ var (
 	ErrUnauthorizedKey        = errors.New("signing key is not authorized for this role")
 	ErrInvalidThreshold       = errors.New("invalid role threshold")
 	ErrKeyReuseAcrossRoles    = errors.New("root, targets, and online roles must use distinct keys")
+	ErrReturningKey           = errors.New("an online key that was replaced cannot come back; use a new key")
 	ErrMissingSigsumPolicy    = errors.New("root metadata does not contain a sigsum policy")
 	ErrMissingSigsumProof     = errors.New("manifest is missing a required sigsum proof")
 	ErrInvalidSigsumProof     = errors.New("sigsum proof verification failed")

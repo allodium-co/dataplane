@@ -3,12 +3,14 @@ package executor
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/allodium-co/dataplane/internal/domain"
+	"go.yaml.in/yaml/v3"
 )
 
 // wantAccessControl is the coordinator's access-control.properties, spelled
@@ -301,6 +303,24 @@ func TestWarehouse_OPAImage(t *testing.T) {
 	}
 	if !strings.Contains(defaultTrinoOPAImage, "@sha256:") {
 		t.Errorf("default OPA image %q must be pinned by digest", defaultTrinoOPAImage)
+	}
+}
+
+func TestAgentChartPinsTheBuiltInOPAImage(t *testing.T) {
+	raw, err := os.ReadFile("../../charts/allodium-agent/values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values struct {
+		Compute struct {
+			TrinoOPAImage string `yaml:"trinoOpaImage"`
+		} `yaml:"compute"`
+	}
+	if err := yaml.Unmarshal(raw, &values); err != nil {
+		t.Fatal(err)
+	}
+	if values.Compute.TrinoOPAImage != defaultTrinoOPAImage {
+		t.Errorf("chart compute.trinoOpaImage = %q, want the agent's built-in %q", values.Compute.TrinoOPAImage, defaultTrinoOPAImage)
 	}
 }
 

@@ -207,8 +207,7 @@ spec:
                   optional: true
             - name: TRINO_IMAGE
               value: {{ $trinoImage | quote }}
-            # The coordinators' OPA access-control sidecar; empty runs the
-            # agent's pinned default.
+            # The coordinators' OPA access-control sidecar.
             - name: TRINO_OPA_IMAGE
               value: {{ $trinoOpaImage | quote }}
             # Where warehouse coordinators post completed queries; empty

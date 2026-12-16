@@ -205,6 +205,26 @@ func TestMovingThePinAcrossAKeyChangeDoesNotUndoAHold(t *testing.T) {
 			held := h.offer("1.1.0", 2)
 			return first, h.repo.clone(), held
 		}, "timestamp version 2 is below recorded version 3"},
+		"forward twice to a root behind the one it saw": {func(h *applierHarness) ([]byte, *testReleaseRepo, release.Digest) {
+			var third []byte
+			h.changeFeed(func(repo *testReleaseRepo) { h.pin(repo.rotateRoot()) })
+			h.changeFeed(func(repo *testReleaseRepo) { third = repo.rotateRoot() })
+			held := h.offer("1.1.0", 2)
+			older := h.repo.clone()
+			h.changeFeed((*testReleaseRepo).rotateOnlineKeys)
+			return third, older, held
+		}, "root version 3 is below recorded version 4"},
+		"to a root it only saw the feed rotate to": {func(h *applierHarness) ([]byte, *testReleaseRepo, release.Digest) {
+			var second []byte
+			h.changeFeed(func(repo *testReleaseRepo) { second = repo.rotateRoot() })
+			held := h.publish("1.1.0", 2)
+			h.wantApplied("1.0.0")
+			older := h.repo.clone()
+			h.changeFeed(func(repo *testReleaseRepo) { h.pin(repo.rotateRoot()) })
+			h.changeFeed((*testReleaseRepo).rotateOnlineKeys)
+			h.forgePromotion("1.1.0", 2, held)
+			return second, older, held
+		}, "root version 2 is below recorded version 4"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -235,6 +255,238 @@ func TestMovingThePinAcrossAKeyChangeDoesNotUndoAHold(t *testing.T) {
 			h.wantApplied("1.1.0")
 		})
 	}
+}
+
+func (h *applierHarness) wantRefusedAcrossRestarts(reason releasetrust.Reason) {
+	h.t.Helper()
+	for range 2 {
+		for range 2 {
+			if status := h.wantRefused(string(reason)); !strings.HasSuffix(status.Message, h.resetSetting()) {
+				h.t.Errorf("message = %q, want it to end with %s", status.Message, h.resetSetting())
+			}
+		}
+		h.restart()
+	}
+	h.wantEmptyPlatform()
+}
+
+func TestAReleaseRevokedBeforeTheFirstInstallStaysRefusedWhenThePinMoves(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	digest := h.offer("1.0.0", 1)
+	older := h.repo.revocations
+	h.changeFeed(func(repo *testReleaseRepo) { repo.revoke(digest) })
+	latest := h.repo.revocations
+	h.wantRefused(string(releasetrust.ReasonRevoked))
+
+	h.changeFeed(func(repo *testReleaseRepo) {
+		h.pin(repo.rotateRoot())
+		repo.writeRevocations(older, repo.rootKeys[:2])
+	})
+	h.forgePromotion("1.0.0", 1, digest)
+	h.wantRefusedAcrossRestarts(releasetrust.ReasonInvalidRevocationList)
+
+	h.changeFeed(func(repo *testReleaseRepo) { repo.writeRevocations(latest, repo.rootKeys[:2]) })
+	h.wantRefused(string(releasetrust.ReasonRevoked))
+	h.restart(installing("1.0.1"))
+	h.offer("1.0.1", 2)
+	h.wantApplied("1.0.1")
+}
+
+func TestAnIdleApplierRemembersARevocationTheVerifierSawFirst(t *testing.T) {
+	t.Parallel()
+	for _, installed := range []bool{false, true} {
+		t.Run("installed "+strconv.FormatBool(installed), func(t *testing.T) {
+			t.Parallel()
+			h := newApplierHarness(t)
+			if installed {
+				h.offer("1.0.0", 1)
+				h.wantApplied("1.0.0")
+			}
+			before := h.platform()
+			h.restart(installing("1.1.0"))
+			digest := h.publish("1.1.0", 2)
+			older := h.repo.revocations
+			h.changeFeed(func(repo *testReleaseRepo) { repo.revoke(digest) })
+			h.verifierPoll()
+			status := h.wantEnded(releaseapplier.PhaseIdle, "")
+			if len(status.FeedRecords) != 1 || status.FeedRecords[0].RevocationsVersion != h.repo.revocations.Version {
+				t.Errorf("records = %+v, want revocation list %d", status.FeedRecords, h.repo.revocations.Version)
+			}
+
+			h.changeFeed(func(repo *testReleaseRepo) {
+				h.pin(repo.rotateRoot())
+				repo.writeRevocations(older, repo.rootKeys[:2])
+			})
+			h.verifierPoll()
+			h.wantRefused(string(releasetrust.ReasonInvalidRevocationList))
+			h.wantPlatform(before)
+		})
+	}
+}
+
+func TestAnIdleInstallSaysWhatIsWrongWithTheFeedAndStaysIdle(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.offer("1.0.0", 1)
+	older := h.repo.clone()
+	h.changeFeed(func(repo *testReleaseRepo) { repo.revoke() })
+	applied := h.wantApplied("1.0.0")
+	before := h.platform()
+
+	unreachable := h.repo.clone()
+	unreachable.files = map[string][]byte{}
+	for name, tc := range map[string]struct {
+		feed    *testReleaseRepo
+		message string
+	}{
+		"unreachable": {unreachable, "the feed was not accepted: "},
+		"older":       {older, "release refused (rollback): new timestamp version"},
+	} {
+		h.serve(tc.feed)
+		status := h.wantEnded(releaseapplier.PhaseIdle, "")
+		if !strings.Contains(status.Message, tc.message) {
+			t.Errorf("%s: message = %q, want %q in it", name, status.Message, tc.message)
+		}
+		if !slices.Equal(status.FeedRecords, applied.FeedRecords) || !slices.Equal(status.Floors, applied.Floors) {
+			t.Errorf("%s: records = %+v floors = %+v, want them kept", name, status.FeedRecords, status.Floors)
+		}
+	}
+	h.wantPlatform(before)
+	h.serve(h.repo)
+	if status := h.wantApplied("1.0.0"); status.Message != "" {
+		t.Errorf("message = %q once the feed is back", status.Message)
+	}
+}
+
+func TestARotationAfterVisitingAnotherRootKeepsItsOwnRecord(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	first := h.repo.pinnedRoot
+	h.publish("1.0.0", 1)
+	older := h.repo.revocations
+	h.changeFeed(func(repo *testReleaseRepo) { repo.revoke() })
+	h.wantEnded(releaseapplier.PhaseIdle, "")
+	own := *h
+
+	h.serveNewRoot(releasetrust.LogProofRequired)
+	h.changeFeed(func(repo *testReleaseRepo) {
+		for range 3 {
+			repo.rotateRoot()
+		}
+	})
+	h.pin(h.repo.pinnedRoot)
+	h.wantEnded(releaseapplier.PhaseIdle, "")
+
+	h.repo, h.feed, h.httpRepo = own.repo, own.feed, own.httpRepo
+	var second []byte
+	h.changeFeed(func(repo *testReleaseRepo) { second = repo.rotateRoot() })
+	h.pin(second)
+	h.verifierPoll()
+	h.wantRefusedAcrossRestarts(releasetrust.ReasonRollback)
+
+	h.pin(first)
+	h.tick()
+	firstFingerprint, secondFingerprint := h.pinnedFingerprint(), string(release.DigestBytes(second))
+	if !slices.ContainsFunc(h.status().FeedRecords, func(record releaseapplier.FeedRecord) bool {
+		return record.RootFingerprint == firstFingerprint && record.ActiveRootFingerprint == secondFingerprint
+	}) {
+		t.Fatalf("records = %+v, want the first root rotated to the second", h.status().FeedRecords)
+	}
+
+	h.pin(second)
+	h.resetFloorForPinnedRoot()
+	latest := h.repo.revocations
+	h.changeFeed(func(repo *testReleaseRepo) { repo.writeRevocations(older, repo.rootKeys[:2]) })
+	h.wantRefused(string(releasetrust.ReasonInvalidRevocationList))
+	h.wantEmptyPlatform()
+	h.changeFeed(func(repo *testReleaseRepo) { repo.writeRevocations(latest, repo.rootKeys[:2]) })
+	h.wantApplied("1.0.0")
+}
+
+func TestAHoldBeforeTheFirstInstallSurvivesMovingThePinBack(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	first := h.repo.pinnedRoot
+	digest := h.offer("1.0.0", 1)
+	h.hold(digest)
+	h.wantRefused(string(releasetrust.ReasonHeld))
+	h.liftHold(digest)
+	withoutLaterRoots := h.repo.clone()
+	h.changeFeed(func(repo *testReleaseRepo) { h.pin(repo.rotateRoot()) })
+	h.changeFeed((*testReleaseRepo).rotateOnlineKeys)
+	h.hold(digest)
+	h.forgePromotion("1.0.0", 1, digest)
+	h.wantRefused(string(releasetrust.ReasonHeld))
+
+	h.pin(first)
+	h.forgePromotion("1.0.0", 1, digest)
+	h.serve(withoutLaterRoots)
+	h.wantRefusedAcrossRestarts(releasetrust.ReasonRollback)
+
+	h.liftHold(digest)
+	h.serve(h.repo)
+	h.wantApplied("1.0.0")
+}
+
+func TestAnotherRootBeforeTheFirstInstallNeedsTheReset(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.changeFeed(func(repo *testReleaseRepo) { repo.revoke() })
+	h.hold(h.offer("1.0.0", 1))
+	h.wantRefused(string(releasetrust.ReasonHeld))
+
+	h.serveNewRoot(releasetrust.LogProofRequired)
+	h.pin(h.repo.pinnedRoot)
+	h.restart(installing("1.1.0"))
+	digest := h.offer("1.1.0", 1)
+	h.wantRefusedAcrossRestarts(releasetrust.ReasonInvalidRevocationList)
+
+	h.hold(digest)
+	h.resetFloorForPinnedRoot()
+	for range 2 {
+		if status := h.wantRefused(string(releasetrust.ReasonHeld)); strings.Contains(status.Message, releaseapplier.ResetFloorVariable) {
+			t.Errorf("message = %q, want nothing about a setting that is in effect", status.Message)
+		}
+	}
+	if events := h.floorResetEvents(); len(events) != 1 || !strings.Contains(events[0], h.pinnedFingerprint()) || strings.Contains(events[0], "sequence") {
+		t.Errorf("events = %v, want one that names the new root and no floor", events)
+	}
+	h.liftHold(digest)
+	if status := h.wantApplied("1.1.0"); !strings.Contains(status.Message, releaseapplier.ResetFloorVariable+" is set but not needed") {
+		t.Errorf("message = %q, want the spent setting named", status.Message)
+	}
+}
+
+func TestReturningToTheRootOfTheAppliedReleaseNeedsNoReset(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.offer("1.0.0", 1)
+	h.wantApplied("1.0.0")
+	development := *h
+
+	h.serveNewRoot(releasetrust.LogProofRequired)
+	h.changeFeed(func(repo *testReleaseRepo) {
+		repo.rotateRoot()
+		for range 5 {
+			repo.revoke()
+		}
+	})
+	h.pin(h.repo.pinnedRoot)
+	for sequence := int64(2); sequence < 8; sequence++ {
+		h.publish("0.1."+strconv.FormatInt(sequence, 10), sequence)
+	}
+	h.hold(h.offer("1.1.0", 8))
+	h.wantRefused(string(releasetrust.ReasonHeld))
+	if records := h.status().FeedRecords; len(records) != 2 || records[1].RootVersion <= records[0].RootVersion || records[1].TargetsVersion <= records[0].TargetsVersion || records[1].RevocationsVersion <= records[0].RevocationsVersion {
+		t.Fatalf("control: records = %+v, want the visited root ahead of the applied one", records)
+	}
+
+	h.remove(h.releasePath("1.1.0"))
+	h.repo, h.feed, h.httpRepo = development.repo, development.feed, development.httpRepo
+	h.pin(h.repo.pinnedRoot)
+	h.offer("1.2.0", 2)
+	h.wantApplied("1.2.0")
 }
 
 func (h *applierHarness) floorResetEvents() []string {
