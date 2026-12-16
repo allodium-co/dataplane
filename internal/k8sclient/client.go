@@ -215,6 +215,12 @@ func (c *Client) ServerSideApply(ctx context.Context, path string, body []byte, 
 	return c.send(ctx, http.MethodPatch, path+"?"+query.Encode(), "application/apply-patch+yaml", body)
 }
 
+func (c *Client) JSONPatch(ctx context.Context, path string, body []byte, fieldManager string) ([]byte, int, error) {
+	query := url.Values{}
+	query.Set("fieldManager", fieldManager)
+	return c.send(ctx, http.MethodPatch, path+"?"+query.Encode(), "application/json-patch+json", body)
+}
+
 type DeleteOptions struct {
 	PropagationPolicy string
 	UID               string

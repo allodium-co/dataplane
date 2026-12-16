@@ -22,6 +22,7 @@ const (
 	ReasonObjectRefused        = "object_refused"
 	ReasonImageNotAllowed      = "image_not_allowed"
 	ReasonNotAdopted           = "not_adopted"
+	ReasonNotAdoptable         = "not_adoptable"
 	ReasonWriteRefused         = "write_refused"
 
 	ReasonStepTimeout   = "step_timeout"
