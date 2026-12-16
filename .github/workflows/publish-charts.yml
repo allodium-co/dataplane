@@ -1342,10 +1342,14 @@ jobs:
           # marks the release immutable when it is published. One that is not
           # goes back to a draft, which customers can't download.
           require_immutable() {
+            local state=""
             for _ in 1 2 3 4 5; do
-              [ "$(gh api "${api}/$1" | jq -r .immutable)" != true ] || return 0
+              state="$(gh api "${api}/$1" | jq -r .immutable)" || state=""
+              [ "$state" != true ] || return 0
               sleep 3
             done
+            [ "$state" = false ] ||
+              fail "cannot tell whether the GitHub Release of ${GITHUB_REF_NAME} is immutable. It is published and was left alone: use \"Re-run failed jobs\"."
             gh api -X PATCH "${api}/$1" -f tag_name="$GITHUB_REF_NAME" -F draft=true >/dev/null ||
               fail "the GitHub Release of ${GITHUB_REF_NAME} is published and not immutable, and could not be put back to a draft. Put it back by hand, turn on immutable releases in the repository's settings, then use \"Re-run failed jobs\"."
             fail "immutable releases are off, so the GitHub Release of ${GITHUB_REF_NAME} is back to a draft. Turn them on in the repository's settings, then use \"Re-run failed jobs\"."

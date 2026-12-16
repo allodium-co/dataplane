@@ -47,10 +47,11 @@ When a run does not finish:
 
 | State | What to do |
 |---|---|
-| A job failed before `module-publish`, or `module-publish` left a draft | Fix the cause, then "Re-run failed jobs". It replaces the files on the draft and publishes it. |
+| A job failed before `module-publish`, or `module-publish` left a draft | If the cause is outside the repository, fix it, then "Re-run failed jobs". It replaces the files on the draft and publishes it. If the cause is in the tagged commit, a re-run fails the same way: fix it on `main` and release the next patch version. |
 | `module-publish` says immutable releases are off | The release is back to a draft. Turn the setting on, then "Re-run failed jobs". |
+| `module-publish` says the release is published, not immutable, and could not be put back | Turn the setting on, then "Re-run failed jobs". The first re-run may only put it back to a draft and fail; the next one publishes it. |
 | `module-publish` published the release, and something after that failed | "Re-run failed jobs". It finds the same module there and changes nothing. |
-| The preflight says the release is already published | That version is finished, or a person published it. Release the next patch version. |
+| The preflight or `module-publish` says the release is already published | That version is finished, or a person published it. Release the next patch version. |
 | The published version is wrong | Release the next patch version. A published release can't be changed, and its tag name can't be used again, even after deleting it. |
 
 Prefer "Re-run failed jobs" to "Re-run all jobs", which builds new images and
