@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "1"
+    lakehouse.allodium.dev/schema-revision: "2"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -125,6 +125,56 @@ spec:
                         type: string
                         pattern: "^sha256:[0-9a-f]{64}$"
                         description: Manifest digest of the last release applied under this root.
+                feedRecords:
+                  type: array
+                  description: Highest feed metadata versions accepted for each trust root, versions only. Anything lower is refused.
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [rootFingerprint]
+                  items:
+                    type: object
+                    required: [rootFingerprint, activeRootFingerprint, rootVersion, timestampVersion, snapshotVersion, targetsVersion, revocationsVersion]
+                    properties:
+                      rootFingerprint:
+                        type: string
+                        pattern: "^sha256:[0-9a-f]{64}$"
+                        description: SHA-256 digest of the pinned trust root.
+                      activeRootFingerprint:
+                        type: string
+                        pattern: "^sha256:[0-9a-f]{64}$"
+                        description: SHA-256 digest of the highest root accepted from the feed.
+                      rootVersion:
+                        type: integer
+                        format: int64
+                        minimum: 1
+                        description: Version of the highest root accepted from the feed.
+                      timestampVersion:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                        description: Highest timestamp version accepted under the keys in timestampKeys, 0 until one was accepted under them.
+                      timestampKeys:
+                        type: string
+                        pattern: "^sha256:[0-9a-f]{64}$"
+                        description: SHA-256 digest identifying the keys the highest accepted root trusts for the timestamp.
+                      snapshotVersion:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                        description: Highest snapshot version accepted under the keys in snapshotKeys, 0 until one was accepted under them.
+                      snapshotKeys:
+                        type: string
+                        pattern: "^sha256:[0-9a-f]{64}$"
+                        description: SHA-256 digest identifying the keys the highest accepted root trusts for the snapshot.
+                      targetsVersion:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                        description: Highest accepted targets version, 0 until one was accepted.
+                      revocationsVersion:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                        description: Highest accepted revocation list version, 0 until one was accepted.
                 applied:
                   type: object
                   required: [version, sequence, digest, channel, rootFingerprint, configHash, appliedAt]

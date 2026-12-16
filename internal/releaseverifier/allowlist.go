@@ -124,6 +124,13 @@ func isValidDigest(raw string) bool {
 	return rawDigestPattern.MatchString(raw)
 }
 
+var AgentStartedPodImages = map[string][]string{
+	"trino-coordinator": {"trino", "trino-opa"},
+	"driver":            {"spark-connect", "envoy"},
+	"executor":          {"spark-connect"},
+	"default":           {"trino", "trino-opa", "spark-connect", "envoy", "marimo"},
+}
+
 func MergeManifestDigests(allow map[string][]string, manifest release.Manifest, nsMap map[string]string) error {
 	if allow == nil {
 		return nil
@@ -136,17 +143,21 @@ func MergeManifestDigests(allow map[string][]string, manifest release.Manifest, 
 		if err != nil {
 			return fmt.Errorf("component %s: %w", comp.Name, err)
 		}
-		mergeComponentDigests(allow, ns, comp)
+		if comp.Namespace == NamespaceRoleCompute {
+			mergeAgentStartedPodDigests(allow, ns, comp.Images)
+		}
 	}
 	return nil
 }
 
-func mergeComponentDigests(allow map[string][]string, namespace string, comp release.Component) {
-	component := cmp.Or(comp.Name, "default")
-	key := AllowListKey(namespace, component)
-	for _, img := range comp.Images {
-		if digest, ok := ExtractImageIDDigest(string(img.Digest)); ok {
-			allow[key] = addUniqueDigest(allow[key], digest)
+func mergeAgentStartedPodDigests(allow map[string][]string, computeNamespace string, images []release.Image) {
+	for podComponent, imageNames := range AgentStartedPodImages {
+		key := AllowListKey(computeNamespace, podComponent)
+		for _, img := range images {
+			digest, ok := ExtractImageIDDigest(string(img.Digest))
+			if ok && slices.Contains(imageNames, img.Name) {
+				allow[key] = addUniqueDigest(allow[key], digest)
+			}
 		}
 	}
 }
@@ -399,7 +410,7 @@ func (v *Verifier) syncAllowListAndDrift(ctx context.Context, promotions []verif
 	if err != nil {
 		return nil, err
 	}
-	desiredSpec, err := v.computeDesiredAllowList(ctx, currentSpec, pods, slices.Concat(v.installed, promotions))
+	desiredSpec, err := v.computeDesiredAllowList(ctx, currentSpec, pods, promotions)
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +436,9 @@ func (v *Verifier) getAllowListSpec(ctx context.Context) (ImageAllowListSpec, er
 func equalAllowListSpec(a, b ImageAllowListSpec) bool {
 	return a.BaselineVersion == b.BaselineVersion &&
 		slices.Equal(a.Extra, b.Extra) &&
-		maps.EqualFunc(a.Components, b.Components, slices.Equal)
+		maps.EqualFunc(a.Components, b.Components, slices.Equal) &&
+		maps.EqualFunc(a.Verified, b.Verified, slices.Equal) &&
+		equalVerifiedReleases(a.VerifiedReleases, b.VerifiedReleases)
 }
 
 func (v *Verifier) listActivePods(ctx context.Context) ([]PodSummary, error) {
@@ -460,12 +473,16 @@ func (v *Verifier) computeDesiredAllowList(
 	if err != nil {
 		return ImageAllowListSpec{}, err
 	}
-	for _, p := range promotions {
-		if err := v.mergeVerifiedAllowDigests(ctx, allow, p); err != nil {
-			return ImageAllowListSpec{}, err
-		}
+	releases, err := v.verifiedReleases(ctx, current.VerifiedReleases, promotions)
+	if err != nil {
+		return ImageAllowListSpec{}, err
 	}
-	return buildAllowListSpec(allow, baselineVersion, completeBaseline, current.BaselineVersion, v.cfg.ExtraAllowedDigests), nil
+	verified := verifiedImages(releases)
+	mergeImages(allow, verified)
+	spec := buildAllowListSpec(allow, baselineVersion, completeBaseline, current.BaselineVersion, v.cfg.ExtraAllowedDigests)
+	spec.Verified = verified
+	spec.VerifiedReleases = releases
+	return spec, nil
 }
 
 func (v *Verifier) mergeVerifiedAllowDigests(
@@ -514,7 +531,7 @@ func (v *Verifier) buildBaseAllowMap(
 		}
 		return allow, true, nil
 	}
-	return captureBaselineAllowMap(pods, v.cfg.InstalledManifest, v.cfg.PreviousManifest, v.cfg.Render.NamespaceMap)
+	return captureBaselineAllowMap(pods, v.cfg.InstalledManifest, v.cfg.PreviousManifest, v.cfg.Render.NamespaceMap, toDigestSet(v.cfg.ExtraAllowedDigests))
 }
 
 func mergeBaselineManifests(
@@ -541,6 +558,7 @@ func captureBaselineAllowMap(
 	installed *release.Manifest,
 	previous *release.Manifest,
 	nsMap map[string]string,
+	extraSet map[string]struct{},
 ) (map[string][]string, bool, error) {
 	allow := make(map[string][]string)
 	if err := mergeBaselineManifests(allow, installed, previous, nsMap); err != nil {
@@ -548,22 +566,22 @@ func captureBaselineAllowMap(
 	}
 	allResolved := true
 	for _, pod := range pods {
-		if !collectPodBaseline(allow, pod) {
+		if !collectPodBaseline(allow, pod, extraSet) {
 			allResolved = false
 		}
 	}
 	return allow, allResolved, nil
 }
 
-func collectPodBaseline(allow map[string][]string, pod PodSummary) bool {
+func collectPodBaseline(allow map[string][]string, pod PodSummary, extraSet map[string]struct{}) bool {
 	key := AllowListKey(pod.Namespace, PodComponent(pod.Labels))
 	allResolved := true
 	for _, c := range pod.Containers {
 		digest, ok := PodContainerDigest(c.Name, c.Image, map[string]string{c.Name: c.ImageID})
-		if ok {
-			allow[key] = addUniqueDigest(allow[key], digest)
-		} else {
+		if !ok {
 			allResolved = false
+		} else if _, admittedAsExtra := extraSet[digest]; !admittedAsExtra {
+			allow[key] = addUniqueDigest(allow[key], digest)
 		}
 	}
 	return allResolved

@@ -24,6 +24,7 @@ const (
 	releasesPath    = "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/tenant-updater/releases"
 	approvalsPath   = "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/tenant-updater/releaseapprovals"
 	allowListPath   = "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/tenant-updater/imageallowlists/" + releaseverifier.AllowListObjectName
+	eventsPath      = "/api/v1/namespaces/tenant-updater/events"
 	factsPath       = "/api/v1/namespaces/tenant-updater/configmaps/install-config"
 	settingsPath    = "/api/v1/namespaces/tenant-compute/configmaps/settings"
 	claimPath       = "/api/v1/namespaces/tenant-compute/persistentvolumeclaims/data"
@@ -195,6 +196,7 @@ func (h *harness) dependencies() Dependencies {
 		Approvals: releaseverifier.NewK8sReleaseApprovalStore(client, updaterNamespace),
 		AllowList: releaseverifier.NewK8sAllowListStore(client, updaterNamespace, releaseverifier.AllowListObjectName),
 		Cluster:   NewK8sCluster(client),
+		Events:    releaseverifier.NewK8sEventRecorderFor(client, updaterNamespace, "applier-a", PlatformStateKind, EventSource, h.clock.Now),
 	}
 }
 

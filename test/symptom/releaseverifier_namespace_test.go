@@ -257,9 +257,9 @@ func TestReleaseVerifierRefusesUnmappedComponentNamespacesBeforeRenderOrPromotio
 		m := verifierManifest(tc.version, tc.seq, chartMeta)
 		m.Components[0].Namespace = tc.target
 		m.Components[0].Images = []release.Image{{
-			Name:   "allodium-agent",
+			Name:   "trino",
 			Digest: release.Digest(tc.digest),
-			Origin: release.OriginFirstParty,
+			Origin: release.OriginThirdParty,
 		}}
 
 		rfs.mu.Lock()
@@ -344,9 +344,9 @@ func TestReleaseVerifierRefusesUnmappedComponentNamespacesBeforeRenderOrPromotio
 			Namespace: "compute",
 			Chart:     &computeChart,
 			Images: []release.Image{{
-				Name:   "allodium-agent",
+				Name:   "trino",
 				Digest: release.Digest(computeDigest),
-				Origin: release.OriginFirstParty,
+				Origin: release.OriginThirdParty,
 			}},
 		},
 	}
@@ -394,17 +394,17 @@ func TestReleaseVerifierRefusesUnmappedComponentNamespacesBeforeRenderOrPromotio
 	}
 
 	allowSpec := getAllowListSpec(t, updaterNS)
-	issuerKey := releaseverifier.AllowListKey(issuerNS, "issuer-svc")
-	storageKey := releaseverifier.AllowListKey(storageNS, "storage-svc")
-	computeKey := releaseverifier.AllowListKey(computeNS, "agent")
-	if !slices.Contains(allowSpec.Components[issuerKey], issuerDigest) {
-		t.Errorf("allowlist[%s] = %v, want %s", issuerKey, allowSpec.Components[issuerKey], issuerDigest)
+	warehouseKey := releaseverifier.AllowListKey(computeNS, "trino-coordinator")
+	if !slices.Equal(allowSpec.Components[warehouseKey], []string{computeDigest}) {
+		t.Errorf("allowlist[%s] = %v, want [%s]", warehouseKey, allowSpec.Components[warehouseKey], computeDigest)
 	}
-	if !slices.Contains(allowSpec.Components[storageKey], storageDigest) {
-		t.Errorf("allowlist[%s] = %v, want %s", storageKey, allowSpec.Components[storageKey], storageDigest)
+	if !slices.Equal(allowSpec.Components[baselineKey], []string{baselineDigest}) {
+		t.Errorf("allowlist[%s] = %v, want baseline [%s]", baselineKey, allowSpec.Components[baselineKey], baselineDigest)
 	}
-	if !slices.Contains(allowSpec.Components[computeKey], computeDigest) || !slices.Contains(allowSpec.Components[computeKey], baselineDigest) {
-		t.Errorf("allowlist[%s] = %v, want both %s and %s", computeKey, allowSpec.Components[computeKey], computeDigest, baselineDigest)
+	for key := range allowSpec.Components {
+		if !strings.HasPrefix(key, computeNS+"__") {
+			t.Errorf("allowlist[%s] = %v, want promoted digests only in %s", key, allowSpec.Components[key], computeNS)
+		}
 	}
 }
 

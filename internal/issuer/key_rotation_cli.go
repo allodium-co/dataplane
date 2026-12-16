@@ -90,7 +90,7 @@ func runRotateKeyCLIWithBuilder(
 		return 2
 	}
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "issuer rotate-key: missing action (usage: issuer rotate-key <status|publish|switch|retire|advance|run> [flags])")
+		_, _ = fmt.Fprintf(stderr, "issuer rotate-key: missing action (usage: issuer rotate-key <%s> [flags])\n", strings.Join(rotateKeyActionNames(), "|"))
 		return 2
 	}
 	action := args[0]
@@ -161,6 +161,40 @@ func executeRotateKeyAction(
 	return 0
 }
 
+type rotateKeyAction struct {
+	name string
+	run  func(ctx context.Context, mgr *SigningKeyManager, opts KeyRotationOptions) (any, error)
+}
+
+var rotateKeyActions = []rotateKeyAction{
+	{"status", func(ctx context.Context, mgr *SigningKeyManager, _ KeyRotationOptions) (any, error) {
+		return mgr.Status(ctx)
+	}},
+	{"publish", func(ctx context.Context, mgr *SigningKeyManager, opts KeyRotationOptions) (any, error) {
+		return mgr.Publish(ctx, opts.PublishWait)
+	}},
+	{"switch", func(ctx context.Context, mgr *SigningKeyManager, opts KeyRotationOptions) (any, error) {
+		return mgr.Switch(ctx, opts.RetireWait, opts.Force)
+	}},
+	{"retire", func(ctx context.Context, mgr *SigningKeyManager, opts KeyRotationOptions) (any, error) {
+		return mgr.Retire(ctx, opts.Force)
+	}},
+	{"advance", func(ctx context.Context, mgr *SigningKeyManager, opts KeyRotationOptions) (any, error) {
+		return mgr.Advance(ctx, opts)
+	}},
+	{"run", func(ctx context.Context, mgr *SigningKeyManager, opts KeyRotationOptions) (any, error) {
+		return mgr.Run(ctx, opts)
+	}},
+}
+
+func rotateKeyActionNames() []string {
+	names := make([]string, 0, len(rotateKeyActions))
+	for _, a := range rotateKeyActions {
+		names = append(names, a.name)
+	}
+	return names
+}
+
 func dispatchRotateKeyAction(ctx context.Context, mgr *SigningKeyManager, action string, f rotateKeyFlags) (any, error) {
 	opts := KeyRotationOptions{
 		PublishWait: f.publishWait,
@@ -168,22 +202,14 @@ func dispatchRotateKeyAction(ctx context.Context, mgr *SigningKeyManager, action
 		MaxKeyAge:   f.maxKeyAge,
 		Force:       f.force,
 	}
-	switch action {
-	case "status":
-		return mgr.Status(ctx)
-	case "publish":
-		return mgr.Publish(ctx, f.publishWait)
-	case "switch":
-		return mgr.Switch(ctx, f.retireWait, f.force)
-	case "retire":
-		return mgr.Retire(ctx, f.force)
-	case "advance":
-		return mgr.Advance(ctx, opts)
-	case "run":
-		return mgr.Run(ctx, opts)
-	default:
-		return nil, fmt.Errorf("unknown action %q (want status, publish, switch, retire, advance, or run)", action)
+	for _, a := range rotateKeyActions {
+		if a.name == action {
+			return a.run(ctx, mgr, opts)
+		}
 	}
+	names := rotateKeyActionNames()
+	last := len(names) - 1
+	return nil, fmt.Errorf("unknown action %q (want %s, or %s)", action, strings.Join(names[:last], ", "), names[last])
 }
 
 func newInClusterSecretsClient(getenv func(string) string, caFile, tokenFile string) (SecretStore, error) {

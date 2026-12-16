@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -680,6 +681,22 @@ func TestReleaseLockKeepsAnotherHolder(t *testing.T) {
 	h.applier.ReleaseLock(t.Context())
 	if status := h.status(); status.Lock == nil {
 		t.Error("the lock was released although the write failed")
+	}
+}
+
+func TestReleaseLockSurvivesALateWriteOfItsOwn(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.tick()
+	var late sync.Once
+	h.api.onRequest(func(verb, path string) {
+		if verb == http.MethodPut && path == statePath+"/status" {
+			late.Do(func() { h.editStatus(func(status *PlatformStatus) { status.Message = "late" }) })
+		}
+	})
+	h.applier.ReleaseLock(t.Context())
+	if status := h.status(); status.Lock != nil || status.Message != "late" {
+		t.Errorf("status = %+v, want the late write kept and no lock", status)
 	}
 }
 

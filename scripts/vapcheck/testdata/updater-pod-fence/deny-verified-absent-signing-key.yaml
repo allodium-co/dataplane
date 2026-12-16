@@ -1,0 +1,35 @@
+operation: CREATE
+namespace: tenant-a-issuer
+username: kubernetes-admin
+params:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
+  spec:
+    components:
+      tenant-a-issuer__issuer:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-rotate:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-init:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+    extra:
+      - sha256:5555555555555555555555555555555555555555555555555555555555555555
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: issuer-x
+    namespace: tenant-a-issuer
+    labels:
+      app.kubernetes.io/component: issuer
+  spec:
+    volumes:
+      - name: signing-keys
+        secret:
+          secretName: issuer-signing-keys
+    containers:
+      - name: issuer
+        image: ghcr.io/allodium-co/dataplane/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111
+expect:
+  denied:
+    - Pods taking the issuer signing-key Secret

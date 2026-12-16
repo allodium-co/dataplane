@@ -11,7 +11,6 @@ import (
 
 	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/k8sclient"
-	"github.com/allodium-co/dataplane/internal/releasetrust"
 )
 
 const (
@@ -91,7 +90,7 @@ func (v *Verifier) verifyInstalled(ctx context.Context, installed InstalledRelea
 	req.RunningDigest = installed.Digest
 	req.State.LastSeenSequence = 0
 	req.State.LastSeenDigest = ""
-	res, err := releasetrust.Verify(ctx, v.repo, req)
+	res, err := v.verifyAndKeepMetadata(ctx, req)
 	if err != nil {
 		return verifiedReleasePromotion{}, err
 	}

@@ -21,11 +21,36 @@ func RunCLI(ctx context.Context, args []string, getenv func(string) string) int 
 	return RunCLIWithIO(ctx, args, getenv, os.Stdout, os.Stderr)
 }
 
-var initSubcommands = map[string]func(context.Context, []string, func(string) string) int{
-	"init-service-accounts": InitServiceAccountsMain,
-	"init-signing-key":      InitSigningKeyMain,
-	"init-jwks-tls":         InitJWKSTLSMain,
-	"init-valkey-secrets":   InitValkeySecretsMain,
+type subcommand struct {
+	name      string
+	argsUsage string
+	run       func(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int
+}
+
+var subcommands = []subcommand{
+	{name: "init-service-accounts", run: initSubcommand(InitServiceAccountsMain)},
+	{name: "init-signing-key", run: initSubcommand(InitSigningKeyMain)},
+	{name: "init-jwks-tls", run: initSubcommand(InitJWKSTLSMain)},
+	{name: "init-valkey-secrets", run: initSubcommand(InitValkeySecretsMain)},
+	{name: "rotate-key", argsUsage: " <" + strings.Join(rotateKeyActionNames(), "|") + ">", run: RunRotateKeyCLI},
+	{name: "break-glass", argsUsage: " --operator <name> --reason <text>", run: runBreakGlassSubcommand},
+}
+
+func initSubcommand(
+	fn func(context.Context, []string, func(string) string) int,
+) func(context.Context, []string, func(string) string, io.Writer, io.Writer) int {
+	return func(ctx context.Context, args []string, getenv func(string) string, stdout, _ io.Writer) int {
+		slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
+		return fn(ctx, args, getenv)
+	}
+}
+
+func subcommandsUsage() string {
+	usages := make([]string, 0, len(subcommands))
+	for _, sc := range subcommands {
+		usages = append(usages, sc.name+sc.argsUsage)
+	}
+	return strings.Join(usages, " | ")
 }
 
 func RunCLIWithIO(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -33,19 +58,13 @@ func RunCLIWithIO(ctx context.Context, args []string, getenv func(string) string
 		slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
 		return Main(ctx, getenv)
 	}
-	if fn, ok := initSubcommands[args[0]]; ok {
-		slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
-		return fn(ctx, args[1:], getenv)
+	for _, sc := range subcommands {
+		if sc.name == args[0] {
+			return sc.run(ctx, args[1:], getenv, stdout, stderr)
+		}
 	}
-	switch args[0] {
-	case "rotate-key":
-		return RunRotateKeyCLI(ctx, args[1:], getenv, stdout, stderr)
-	case "break-glass":
-		return runBreakGlassSubcommand(ctx, args[1:], getenv, stdout, stderr)
-	default:
-		_, _ = fmt.Fprintf(stderr, "issuer: unknown command %q (usage: issuer [init-service-accounts | init-signing-key | init-jwks-tls | init-valkey-secrets | rotate-key <status|publish|switch|retire|advance|run> | break-glass --operator <name> --reason <text>])\n", args[0])
-		return 2
-	}
+	_, _ = fmt.Fprintf(stderr, "issuer: unknown command %q (usage: issuer [%s])\n", args[0], subcommandsUsage())
+	return 2
 }
 
 func runBreakGlassSubcommand(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {

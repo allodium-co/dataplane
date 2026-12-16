@@ -52,7 +52,7 @@ func newPolicyGateHarness(
 	waitApprovalCRDReady(t, saClient, updaterNS)
 	createEnvtestImageAllowList(t, updaterNS, releaseverifier.AllowListObjectName, releaseverifier.ImageAllowListSpec{})
 	if baselineDigest != "" {
-		createEnvtestPod(t, computeNS, "agent-running-0", "agent", "agent", "ghcr.io/allodium/agent@"+baselineDigest)
+		createEnvtestPod(t, computeNS, "warehouse-running-0", "trino-coordinator", "trino", "trinodb/trino@"+baselineDigest)
 	}
 
 	h := &policyGateHarness{
@@ -60,7 +60,7 @@ func newPolicyGateHarness(
 		updaterNS: updaterNS,
 		computeNS: computeNS,
 		saClient:  saClient,
-		allowKey:  releaseverifier.AllowListKey(computeNS, "agent"),
+		allowKey:  releaseverifier.AllowListKey(computeNS, "trino-coordinator"),
 		now:       initialNow.UTC().Truncate(time.Second),
 
 		pinnedRoot: repo.pinnedRoot,
@@ -935,7 +935,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		saClient, _, _, _ := setupVerifierRBAC(t, updaterNS, computeNS)
 		waitApprovalCRDReady(t, saClient, updaterNS)
 		createEnvtestImageAllowList(t, updaterNS, releaseverifier.AllowListObjectName, releaseverifier.ImageAllowListSpec{})
-		createEnvtestPod(t, computeNS, "agent-running-0", "agent", "agent", "ghcr.io/allodium/agent@"+img142)
+		createEnvtestPod(t, computeNS, "warehouse-running-0", "trino-coordinator", "trino", "trinodb/trino@"+img142)
 
 		currentNow := realBase.Add(-73 * time.Hour)
 		v, err := releaseverifier.NewVerifier(
@@ -963,7 +963,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		if err != nil {
 			t.Fatalf("NewVerifier clock skew: %v", err)
 		}
-		allowKey := releaseverifier.AllowListKey(computeNS, "agent")
+		allowKey := releaseverifier.AllowListKey(computeNS, "trino-coordinator")
 
 		if _, err := v.PollOnce(timeout(t, 15*time.Second)); err != nil {
 			t.Fatalf("behind-skewed PollOnce: %v", err)

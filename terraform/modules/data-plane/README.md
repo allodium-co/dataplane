@@ -11,7 +11,10 @@ control-plane credential.
   `allodium-dataplane-storage`), `compute_namespace` (default
   `allodium-dataplane-compute`) and `issuer_namespace` (default
   `allodium-dataplane-issuer`). They must all differ. All three are labelled
-  `allodium.io/data-plane: "true"`.
+  `allodium.io/data-plane: "true"`, and Kubernetes' Pod Security Admission
+  enforces a level on each: `restricted` in the issuer namespace, `baseline`
+  in the storage and compute namespaces. The level's version is pinned to
+  `v1.30`, so a cluster upgrade doesn't change what is refused.
 - The `allodium-dataplane-storage` chart (Postgres) into the storage
   namespace, with a setup Job that runs on every install and upgrade to
   create and update its roles and databases, a daily CronJob that
@@ -62,6 +65,21 @@ control-plane credential.
   compute namespace) that let Spark drivers, which run your users' code,
   create only Spark executor pods: no API token, no Secrets, no host access,
   and nothing that could pass as the gateway.
+- A ValidatingAdmissionPolicy and binding
+  `allodium-updater-pod-fence.<updater_namespace>` (cluster-scoped) that check
+  every pod created or changed in the three namespaces, whoever creates it.
+  A pod may take the token-signing key, or run under a ServiceAccount that
+  holds permissions or identifies a platform component, only with the image
+  digests that signed releases list for it, which are in the `ImageAllowList`
+  resource under `spec.verified`; digests captured from running pods
+  (`spec.components`) or set in `updater_extra_allowed_digests` don't count.
+  A pod that takes the signing key, or runs under one of those
+  ServiceAccounts in the issuer namespace, may not override its containers'
+  command or use exec hooks or probes. The policy warns and writes audit
+  annotations; it doesn't refuse pods yet. `spec.verified` is empty until a
+  release is promoted or is verified as installed; the default `manual`
+  policy promotes only the version you name in `release_version`. Until then the policy warns about
+  the platform's own pods too, and that is not a sign of misuse.
 - A ClusterRole and ClusterRoleBinding `allodium-gateway-tokenreview-<compute
   namespace>` (cluster-scoped) that let the auth gateway create TokenReviews
   and nothing else. The gateway uses them to check the token each warehouse
@@ -142,6 +160,10 @@ filesystem dependency on anything outside itself.
   ValidatingAdmissionPolicy (`admissionregistration.k8s.io/v1`), GA in 1.30.
   On an older cluster Helm refuses the compute release, so the apply fails
   before anything runs, rather than running Spark without the policy.
+- If your cluster injects sidecars or init containers into pods (a service
+  mesh, for example), exclude the three namespaces or make sure what it
+  injects meets their Pod Security level: Kubernetes refuses a pod that
+  doesn't.
 - The credentials Terraform's Helm and Kubernetes providers use must be able
   to create namespaces, ValidatingAdmissionPolicies and their bindings, and
   ClusterRoles and ClusterRoleBindings, all cluster-scoped. To bind the
@@ -413,6 +435,7 @@ default, or an empty one, and is marked sensitive.
 | `updater_allowlist_name` | Name of the `ImageAllowList` resource in `updater_namespace` holding the verified image-digest allow-list. |
 | `updater_admission_policy_name` | Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking platform image digests for this install. |
 | `updater_applier_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy fencing mutations by the release applier for this install. |
+| `updater_pod_fence_policy_name` | Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install. |
 | `updater_networkpolicy_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy restricting the release applier to pod-to-pod NetworkPolicies of an allowed shape. |
 
 No secret or credential value is exposed as an output.

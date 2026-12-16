@@ -107,8 +107,9 @@ run_helm() {
   # (and PriorityClass allodium-spark-executor.tenant-a) and the spark /
   # spark-executor ServiceAccounts, so the render substitutes them.
   # Same commands as the helm job in ci.yml.
-  local vap
+  local vap privileged_accounts
   vap="$(mktemp -d)"
+  privileged_accounts="$(tr -d '[:space:]' <scripts/vapcheck/testdata/privileged-service-accounts.json)"
   step "vapcheck spark-admission (default)"
   { sed \
       -e 's/[$]{policy_name}/allodium-spark-driver-pods.tenant-a/g' \
@@ -150,7 +151,7 @@ run_helm() {
     && sed \
       -e 's|[$]{issuer_namespace}|tenant-a-issuer|g' \
       -e 's|[$]{signing_key_secrets_cel}|["issuer-signing-keys","issuer-signing-key"]|g' \
-      -e 's|[$]{privileged_sa_cel_map}|{"tenant-a-issuer/allodium-issuer":"tenant-a-issuer__issuer","tenant-a-issuer/allodium-issuer-key-rotator":"tenant-a-issuer__signing-key-rotate","tenant-a-issuer/allodium-issuer-key-init":"tenant-a-issuer__signing-key-init","tenant-a-compute/allodium-gateway":"tenant-a-compute__gateway","tenant-a-compute/allodium-agent":"tenant-a-compute__allodium-agent"}|g' \
+      -e "s|[$]{privileged_sa_cel_map}|$privileged_accounts|g" \
       -e 's|[$]{allowed_token_audiences_cel}|["allodium-issuer-machine","allodium-rule-bundle"]|g' \
       terraform/modules/data-plane/files/pod-spec-fence-cel.yaml.tftpl \
       >"$vap/pod-spec-fence-cel.yaml" \
@@ -159,6 +160,16 @@ run_helm() {
       -lib "$vap/pod-spec-fence-cel.yaml" \
       -cases scripts/vapcheck/testdata/updater-applier-fence; } \
     || fail "vapcheck updater-applier-fence"
+  step "vapcheck updater-pod-fence"
+  { sed \
+      -e 's|[$]{policy_name}|allodium-updater-pod-fence.tenant-a-updater|g' \
+      terraform/modules/data-plane/files/updater-pod-fence-policy.yaml.tftpl \
+      >"$vap/pod-fence.yaml" \
+    && go run ./scripts/vapcheck \
+      -policy "$vap/pod-fence.yaml" \
+      -lib "$vap/pod-spec-fence-cel.yaml" \
+      -cases scripts/vapcheck/testdata/updater-pod-fence; } \
+    || fail "vapcheck updater-pod-fence"
   step "vapcheck updater-networkpolicy-fence"
   { sed \
       -e 's|[$]{policy_name}|allodium-updater-networkpolicy-fence.tenant-a-updater|g' \
@@ -269,6 +280,67 @@ run_helm() {
       -admit-manifests "$vap/chart-netpols.yaml" \
       -username system:serviceaccount:tenant-a-updater:release-applier; } \
     || fail "vapcheck updater-networkpolicy-fence chart manifests"
+
+  # The pod fence sees every pod the charts cause, so each pod their workloads
+  # would create must be one it admits. Each umbrella is its own run because a
+  # workload without a namespace lands in its release's. Every privileged
+  # ServiceAccount of the issuer and storage namespaces must run a rendered pod;
+  # in compute the agent starts the warehouse and Spark driver pods, which the
+  # updater-pod-fence cases cover. Same as ci.yml.
+  local compute_images=(
+    --set "allodium-agent.image.digest=sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    --set "allodium-agent.compute.catalogCredentialSecret.waitImage=alpine/curl@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+    --set "polaris.catalog.image.digest=sha256:4444444444444444444444444444444444444444444444444444444444444444"
+    --set "gateway.envoy.image=envoyproxy/envoy@sha256:5555555555555555555555555555555555555555555555555555555555555555"
+  )
+  step "vapcheck updater-pod-fence admits all issuer chart pods"
+  { helm template allodium-dataplane-issuer deployments/common/allodium-dataplane-issuer \
+      -n tenant-a-issuer \
+      -f deployments/common/allodium-dataplane-issuer/ci/render-values.yaml \
+      --set image=issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
+      >"$vap/pods-issuer.yaml" \
+    && go run ./scripts/vapcheck \
+      -policy "$vap/pod-fence.yaml" \
+      -lib "$vap/pod-spec-fence-cel.yaml" \
+      -params scripts/vapcheck/testdata/chart-pods-params.yaml \
+      -admit-manifests "$vap/pods-issuer.yaml" -as-pods -namespace tenant-a-issuer \
+      -require-accounts scripts/vapcheck/testdata/privileged-service-accounts.json \
+      -username system:serviceaccount:kube-system:replicaset-controller; } \
+    || fail "vapcheck updater-pod-fence issuer chart pods"
+  step "vapcheck updater-pod-fence admits all storage chart pods"
+  { helm template allodium-dataplane-storage deployments/common/allodium-dataplane-storage \
+      -n tenant-a-storage \
+      -f deployments/common/allodium-dataplane-storage/ci/render-values.yaml \
+      --set allodium-dataplane-postgres.setup.image=query-log@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+      >"$vap/pods-storage.yaml" \
+    && go run ./scripts/vapcheck \
+      -policy "$vap/pod-fence.yaml" \
+      -lib "$vap/pod-spec-fence-cel.yaml" \
+      -params scripts/vapcheck/testdata/chart-pods-params.yaml \
+      -admit-manifests "$vap/pods-storage.yaml" -as-pods -namespace tenant-a-storage \
+      -require-accounts scripts/vapcheck/testdata/privileged-service-accounts.json \
+      -username system:serviceaccount:kube-system:replicaset-controller; } \
+    || fail "vapcheck updater-pod-fence storage chart pods"
+  step "vapcheck updater-pod-fence admits all compute chart pods"
+  { { helm template allodium-dataplane-compute deployments/common/allodium-dataplane-compute \
+      -n tenant-a-compute \
+      -f deployments/common/allodium-dataplane-compute/ci/render-values.yaml \
+      "${compute_images[@]}" \
+      && printf '\n---\n' \
+      && helm template allodium-dataplane-compute deployments/common/allodium-dataplane-compute \
+          -n tenant-a-compute \
+          -f deployments/common/allodium-dataplane-compute/ci/render-values.yaml \
+          "${compute_images[@]}" \
+          --set allodium-agent.compute.spark.enabled=true \
+          --set polaris.spark.principal.enabled=true \
+          --set gateway.rules.passwordSecret=; } >"$vap/pods-compute.yaml" \
+    && go run ./scripts/vapcheck \
+      -policy "$vap/pod-fence.yaml" \
+      -lib "$vap/pod-spec-fence-cel.yaml" \
+      -params scripts/vapcheck/testdata/chart-pods-params.yaml \
+      -admit-manifests "$vap/pods-compute.yaml" -as-pods -namespace tenant-a-compute \
+      -username system:serviceaccount:kube-system:replicaset-controller; } \
+    || fail "vapcheck updater-pod-fence compute chart pods"
   rm -rf "$vap"
 
   # Every published standalone chart and umbrella must render byte-identically

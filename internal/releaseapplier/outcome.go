@@ -4,26 +4,31 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 )
 
+const sentenceSeparator = ". "
+
 const (
-	ReasonInstallConfigInvalid = "install_config_invalid"
-	ReasonHandoffNotReady      = "handoff_not_ready"
-	ReasonOtherPinnedRoot      = "other_pinned_root"
-	ReasonReleaseStale         = "release_stale"
-	ReasonOperationIncomplete  = "operation_incomplete"
-	ReasonVerificationFailed   = "verification_failed"
-	ReasonDigestMismatch       = "digest_mismatch"
-	ReasonSigsumNotRequired    = "sigsum_not_required"
-	ReasonApprovalMissing      = "approval_missing"
-	ReasonCosignatureMissing   = "cosignature_missing"
-	ReasonRequirementsUnmet    = "requirements_unmet"
-	ReasonRequiresVersion      = "requires_version"
-	ReasonRenderFailed         = "render_failed"
-	ReasonObjectRefused        = "object_refused"
-	ReasonImageNotAllowed      = "image_not_allowed"
-	ReasonNotAdopted           = "not_adopted"
-	ReasonWriteRefused         = "write_refused"
+	ReasonInstallConfigInvalid  = "install_config_invalid"
+	ReasonHandoffNotReady       = "handoff_not_ready"
+	ReasonOtherPinnedRoot       = "other_pinned_root"
+	ReasonReleaseStale          = "release_stale"
+	ReasonOperationIncomplete   = "operation_incomplete"
+	ReasonVerificationFailed    = "verification_failed"
+	ReasonDigestMismatch        = "digest_mismatch"
+	ReasonSigsumNotRequired     = "sigsum_not_required"
+	ReasonApprovalMissing       = "approval_missing"
+	ReasonCosignatureMissing    = "cosignature_missing"
+	ReasonRequirementsUnmet     = "requirements_unmet"
+	ReasonRequiresVersion       = "requires_version"
+	ReasonRenderFailed          = "render_failed"
+	ReasonObjectRefused         = "object_refused"
+	ReasonImageNotAllowed       = "image_not_allowed"
+	ReasonNotAdopted            = "not_adopted"
+	ReasonNotAdoptable          = "not_adoptable"
+	ReasonWriteRefused          = "write_refused"
+	ReasonTrustRecordUnreadable = "trust_record_unreadable"
 
 	ReasonStepTimeout   = "step_timeout"
 	ReasonJobFailed     = "job_failed"
@@ -34,6 +39,7 @@ type outcome struct {
 	phase   Phase
 	reason  string
 	message string
+	hint    string
 	target  *Target
 
 	refusesOneRelease bool
@@ -42,6 +48,7 @@ type outcome struct {
 type blockedError struct {
 	reason  string
 	message string
+	hint    string
 }
 
 func (e *blockedError) Error() string {
@@ -65,14 +72,27 @@ func stepFailed(reason, format string, args ...any) error {
 	return &stepError{reason: reason, message: fmt.Sprintf(format, args...)}
 }
 
+func (s *session) statusMessage(message, hint string) string {
+	tail := joinSentences(s.unneededResetNotice(), hint)
+	if tail == "" {
+		return truncateMessage(message)
+	}
+	room := maxMessageLen - len(sentenceSeparator) - len(tail)
+	return joinSentences(strings.ToValidUTF8(message[:min(len(message), room)], ""), tail)
+}
+
+func joinSentences(parts ...string) string {
+	return strings.Join(slices.DeleteFunc(parts, func(part string) bool { return part == "" }), sentenceSeparator)
+}
+
 func blockedOutcome(err error, target *Target) (outcome, error) {
 	var block *blockedError
 	if errors.As(err, &block) {
-		return outcome{phase: PhaseBlocked, reason: block.reason, message: truncateMessage(block.message), target: target}, nil
+		return outcome{phase: PhaseBlocked, reason: block.reason, message: block.message, hint: block.hint, target: target}, nil
 	}
 	var refused *WriteRefusedError
 	if errors.As(err, &refused) {
-		return outcome{phase: PhaseBlocked, reason: ReasonWriteRefused, message: truncateMessage(refused.Error()), target: target}, nil
+		return outcome{phase: PhaseBlocked, reason: ReasonWriteRefused, message: refused.Error(), target: target}, nil
 	}
 	return outcome{}, err
 }

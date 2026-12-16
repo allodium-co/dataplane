@@ -65,7 +65,7 @@ func (s *session) behindApplied(w work) bool {
 		return false
 	}
 	if !appliedUnderRoot(s.state.Status, s.pinned) {
-		return compareVersions(w.version, applied.Version) < 0
+		return s.isBelowAppliedVersion(w)
 	}
 	return !w.isNewerThan(applied.Version, applied.Sequence)
 }

@@ -2,6 +2,7 @@ package releaseapplier
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/allodium-co/contract/release"
@@ -21,25 +22,26 @@ func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
 	if err != nil {
 		return verifiedRelease{}, blocked(ReasonVerificationFailed, "release %q: %v", w.version, err)
 	}
-	res, err := releasetrust.Verify(ctx, s.deps.Repo, s.trustRequest(path))
-	if err != nil {
-		return verifiedRelease{}, trustRefusal(err)
-	}
+	s.announceReset(ctx)
+	recordsBefore := s.state.Status.FeedRecords
+	res, refusal := releasetrust.Verify(ctx, s.deps.Repo, s.trustRequest(path))
 	s.trusted = res.State
+	if err := s.recordFeed(ctx, res.Versions); err != nil {
+		return verifiedRelease{}, err
+	}
+	if refusal != nil {
+		return verifiedRelease{}, s.trustRefusal(w, refusal)
+	}
+	if err := checkActiveRootRecords(recordsBefore, s.pinned, res.Versions); err != nil {
+		return verifiedRelease{}, err
+	}
 	verified := verifiedRelease{
 		manifest:          res.Manifest,
 		digest:            string(res.Digest),
-		activeRoot:        s.pinned,
+		activeRoot:        string(res.Versions.RootDigest),
 		installedManifest: res.InstalledManifest,
 	}
-	if len(res.State.Root) > 0 {
-		verified.activeRoot = string(release.DigestBytes(res.State.Root))
-	}
-	if err := s.checkVerified(w, verified, res.SigsumMode); err != nil {
-		return verifiedRelease{}, err
-	}
-	s.state.Status.Floors = trackActiveRoot(s.state.Status.Floors, s.pinned, verified.activeRoot)
-	return verified, nil
+	return verified, s.checkVerified(w, verified, res.SigsumMode)
 }
 
 func (s *session) trustRequest(targetPath string) releasetrust.Request {
@@ -51,31 +53,41 @@ func (s *session) trustRequest(targetPath string) releasetrust.Request {
 		State:       s.trusted,
 		Now:         s.cfg.Now,
 	}
-	req.State.LastSeenSequence = 0
-	req.State.LastSeenDigest = ""
 	status := s.state.Status
-	if floor, found := floorFor(status.Floors, s.pinned); found {
-		req.State.LastSeenSequence = floor.Sequence
-		req.State.LastSeenDigest = release.Digest(floor.Digest)
-	}
+	history := s.history()
+	req.Floor = versionsKnownTo(status.FeedRecords, s.pinned)
+	req.Carried = history.carried
+	req.State.LastSeenSequence = history.floor.Sequence
+	req.State.LastSeenDigest = release.Digest(history.floor.Digest)
 	if status.Applied != nil {
 		req.RunningVersion = status.Applied.Version
 		req.RunningDigest = release.Digest(status.Applied.Digest)
 	}
-	if appliedUnderRoot(status, s.pinned) {
-		req.RunningSequence = status.Applied.Sequence
-	} else {
-		req.MinSequence = max(req.MinSequence, req.State.LastSeenSequence)
+	if history.applied != nil {
+		req.RunningSequence = history.applied.Sequence
+	}
+	if req.RunningSequence < history.floor.Sequence {
+		req.MinSequence = max(req.MinSequence, history.floor.Sequence)
 	}
 	return req
 }
 
-func trustRefusal(err error) error {
+func (s *session) trustRefusal(w work, err error) error {
 	reason, ok := releasetrust.ReasonOf(err)
 	if !ok {
 		return blocked(ReasonVerificationFailed, "%v", err)
 	}
-	return blocked(string(reason), "%v", err)
+	refusal := &blockedError{reason: string(reason), message: err.Error()}
+	liftedByReset := reason == releasetrust.ReasonRollback || errors.Is(err, release.ErrRevocationReplay)
+	if liftedByReset && !s.isBelowAppliedVersion(w) {
+		refusal.hint = s.foreignRootHint()
+	}
+	return refusal
+}
+
+func (s *session) isBelowAppliedVersion(w work) bool {
+	applied := s.state.Status.Applied
+	return applied != nil && compareVersions(w.version, applied.Version) < 0
 }
 
 func (s *session) checkVerified(w work, verified verifiedRelease, mode releasetrust.LogProofMode) error {

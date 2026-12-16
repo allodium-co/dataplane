@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	eventSourceComponent = "allodium-release-verifier"
-	maxEventMessageLen   = 1024
+	verifierEventSource = "release-verifier"
+	maxEventMessageLen  = 1024
 )
 
 type ReleaseStore interface {
@@ -237,17 +237,23 @@ func (s *K8sReleaseStore) Delete(ctx context.Context, name string) error {
 }
 
 type EventRecorder interface {
-	Record(ctx context.Context, eventType, reason, releaseName, message string) error
+	Record(ctx context.Context, eventType, reason, objectName, message string) error
 }
 
 type K8sEventRecorder struct {
 	client    *k8sclient.Client
 	namespace string
 	podName   string
+	kind      string
+	source    string
 	now       func() time.Time
 }
 
 func NewK8sEventRecorder(client *k8sclient.Client, namespace, podName string, now func() time.Time) *K8sEventRecorder {
+	return NewK8sEventRecorderFor(client, namespace, podName, ReleaseKind, verifierEventSource, now)
+}
+
+func NewK8sEventRecorderFor(client *k8sclient.Client, namespace, podName, kind, source string, now func() time.Time) *K8sEventRecorder {
 	if now == nil {
 		now = time.Now
 	}
@@ -255,6 +261,8 @@ func NewK8sEventRecorder(client *k8sclient.Client, namespace, podName string, no
 		client:    client,
 		namespace: namespace,
 		podName:   podName,
+		kind:      kind,
+		source:    source,
 		now:       now,
 	}
 }
@@ -290,8 +298,8 @@ type k8sEventSource struct {
 	Host      string `json:"host,omitempty"`
 }
 
-func (r *K8sEventRecorder) Record(ctx context.Context, eventType, reason, releaseName, message string) error {
-	raw, err := json.Marshal(r.buildEvent(eventType, reason, releaseName, message))
+func (r *K8sEventRecorder) Record(ctx context.Context, eventType, reason, objectName, message string) error {
+	raw, err := json.Marshal(r.buildEvent(eventType, reason, objectName, message))
 	if err != nil {
 		return fmt.Errorf("marshal release event: %w", err)
 	}
@@ -306,7 +314,7 @@ func (r *K8sEventRecorder) Record(ctx context.Context, eventType, reason, releas
 	return nil
 }
 
-func (r *K8sEventRecorder) buildEvent(eventType, reason, releaseName, message string) k8sEventObject {
+func (r *K8sEventRecorder) buildEvent(eventType, reason, objectName, message string) k8sEventObject {
 	if eventType == "" {
 		eventType = "Normal"
 	}
@@ -315,13 +323,13 @@ func (r *K8sEventRecorder) buildEvent(eventType, reason, releaseName, message st
 		APIVersion: "v1",
 		Kind:       "Event",
 		Metadata: k8sEventMetadata{
-			GenerateName: "release-verifier-",
+			GenerateName: r.source + "-",
 			Namespace:    r.namespace,
 		},
 		InvolvedObject: k8sObjectReference{
 			APIVersion: APIVersion,
-			Kind:       ReleaseKind,
-			Name:       releaseName,
+			Kind:       r.kind,
+			Name:       objectName,
 			Namespace:  r.namespace,
 		},
 		Reason:         reason,
@@ -330,7 +338,7 @@ func (r *K8sEventRecorder) buildEvent(eventType, reason, releaseName, message st
 		FirstTimestamp: ts,
 		LastTimestamp:  ts,
 		Source: k8sEventSource{
-			Component: eventSourceComponent,
+			Component: "allodium-" + r.source,
 			Host:      r.podName,
 		},
 		Count: 1,

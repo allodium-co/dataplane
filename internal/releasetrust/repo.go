@@ -196,6 +196,15 @@ func (s *memoryMetadataStore) get(role string) []byte {
 	return append([]byte(nil), raw...)
 }
 
+func (s *memoryMetadataStore) stateAfter(prev State) State {
+	next := prev
+	next.Root = s.get(metadata.ROOT)
+	next.Timestamp = s.get(metadata.TIMESTAMP)
+	next.Snapshot = s.get(metadata.SNAPSHOT)
+	next.Targets = s.get(metadata.TARGETS)
+	return next
+}
+
 func (s *memoryMetadataStore) Load(ctx context.Context, role string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

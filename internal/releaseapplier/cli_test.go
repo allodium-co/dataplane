@@ -135,6 +135,7 @@ func TestCLIRefusesBadInput(t *testing.T) {
 		{"positional argument", nil, []string{"now"}, 2, "now"},
 		{"bad floor", map[string]string{"VERIFIER_MIN_SEQUENCE": "1O0"}, nil, 2, "VERIFIER_MIN_SEQUENCE"},
 		{"bad boolean", map[string]string{"APPLIER_ALLOW_UNENFORCED_SIGSUM": "maybe"}, nil, 2, "APPLIER_ALLOW_UNENFORCED_SIGSUM"},
+		{"bad reset root", map[string]string{ResetFloorVariable: "sha256:short"}, nil, 1, "sha256:short"},
 		{"bad max age", map[string]string{"APPLIER_RELEASE_MAX_AGE": "soon"}, nil, 2, "APPLIER_RELEASE_MAX_AGE"},
 		{"bad policy", map[string]string{"VERIFIER_UPDATE_POLICY": "always"}, nil, 1, "always"},
 		{"empty namespace", nil, []string{"--namespace", " "}, 1, "namespace"},
@@ -168,6 +169,7 @@ func TestFlagsComeFromTheEnvironment(t *testing.T) {
 		"APPLIER_INTERVAL":                "45s",
 		"APPLIER_RELEASE_MAX_AGE":         "1h",
 		"APPLIER_ALLOW_UNENFORCED_SIGSUM": "true",
+		"APPLIER_RESET_FLOOR_FOR_ROOT":    "sha256:from-env",
 	}
 	var stderr bytes.Buffer
 	got, err := parseFlags([]string{"--release-version", "2.0.0"}, func(name string) string { return env[name] }, &stderr)
@@ -175,14 +177,14 @@ func TestFlagsComeFromTheEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.namespace != "ns" || got.releaseVersion != "2.0.0" || got.installConfigName != "facts" || got.allowListName != "images" ||
-		got.interval != 45*time.Second || got.releaseMaxAge != time.Hour || !got.allowUnenforcedSigsum {
+		got.interval != 45*time.Second || got.releaseMaxAge != time.Hour || !got.allowUnenforcedSigsum || got.resetFloorForRoot != "sha256:from-env" {
 		t.Errorf("flags = %+v", got)
 	}
 	defaults, err := parseFlags(nil, func(string) string { return "" }, &stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if defaults.allowUnenforcedSigsum || defaults.updatePolicy != string(releaseverifier.UpdatePolicyManual) ||
+	if defaults.allowUnenforcedSigsum || defaults.resetFloorForRoot != "" || defaults.updatePolicy != string(releaseverifier.UpdatePolicyManual) ||
 		defaults.releaseMaxAge != DefaultReleaseMaxAge || defaults.interval != DefaultInterval {
 		t.Errorf("defaults = %+v", defaults)
 	}

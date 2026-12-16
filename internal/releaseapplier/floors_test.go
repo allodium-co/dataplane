@@ -3,6 +3,7 @@ package releaseapplier
 import (
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/allodium-co/dataplane/internal/releasetrust"
@@ -142,38 +143,117 @@ func TestPinnedAncestorCannotPassTheActiveRootFloor(t *testing.T) {
 	h.api.drop(releasePath("1.1.0"))
 	h.api.forgetWrites()
 	h.wantBlocked(string(releasetrust.ReasonRollback))
+	delete(h.feed.targets, "releases/stable/1.1.0.json")
+	h.publish("1.2.0", 1)
+	h.resetFloorForPinnedRoot()
+	if status := h.wantBlocked(string(releasetrust.ReasonRollback)); !strings.Contains(status.Message, "active root") {
+		t.Errorf("message = %q", status.Message)
+	}
 	h.wantNoPlatformWrites()
 }
 
-func TestUnrelatedRootStartsItsOwnSequenceButKeepsTheVersion(t *testing.T) {
-	t.Parallel()
-	for _, policy := range []releaseverifier.UpdatePolicy{releaseverifier.UpdatePolicyManual, releaseverifier.UpdatePolicyAuto} {
-		t.Run(string(policy), func(t *testing.T) {
-			t.Parallel()
-			h := newHarness(t, installing("1.1.0"))
-			h.publish("1.1.0", 5)
-			h.wantApplied("1.1.0")
-			h.feed = newSignedFeed(t, h.clock.Now(), releasetrust.LogProofRequired)
-			h.cfg.PinnedRoot = h.feed.pinnedRoot
-			h.restart()
-			h.api.drop(releasePath("1.1.0"))
-			h.reconfigure(policy, "1.0.0")
-			h.publish("1.0.0", 1)
-			h.api.forgetWrites()
-			if status := h.tick(); status.Applied.Version != "1.1.0" {
-				t.Fatalf("applied = %+v, want 1.1.0 kept", status.Applied)
-			}
-			h.wantNoPlatformWrites()
+func (h *harness) pinUnrelatedRoot() {
+	h.t.Helper()
+	h.feed = newSignedFeed(h.t, h.clock.Now(), releasetrust.LogProofRequired)
+	h.cfg.PinnedRoot = h.feed.pinnedRoot
+	h.restart()
+	h.api.drop(releasePath(h.status().Applied.Version))
+}
 
-			h.reconfigure(policy, "1.1.1")
-			h.publish("1.1.1", 2)
-			status := h.wantApplied("1.1.1")
-			if len(status.Floors) != 2 || status.Floors[0].Sequence != 5 || status.Floors[1].Sequence != 2 {
-				t.Errorf("floors = %+v, want one for each root", status.Floors)
-			}
-			h.wantWritten(http.MethodPatch+" "+webPath, true)
-		})
+func (h *harness) resetFloorForPinnedRoot() {
+	h.t.Helper()
+	h.cfg.ResetFloorForRoot = h.applier.pinned
+	h.restart()
+}
+
+func knownRootWithAReleaseOfAnotherApplied(t *testing.T) *harness {
+	t.Helper()
+	h := newHarness(t, installing("1.0.0"))
+	known := h.feed
+	h.publish("1.0.0", 2)
+	h.wantApplied("1.0.0")
+	h.pinUnrelatedRoot()
+	h.resetFloorForPinnedRoot()
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.1.0")
+	h.publish("1.1.0", 50)
+	h.wantApplied("1.1.0")
+	h.feed = known
+	h.cfg.PinnedRoot = known.pinnedRoot
+	h.cfg.ResetFloorForRoot = ""
+	h.restart()
+	h.api.drop(releasePath("1.1.0"))
+	return h
+}
+
+func unknownRootAfter(t *testing.T, sequence int64) *harness {
+	t.Helper()
+	h := newHarness(t, installing("1.1.0"))
+	h.publish("1.1.0", sequence)
+	h.wantApplied("1.1.0")
+	h.pinUnrelatedRoot()
+	return h
+}
+
+func TestVersionFloorHoldsUnderEveryRoot(t *testing.T) {
+	t.Parallel()
+	roots := map[string]func(t *testing.T) *harness{
+		"known root": knownRootWithAReleaseOfAnotherApplied,
+		"unknown root": func(t *testing.T) *harness {
+			return unknownRootAfter(t, 2)
+		},
+		"unknown root with the reset": func(t *testing.T) *harness {
+			h := unknownRootAfter(t, 50)
+			h.resetFloorForPinnedRoot()
+			return h
+		},
 	}
+	for name, pinRoot := range roots {
+		for _, policy := range []releaseverifier.UpdatePolicy{releaseverifier.UpdatePolicyManual, releaseverifier.UpdatePolicyAuto} {
+			t.Run(name+" under "+string(policy), func(t *testing.T) {
+				t.Parallel()
+				h := pinRoot(t)
+				h.reconfigure(policy, "1.0.9")
+				h.publish("1.0.9", 3)
+				h.api.forgetWrites()
+				status := h.tick()
+				if status.Applied.Version != "1.1.0" {
+					t.Fatalf("applied = %+v, want 1.1.0 kept", status.Applied)
+				}
+				if policy == releaseverifier.UpdatePolicyManual && !strings.Contains(status.Message, "older than running version 1.1.0") {
+					t.Errorf("message = %q, want the version named", status.Message)
+				}
+				if strings.Contains(status.Message, ResetFloorVariable+"=") {
+					t.Errorf("message = %q, want no advice to reset a floor the reset does not lift", status.Message)
+				}
+				h.wantNoPlatformWrites()
+
+				h.reconfigure(policy, "1.1.1")
+				h.publish("1.1.1", 4)
+				h.wantApplied("1.1.1")
+				h.wantWritten(http.MethodPatch+" "+webPath, true)
+			})
+		}
+	}
+}
+
+func TestUnrelatedRootStartsItsOwnSequenceOnlyWhenTold(t *testing.T) {
+	t.Parallel()
+	h := unknownRootAfter(t, 5)
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.1.1")
+	h.publish("1.1.1", 1)
+	h.api.forgetWrites()
+	setting := ResetFloorVariable + "=" + h.applier.pinned
+	if status := h.wantBlocked(string(releasetrust.ReasonRollback)); !strings.HasSuffix(status.Message, setting) {
+		t.Errorf("message = %q, want it to end with %s", status.Message, setting)
+	}
+	h.wantNoPlatformWrites()
+
+	h.resetFloorForPinnedRoot()
+	status := h.wantApplied("1.1.1")
+	if len(status.Floors) != 2 || status.Floors[0].Sequence != 5 || status.Floors[1].Sequence != 1 {
+		t.Errorf("floors = %+v, want one for each root", status.Floors)
+	}
+	h.wantWritten(http.MethodPatch+" "+webPath, true)
 }
 
 func TestReturningToAnEarlierRootKeepsItsFloor(t *testing.T) {
@@ -183,10 +263,8 @@ func TestReturningToAnEarlierRootKeepsItsFloor(t *testing.T) {
 	h.publish("1.1.0", 5)
 	h.wantApplied("1.1.0")
 
-	h.feed = newSignedFeed(t, h.clock.Now(), releasetrust.LogProofRequired)
-	h.cfg.PinnedRoot = h.feed.pinnedRoot
-	h.restart()
-	h.api.drop(releasePath("1.1.0"))
+	h.pinUnrelatedRoot()
+	h.resetFloorForPinnedRoot()
 	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.1.1")
 	h.publish("1.1.1", 1)
 	h.wantApplied("1.1.1")
@@ -200,4 +278,24 @@ func TestReturningToAnEarlierRootKeepsItsFloor(t *testing.T) {
 	h.api.forgetWrites()
 	h.wantBlocked(string(releasetrust.ReasonRollback))
 	h.wantNoPlatformWrites()
+}
+
+func TestUnknownRootMustPassTheHighestFloorOfAnyRoot(t *testing.T) {
+	t.Parallel()
+	h := unknownRootAfter(t, 50)
+	h.resetFloorForPinnedRoot()
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.1.1")
+	h.publish("1.1.1", 3)
+	h.wantApplied("1.1.1")
+
+	h.pinUnrelatedRoot()
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.1.2")
+	h.publish("1.1.2", 40)
+	h.publish("1.2.0", 60)
+	h.api.forgetWrites()
+	h.wantBlocked(string(releasetrust.ReasonRollback))
+	h.wantNoPlatformWrites()
+
+	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.2.0")
+	h.wantApplied("1.2.0")
 }
