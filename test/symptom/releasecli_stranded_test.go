@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -44,10 +43,10 @@ func (o *upgradeChainOperator) addArgs(version string, sequence, upgradeFrom int
 	return []string{"add-release", "--repo", o.repoDir, "--manifest", o.manifest(version)}
 }
 
-func (o *upgradeChainOperator) revokeArgs(version string, sequence int64, extra ...string) []string {
+func (o *upgradeChainOperator) revokeNeededReleaseArgs(extra ...string) []string {
 	return append([]string{
-		"root", "revoke", "--repo", o.repoDir, "--digest", string(o.digests[version]), "--version", version,
-		"--sequence", strconv.FormatInt(sequence, 10), "--min-replacement-sequence", strconv.FormatInt(sequence+1, 10),
+		"root", "revoke", "--repo", o.repoDir, "--digest", string(o.digests["1.0.1"]), "--version", "1.0.1",
+		"--sequence", "2", "--min-replacement-sequence", "3",
 		"--reason", "defect", "--sign-key", o.key("r1"), "--sign-key", o.key("r2"),
 	}, extra...)
 }
@@ -92,12 +91,12 @@ func TestReleaseCLIKeepsAPathToEveryReleaseThatNeedsAnEarlierOne(t *testing.T) {
 
 	t.Run("revoking the only release that leads to a newer one is refused", func(t *testing.T) {
 		o := withOnlyOnePath(t)
-		o.mustRefuse("1.0.2 ("+string(o.digests["1.0.2"])+")", o.revokeArgs("1.0.1", 2)...)
+		o.mustRefuse("1.0.2 ("+string(o.digests["1.0.2"])+")", o.revokeNeededReleaseArgs()...)
 	})
 
 	t.Run("an emergency revocation goes through and names what it strands", func(t *testing.T) {
 		o := withOnlyOnePath(t)
-		o.mustPrint("1.0.2 ("+string(o.digests["1.0.2"])+")", o.revokeArgs("1.0.1", 2, "--allow-stranded")...)
+		o.mustPrint("1.0.2 ("+string(o.digests["1.0.2"])+")", o.revokeNeededReleaseArgs("--allow-stranded")...)
 		o.assertRevoked("1.0.1")
 	})
 
@@ -107,14 +106,14 @@ func TestReleaseCLIKeepsAPathToEveryReleaseThatNeedsAnEarlierOne(t *testing.T) {
 		o.mustRun(o.addArgs("1.0.1", 2, 0)...)
 		o.mustRun(o.addArgs("1.0.2", 3, 0)...)
 		o.mustRun(o.addArgs("1.0.3", 4, 2)...)
-		o.mustRun(o.revokeArgs("1.0.1", 2)...)
+		o.mustRun(o.revokeNeededReleaseArgs()...)
 		o.assertRevoked("1.0.1")
 	})
 
 	t.Run("revoking is allowed once a newer release takes installs past the stranded one", func(t *testing.T) {
 		o := withOnlyOnePath(t)
 		o.mustRun(o.addArgs("1.0.3", 4, 0)...)
-		o.mustRun(o.revokeArgs("1.0.1", 2)...)
+		o.mustRun(o.revokeNeededReleaseArgs()...)
 		o.assertRevoked("1.0.1")
 	})
 
