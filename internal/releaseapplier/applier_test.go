@@ -347,7 +347,7 @@ func TestMigrationBaseMustBeAppliedFirst(t *testing.T) {
 		h.publish("1.0.0", 1)
 		h.wantApplied("1.0.0")
 		h.publish("2.0.0", 3, fromVersion)
-		if status := h.wantBlocked(ReasonRequiresVersion); !strings.Contains(status.Message, "needs 1.5.0, the install has 1.0.0: apply 1.5.0 first") {
+		if status := h.wantBlocked(ReasonRequiresVersion); !strings.Contains(status.Message, "needs 1.5.0, the install has 1.0.0: apply a release with version 1.5.0 or higher first") {
 			t.Errorf("message = %q", status.Message)
 		}
 	})

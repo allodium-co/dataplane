@@ -63,7 +63,7 @@ func TestEvaluateRequirements(t *testing.T) {
 		"unreadable cluster":           {func(r *RunningInstall) { r.KubeVersion = "v9.x" }, []string{"kubernetes"}, "the cluster has v9.x"},
 		"short cluster":                {func(r *RunningInstall) { r.KubeVersion = "v9" }, []string{"kubernetes"}, "the cluster has v9"},
 		"unknown cluster":              {func(r *RunningInstall) { r.KubeVersion = "" }, []string{"kubernetes"}, "the API server did not report the cluster's version"},
-		"old applied version":          {func(r *RunningInstall) { r.Version = "1.4.0" }, []string{"requires_from_version"}, "requires_from_version needs 1.5.0, the install has 1.4.0: apply 1.5.0 first"},
+		"old applied version":          {func(r *RunningInstall) { r.Version = "1.4.0" }, []string{"requires_from_version"}, "requires_from_version needs 1.5.0, the install has 1.4.0: apply a release with version 1.5.0 or higher first"},
 		"unknown applied":              {func(r *RunningInstall) { r.Version = "" }, []string{"requires_from_version"}, "the applied version is unknown"},
 		"half-installed first release": {func(r *RunningInstall) { r.Version, r.Sequence, r.HalfInstalledFirst = "", 0, "1.4.0" }, []string{"upgrade_from_sequence", "requires_from_version"}, "the first release 1.4.0 is only half-installed: complete it first"},
 		"several at once":              {func(r *RunningInstall) { r.CRDRevision, r.KubeVersion = 1, "" }, []string{"crd_revision", "kubernetes"}, "; kubernetes needs 1.31"},
