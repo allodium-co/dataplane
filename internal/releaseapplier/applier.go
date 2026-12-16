@@ -323,7 +323,7 @@ func (s *session) reconcileWithoutCandidates(ctx context.Context, filter release
 		return s.failedOutcome(), nil
 	}
 	if !found && refusal == nil {
-		return s.idle(ctx, filter), nil
+		return s.idle(ctx, filter.idleMessage(s.state.Status.Applied, sel.whyNamedIsBlocked)), nil
 	}
 	if refusal == nil {
 		return s.execute(ctx, next)
@@ -381,10 +381,10 @@ func (s *session) releaseFilter() releaseFilter {
 	}
 }
 
-func (s *session) idle(ctx context.Context, filter releaseFilter) outcome {
+func (s *session) idle(ctx context.Context, message string) outcome {
 	s.reportDrift(ctx)
 	applied := s.state.Status.Applied
-	result := outcome{phase: PhaseIdle, message: filter.idleMessage(applied)}
+	result := outcome{phase: PhaseIdle, message: message}
 	if applied != nil {
 		result.target = &Target{Version: applied.Version, Digest: applied.Digest}
 	}

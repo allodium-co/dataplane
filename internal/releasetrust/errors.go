@@ -34,6 +34,8 @@ type RefusalError struct {
 	Hold   *Hold
 	Digest release.Digest
 	Cause  error
+
+	StatedBySignedData bool
 }
 
 type Warning struct {
@@ -65,6 +67,20 @@ func refuse(reason Reason, detail string, cause error) error {
 		Detail: detail,
 		Cause:  cause,
 	}
+}
+
+func refuseBySignedData(reason Reason, detail string, cause error) error {
+	return &RefusalError{
+		Reason:             reason,
+		Detail:             detail,
+		Cause:              cause,
+		StatedBySignedData: true,
+	}
+}
+
+func PassedOverBySignedData(err error) bool {
+	var r *RefusalError
+	return errors.As(err, &r) && r.StatedBySignedData
 }
 
 func ReasonOf(err error) (Reason, bool) {
