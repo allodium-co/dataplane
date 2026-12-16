@@ -95,6 +95,32 @@ func TestARecordThatHidesWhatRunsDoesNotLetAReleaseSkipOne(t *testing.T) {
 			h.wantApplierRefusesOnItsOwn("1.0.2", 3, next, tc.reason, tc.mention, "release 1.0.0 still runs")
 		})
 	}
+	t.Run("names a newer version with the digest that runs", func(t *testing.T) {
+		t.Parallel()
+		h := newApplierHarness(t, withoutAutomaticRollback)
+		h.offer("1.0.0", 1)
+		h.wantApplied("1.0.0")
+		h.offer("1.0.1", 2)
+		h.failMigrate()
+		next := h.publish("1.0.6", 6, needingVersion("1.0.5"))
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Version = "1.0.5" })
+		h.verifierPoll()
+		if gate := h.gateOf("1.0.6"); gate.Promoted {
+			t.Errorf("gate of 1.0.6 = %+v, want it not promoted", gate)
+		}
+		h.wantApplierRefusesOnItsOwn("1.0.6", 6, next, releaseapplier.ReasonRequiresVersion, "needs 1.0.5, the install has 1.0.1")
+	})
+	t.Run("names a higher sequence for the release that runs", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdateHarness(t)
+		next := h.publish("1.0.6", 6, needingSequence(5))
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Sequence = 5 })
+		h.verifierPoll()
+		if gate := h.gateOf("1.0.6"); gate.Promoted || !slices.Equal(gate.WaitingFor, []string{"requirements"}) {
+			t.Errorf("gate of 1.0.6 = %+v, want it to wait for the requirements only", gate)
+		}
+		h.wantApplierRefusesOnItsOwn("1.0.6", 6, next, releaseapplier.ReasonRequirementsUnmet, "upgrade_from_sequence needs 5, the install has 1")
+	})
 	t.Run("control: emptied, the release needs no other", func(t *testing.T) {
 		t.Parallel()
 		h := newUpdateHarness(t)
@@ -208,4 +234,50 @@ func TestAnUpdateCutShortGoesOnWhateverIsOfferedMeanwhile(t *testing.T) {
 		h.wantApplied("1.0.1")
 		h.wantWorkloadsOf("1.0.1")
 	})
+}
+
+func TestARecordLostHalfwayAnUpdateIsMadeAgain(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t, installing("0.9.5"))
+	h.offer("0.9.5", 1, withSecondWorkload)
+	h.wantApplied("0.9.5")
+	h.restart(installing("1.0.0"))
+	installed := h.offer("1.0.0", 2, withSecondWorkload, needingSequence(1))
+	h.wantApplied("1.0.0")
+	h.restart(installing("1.0.1"))
+	h.offer("1.0.1", 3, withSecondWorkload, needingSequence(1))
+	h.crashHalfway()
+	h.emptyRecord()
+
+	h.restart(installing("1.0.0"))
+	h.approve("1.0.0", installed, "")
+	h.verifierPoll()
+	h.forgePromotion("1.0.0", 2, installed)
+	h.wantApplied("1.0.0")
+	h.wantWorkloadsOf("1.0.0")
+}
+
+func TestAnUpdateUnderWayWhenThePinnedRootChangesCanBeCompleted(t *testing.T) {
+	t.Parallel()
+	for name, newer := range map[string]bool{"nothing newer": false, "a newer release is out": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newApplierHarness(t, withoutAutomaticRollback)
+			h.offer("1.0.0", 1)
+			h.wantApplied("1.0.0")
+			h.offer("1.0.1", 2)
+			h.failMigrate()
+			h.changeFeed(func(repo *testReleaseRepo) { h.pin(repo.rotateRoot()) })
+			if newer {
+				h.publish("1.0.2", 3)
+			}
+			h.restart(withPolicy(releaseverifier.UpdatePolicyManual), installing("1.0.1"))
+			h.gate = h.gateWithoutSoaks()
+			h.verifierPoll()
+			assertGate(t, getReleaseFromEnvtest(t, h.updaterNS, "release-1.0.1"), true)
+			h.patch(h.statePath(), `{"metadata":{"annotations":{"`+releaseapplier.RetryAnnotation+`":"1"}}}`)
+			h.wantApplied("1.0.1")
+			h.wantWorkloadsOf("1.0.1")
+		})
+	}
 }

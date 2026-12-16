@@ -615,10 +615,16 @@ show it. One of these must hold:
 - Every workload that shows a version, in its `helm.sh/chart` label, shows that
   release's version, and at least one does.
 - An update started from it and is not finished. Then every workload with the
-  annotation `allodium.io/updated-from` names that release, and either a
-  workload still shows its version, or the release is already on the list. The
-  annotation can therefore keep a release on the list, but one that is left
-  behind can't add a release by itself.
+  annotation `allodium.io/updated-from` names that release, and the signed feed
+  has a release with the recorded version and digest together.
+
+Its images are added to the list only when a workload shows its version, or when
+the release is already on the list. The annotation can therefore keep a release
+on the list, but one that is left behind can't add a release by itself.
+
+The sequence of the installed release is the signed one from the feed, never the
+one in the record. A release older than the newest version that the workloads
+show always needs a `ReleaseApproval`.
 
 Otherwise the installed release is unknown. The verifier logs a warning with the
 recorded version and what runs. It lists no images because of the record,
@@ -696,7 +702,9 @@ Do this only when there is no backup. The policy stays on here too.
 
 1. Stop the release applier.
 2. Set `release_version` to the version that runs now and run
-   `terraform apply`. If that starts the applier, stop it again.
+   `terraform apply`. If that starts the applier, stop it again. When an update
+   stopped halfway and two versions run, use the older one. It needs a
+   `ReleaseApproval`.
 3. Save an empty record as `platform.yaml`:
 
    ```yaml

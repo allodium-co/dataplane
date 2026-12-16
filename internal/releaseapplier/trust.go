@@ -242,7 +242,7 @@ func (s *session) installToUpgradeFrom(verified verifiedRelease, running running
 		recorded.HalfInstalledFirst = op.Version
 		return recorded, ""
 	}
-	if s.recordAgreesWith(running, verified.manifest.Version) {
+	if s.recordAgreesWith(running, verified) {
 		return recorded, ""
 	}
 	lowest := running.ascending[0]
@@ -250,12 +250,20 @@ func (s *session) installToUpgradeFrom(verified verifiedRelease, running running
 	return releaseverifier.NewRunningInstall(s.facts, shown, 0), s.howToRecord(lowest)
 }
 
-func (s *session) recordAgreesWith(running runningVersions, installing string) bool {
+func (s *session) recordAgreesWith(running runningVersions, verified verifiedRelease) bool {
+	installing := verified.manifest.Version
 	if running.includeNoneBut(installing) {
 		return true
 	}
 	applied := s.state.Status.Applied
-	return applied != nil && (running.areAllAtLeast(applied.Version) || running.onlyOrigin() == applied.Digest)
+	if applied == nil {
+		return running.areAllAtLeast(installing)
+	}
+	return running.areAllAtLeast(applied.Version) || verified.recordIsSigned() && running.onlyOrigin() == applied.Digest
+}
+
+func (v verifiedRelease) recordIsSigned() bool {
+	return v.runningSequence > 0
 }
 
 func (s *session) howToRecord(lowest string) string {

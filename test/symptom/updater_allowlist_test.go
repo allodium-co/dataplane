@@ -224,15 +224,18 @@ func TestPatchPublishedDuringAnUpdateIsStillPromoted(t *testing.T) {
 
 func TestLeftoverOriginDoesNotBringAReplacedReleaseBack(t *testing.T) {
 	t.Parallel()
-	h := newApplierHarness(t)
+	h := newApplierHarness(t, withPolicy(releaseverifier.UpdatePolicyPatchAuto))
+	h.gate = h.gateWithoutSoaks()
 	verifier := h.newVerifier()
-	h.publish("1.0.0", 1, withSecondWorkload)
+	h.approve("1.0.0", h.publish("1.0.0", 1, withSecondWorkload), "")
 	h.poll(verifier)
 	replaced := *h.wantApplied("1.0.0").Applied
-	h.publish("1.1.0", 2, withSecondWorkload, withAnotherImage)
+	h.approve("1.1.0", h.publish("1.1.0", 2, withSecondWorkload, withAnotherImage), "")
 	h.poll(verifier)
 	h.wantApplied("1.1.0")
 	h.poll(verifier)
+	h.publish("1.0.1", 3)
+	h.publish("1.1.1", 4)
 	h.wantAllowed("completed", onlyNewAllowed)
 
 	for _, workload := range h.workloads() {
@@ -242,10 +245,59 @@ func TestLeftoverOriginDoesNotBringAReplacedReleaseBack(t *testing.T) {
 	for name, polling := range map[string]*releaseverifier.Verifier{"the same verifier": verifier, "a restarted one": h.newVerifier()} {
 		h.poll(polling)
 		h.wantAllowed(name, onlyNewAllowed)
-		h.wantCountedAsInstalled(name, "")
+		assertGate(t, getReleaseFromEnvtest(t, h.updaterNS, "release-1.0.1"), false, releaseverifier.WaitReasonApproval)
+		assertGate(t, getReleaseFromEnvtest(t, h.updaterNS, "release-1.1.1"), false, releaseverifier.WaitReasonApproval)
 	}
 	listed := getEnvtestImageAllowListSpec(t, h.updaterNS, releaseverifier.AllowListObjectName).VerifiedReleases
 	if _, found := listed[replaced.Digest]; found || len(listed) != 1 {
 		t.Errorf("listed releases = %v, want only 1.1.0 and not %s", slices.Collect(maps.Keys(listed)), release.Digest(replaced.Digest))
 	}
+}
+
+func TestARecordWithTheVersionOfAnotherReleasePromotesNothing(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t, withPolicy(releaseverifier.UpdatePolicyPatchAuto), withoutAutomaticRollback)
+	h.gate = h.gateWithoutSoaks()
+	verifier := h.newVerifier()
+	h.approve("1.0.0", h.publish("1.0.0", 1), "")
+	h.poll(verifier)
+	h.wantApplied("1.0.0")
+	h.publish("1.0.1", 2)
+	h.poll(verifier)
+	h.failMigrate()
+	h.publish("1.1.1", 4, withAnotherImage)
+	wantWaiting := func(step, reason string) {
+		t.Helper()
+		h.poll(verifier)
+		assertGate(t, getReleaseFromEnvtest(t, h.updaterNS, "release-1.1.1"), false, reason)
+		h.wantAllowed(step, map[string]bool{appDigest: true, unapprovedDigest: false})
+	}
+	wantWaiting("before", releaseverifier.WaitReasonApproval)
+	h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Version = "1.1.0" })
+	wantWaiting("forged", releaseverifier.WaitReasonInstalledUnknown)
+	h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Version = "1.0.0" })
+	wantWaiting("restored", releaseverifier.WaitReasonApproval)
+}
+
+func TestAFixIsInstalledWhenTheUpdateFailedAndTheOldReleaseIsRevoked(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.gate = h.gateWithoutSoaks()
+	verifier := h.newVerifier()
+	revoked := h.publish("1.0.0", 1)
+	h.poll(verifier)
+	h.wantApplied("1.0.0")
+	h.publish("1.0.1", 2, withAnotherImage)
+	h.poll(verifier)
+	h.revoke("1.0.0", 1, revoked)
+	h.poll(verifier)
+	h.failMigrate()
+	h.publish("1.0.2", 3, withAnotherImage)
+	for name, polling := range map[string]*releaseverifier.Verifier{"the same verifier": verifier, "a restarted one": h.newVerifier()} {
+		h.poll(polling)
+		h.wantAllowed(name, onlyNewAllowed)
+		assertGate(t, getReleaseFromEnvtest(t, h.updaterNS, "release-1.0.2"), true)
+	}
+	h.wantApplied("1.0.2")
+	h.wantWorkloadsOf("1.0.2")
 }

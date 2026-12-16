@@ -115,6 +115,13 @@ func (r *runningWorkloads) wereUpdatedFrom(digest release.Digest) bool {
 	return digest.Valid() && len(r.origins) == 1 && r.origins[0] == string(digest)
 }
 
+func (r *runningWorkloads) newest() string {
+	if len(r.versions) == 0 {
+		return ""
+	}
+	return slices.MaxFunc(r.versions, compareRunning)
+}
+
 func (v *Verifier) readRunningWorkloads(ctx context.Context) (runningWorkloads, error) {
 	if v.cfg.Workloads == nil {
 		return runningWorkloads{}, errors.New("no reader for the running workloads is configured")
@@ -141,44 +148,34 @@ func distinctNamespaces(byRole map[string]string) []string {
 	return slices.Compact(namespaces)
 }
 
-func (v *Verifier) runningWorkloadsConfirm(ctx context.Context, recorded InstalledRelease) bool {
-	running, err := v.readRunningWorkloads(ctx)
-	confirmed := false
-	if err == nil {
-		confirmed, err = v.confirms(ctx, running, recorded)
-	}
-	if err != nil {
-		slog.Warn("release verifier could not check the recorded release against what runs", "recorded", recorded.Version, "err", err)
+func (v *Verifier) confirms(ctx context.Context, running runningWorkloads, recorded InstalledRelease) bool {
+	return running.showOnly(recorded.Version) || running.wereUpdatedFrom(recorded.Digest) && v.feedSigns(ctx, recorded)
+}
+
+func (v *Verifier) feedSigns(ctx context.Context, recorded InstalledRelease) bool {
+	if v.repo == nil {
 		return false
 	}
-	if !confirmed {
-		slog.Warn("release verifier does not count the recorded release as installed, because the running workloads do not show it",
-			"recorded", recorded.Version, "running", running.versions, "updated_from", running.origins)
+	req := v.buildTrustRequest(ctx)
+	req.RunningVersion, req.RunningDigest, req.RunningSequence = recorded.Version, recorded.Digest, 0
+	res, err := releasetrust.Refresh(ctx, v.repo, req)
+	v.keepMetadata(res)
+	if err != nil {
+		slog.Warn("release verifier could not check the recorded release against the feed", "recorded", recorded.Version, "err", err)
+		return false
 	}
-	return confirmed
+	return res.RunningSequence > 0
 }
 
-func (v *Verifier) confirms(ctx context.Context, running runningWorkloads, recorded InstalledRelease) (bool, error) {
-	if running.showOnly(recorded.Version) {
-		return true, nil
-	}
-	if !running.wereUpdatedFrom(recorded.Digest) {
-		return false, nil
-	}
-	if running.show(recorded.Version) {
-		return true, nil
-	}
-	return v.alreadyLists(ctx, recorded.Digest)
-}
-
-func (v *Verifier) alreadyLists(ctx context.Context, digest release.Digest) (bool, error) {
+func (v *Verifier) alreadyLists(ctx context.Context, digest release.Digest) bool {
 	if v.cfg.AllowList == nil {
-		return false, nil
+		return false
 	}
 	spec, err := v.getAllowListSpec(ctx)
 	if err != nil {
-		return false, err
+		slog.Warn("release verifier could not read which releases are on the image allow-list", "err", err)
+		return false
 	}
 	listed, found := spec.VerifiedReleases[string(digest)]
-	return found && listed.PinnedRootFingerprint == pinnedRootFingerprint(v.cfg.PinnedRoot), nil
+	return found && listed.PinnedRootFingerprint == pinnedRootFingerprint(v.cfg.PinnedRoot)
 }

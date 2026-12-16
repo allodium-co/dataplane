@@ -1,6 +1,7 @@
 package releaseverifier
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -8,8 +9,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 )
 
 func TestChartVersion(t *testing.T) {
@@ -68,57 +71,83 @@ func workloadsOf(versions ...string) stubWorkloads {
 
 func TestTheRecordCountsOnlyWhenWhatRunsShowsIt(t *testing.T) {
 	t.Parallel()
-	pinnedRoot := []byte("root")
-	recorded, other := testDigest("a"), testDigest("b")
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepo(t, now)
+	signed := feed.publish(sampleManifest("1.0.0", 1, nil), true, feed.targetKeys[:2]).Digest()
+	recorded, other := string(signed), testDigest("b")
 	listedUnder := func(root, digest string) AllowListStore {
 		return newMemAllowListStore(ImageAllowListSpec{VerifiedReleases: map[string]VerifiedRelease{digest: {PinnedRootFingerprint: root}}})
 	}
-	listed := listedUnder(pinnedRootFingerprint(pinnedRoot), recorded)
+	listed := listedUnder(pinnedRootFingerprint(feed.pinnedRoot), recorded)
 	foreign := ownedWorkload("1.1.0", other)
 	foreign.Labels[OwnerLabelKey] = "someone"
+	items := func(workloads ...Workload) stubWorkloads { return stubWorkloads{items: workloads} }
+	halfway := items(ownedWorkload("1.0.0", ""), ownedWorkload("1.1.0", recorded))
+	updated := items(ownedWorkload("1.1.0", recorded))
+	broken := newTestFeedRepo(t, now)
+	broken.files = nil
 	for name, tc := range map[string]struct {
 		workloads WorkloadReader
+		version   string
 		digest    string
 		list      AllowListStore
-		confirmed bool
+		repo      releasetrust.Repository
+		newest    string
+		lists     bool
 	}{
-		"only it runs": {workloads: workloadsOf("1.0.0", "1.0.0"), confirmed: true},
-		"only it runs, beside one without a version": {workloads: workloadsOf("1.0.0", ""), confirmed: true},
-		"only it runs, with the origin of another":   {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.0.0", other)}}, confirmed: true},
-		"a workload of someone else does not count":  {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.0.0", ""), foreign}}, confirmed: true},
-		"only a workload of someone else shows it":   {workloads: stubWorkloads{items: []Workload{{Labels: map[string]string{ChartLabel: "app-1.0.0"}}}}, list: listed},
+		"only it runs": {workloads: workloadsOf("1.0.0", "1.0.0"), newest: "1.0.0", lists: true},
+		"only it runs, beside one without a version": {workloads: workloadsOf("1.0.0", ""), newest: "1.0.0", lists: true},
+		"only it runs, with the origin of another":   {workloads: items(ownedWorkload("1.0.0", other)), newest: "1.0.0", lists: true},
+		"only it runs, the feed unreadable":          {workloads: workloadsOf("1.0.0"), repo: broken.fsRepo(), newest: "1.0.0", lists: true},
+		"a workload of someone else does not count":  {workloads: items(ownedWorkload("1.0.0", ""), foreign), newest: "1.0.0", lists: true},
+		"only a workload of someone else shows it":   {workloads: items(Workload{Labels: map[string]string{ChartLabel: "app-1.0.0"}}), list: listed},
 		"another runs":                                    {workloads: workloadsOf("1.1.0"), list: listed},
 		"another runs beside it":                          {workloads: workloadsOf("1.0.0", "1.1.0"), list: listed},
 		"nothing shows a version":                         {workloads: workloadsOf(""), list: listed},
 		"nothing runs":                                    {workloads: stubWorkloads{}, list: listed},
-		"halfway an update from it":                       {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.0.0", ""), ownedWorkload("1.1.0", recorded)}}, confirmed: true},
-		"halfway an update from another":                  {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.0.0", ""), ownedWorkload("1.1.0", other)}}, list: listed},
-		"halfway, with two origins":                       {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.0.0", recorded), ownedWorkload("1.1.0", other)}}, list: listed},
-		"halfway, with a malformed digest":                {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.0.0", ""), ownedWorkload("1.1.0", "recorded")}}, digest: "recorded"},
-		"every workload updated from it, still listed":    {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.1.0", recorded)}}, list: listed, confirmed: true},
-		"every workload updated from it, not listed":      {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.1.0", recorded)}}, list: listedUnder(pinnedRootFingerprint(pinnedRoot), other)},
-		"every workload updated from it, under a root":    {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.1.0", recorded)}}, list: listedUnder(testDigest("9"), recorded)},
-		"every workload updated from it, without a list":  {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.1.0", recorded)}}},
-		"every workload updated from it, list unreadable": {workloads: stubWorkloads{items: []Workload{ownedWorkload("1.1.0", recorded)}}, list: &memAllowListStore{getErr: errors.New("HTTP 500")}},
+		"halfway an update from it":                       {workloads: halfway, newest: "1.1.0", lists: true},
+		"halfway an update from another":                  {workloads: items(ownedWorkload("1.0.0", ""), ownedWorkload("1.1.0", other)), list: listed},
+		"halfway, with two origins":                       {workloads: items(ownedWorkload("1.0.0", recorded), ownedWorkload("1.1.0", other)), list: listed},
+		"halfway, with a malformed digest":                {workloads: items(ownedWorkload("1.0.0", ""), ownedWorkload("1.1.0", "recorded")), digest: "recorded"},
+		"halfway, with a digest the feed does not sign":   {workloads: items(ownedWorkload("1.0.0", ""), ownedWorkload("1.1.0", other)), digest: other},
+		"halfway, with the version of another release":    {workloads: halfway, version: "1.1.0", list: listed},
+		"halfway, the feed unreadable":                    {workloads: halfway, repo: broken.fsRepo(), list: listed},
+		"every workload updated from it, still listed":    {workloads: updated, list: listed, newest: "1.1.0", lists: true},
+		"every workload updated from it, not listed":      {workloads: updated, list: listedUnder(pinnedRootFingerprint(feed.pinnedRoot), other), newest: "1.1.0"},
+		"every workload updated from it, under a root":    {workloads: updated, list: listedUnder(testDigest("9"), recorded), newest: "1.1.0"},
+		"every workload updated from it, without a list":  {workloads: updated, newest: "1.1.0"},
+		"every workload updated from it, list unreadable": {workloads: updated, list: &memAllowListStore{getErr: errors.New("HTTP 500")}, newest: "1.1.0"},
 		"workloads unreadable":                            {workloads: stubWorkloads{items: workloadsOf("1.0.0").items, err: errors.New("HTTP 403")}, list: listed},
 		"no reader":                                       {list: listed},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			digest := recorded
-			if tc.digest != "" {
-				digest = tc.digest
+			repo := tc.repo
+			if repo == nil {
+				repo = feed.fsRepo()
 			}
-			v := &Verifier{metrics: NewMetrics(), cfg: Config{
-				PinnedRoot: pinnedRoot, RunningVersion: "0.9.0", Render: RenderOptions{NamespaceMap: testNamespaceMap()},
-				Workloads: tc.workloads, AllowList: tc.list,
-				Installed: stubInstalledRelease{installed: InstalledRelease{Version: "1.0.0", Sequence: 1, Digest: release.Digest(digest)}, found: true},
+			v := &Verifier{metrics: NewMetrics(), repo: repo, cfg: Config{
+				PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, RunningVersion: "0.9.0", Render: RenderOptions{NamespaceMap: testNamespaceMap()},
+				Workloads: tc.workloads, AllowList: tc.list, Now: func() time.Time { return now },
+				Installed: stubInstalledRelease{installed: InstalledRelease{
+					Version: cmp.Or(tc.version, "1.0.0"), Sequence: 1, Digest: release.Digest(cmp.Or(tc.digest, recorded)),
+				}, found: true},
 			}}
 			v.resolveInstall(t.Context())
-			if _, known := v.install.Known(); known != tc.confirmed || v.install.Fresh() || (v.status.applied != nil) != tc.confirmed || !v.status.everRead {
-				t.Errorf("install = %+v status = %+v, want it confirmed: %t", v.install, v.status, tc.confirmed)
+			if _, known := v.install.Known(); known != (tc.newest != "") || v.install.newestRunning != tc.newest || v.install.Fresh() || !v.status.everRead {
+				t.Errorf("install = %+v status = %+v, want it known beside %q", v.install, v.status, tc.newest)
+			}
+			if lists := v.status.applied != nil; lists != tc.lists {
+				t.Errorf("may list its images = %t, want %t", lists, tc.lists)
 			}
 		})
+	}
+}
+
+func TestWithoutAFeedAnOriginProvesNothing(t *testing.T) {
+	t.Parallel()
+	if v := (&Verifier{}); v.feedSigns(t.Context(), InstalledRelease{Version: "1.0.0", Digest: release.Digest(testDigest("a"))}) {
+		t.Error("a release counts as signed without a feed")
 	}
 }
 

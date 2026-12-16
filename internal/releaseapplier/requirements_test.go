@@ -84,6 +84,9 @@ func TestWhatRunsDecidesWhatAReleaseMayUpgradeFrom(t *testing.T) {
 			h.api.put(h.t, statefulSetsPath+"/db", releaseWorkload(version, releaseverifier.OwnerLabelValue))
 		}
 	}
+	runsToo := func(version string) func(h *harness) {
+		return func(h *harness) { h.relabelWeb("app-" + version) }
+	}
 	markOrigin := func(h *harness) {
 		origin := h.status().Applied.Digest
 		h.api.edit(webPath, func(o map[string]any) {
@@ -103,7 +106,8 @@ func TestWhatRunsDecidesWhatAReleaseMayUpgradeFrom(t *testing.T) {
 		"recorded and shown":                    {nil, "1.0.0", false, ""},
 		"recorded, a newer one runs too":        {[]func(h *harness){runs("1.5.0")}, "1.0.0", false, ""},
 		"a newer one recorded than runs":        {[]func(h *harness){claimNewer}, "1.0.0", false, "release 1.0.0 still runs"},
-		"a newer one recorded, named as origin": {[]func(h *harness){claimNewer, markOrigin}, "1.5.0", false, ""},
+		"a newer one recorded, named as origin": {[]func(h *harness){claimNewer, markOrigin}, "1.0.0", false, "release 1.0.0 still runs"},
+		"nothing recorded, newer ones run":      {[]func(h *harness){emptied, hideVersions, runs("2.5.0"), runsToo("2.0.0")}, "", true, ""},
 		"a newer one recorded, nothing shown":   {[]func(h *harness){claimNewer, hideVersions}, "1.5.0", false, ""},
 	}
 	for name, tc := range cases {

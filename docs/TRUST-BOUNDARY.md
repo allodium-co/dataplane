@@ -795,8 +795,11 @@ again only when the version Terraform configures changes.
 The release verifier doesn't take the applier's record of the installed release
 on trust. The record counts only when the platform's Deployments and
 StatefulSets show that release: either it is the only version they show, or they
-show that an unfinished update started from it. When they don't, the verifier
-adds nothing to the list on the strength of the record and promotes no update.
+show that an unfinished update started from it and the signed feed has the
+recorded version and digest together. When they don't, the verifier adds nothing
+to the list on the strength of the record and promotes no update. The sequence
+it compares with a release's requirements is the signed one, and a release older
+than what runs needs an approval.
 The mark that an update leaves on the workloads can keep a release that is
 already on the list, but can't bring one back by itself.
 
