@@ -34,7 +34,8 @@ name: Publish data-plane release
 #
 # A published release is never changed. If a person wrote a draft release for
 # the tag, its notes are kept and the module is added to it; publishing it by
-# hand before this workflow does fails the run.
+# hand before this workflow does fails the run. GitHub locks a release when it
+# is published, so everything is uploaded to the draft first.
 #
 # The publish job waits for all six image jobs and module-check, and stamps
 # the chart image digests via scripts/publish-charts.sh, so every published
@@ -1335,10 +1336,19 @@ jobs:
             cmp "${RUNNER_TEMP}/asset" "dist/$2"
           }
 
-          warn_unless_immutable() {
-            if [ "$(gh api "${api}/$1" | jq -r .immutable)" != true ]; then
-              echo "::warning::the GitHub Release of ${GITHUB_REF_NAME} is not immutable: its files can still be replaced. Turn on immutable releases in the repository's settings."
-            fi
+          # Without the repository's immutable releases setting, anyone who can
+          # write to the repository can replace a published module. Only an
+          # admin can read that setting, so this looks at what it does: GitHub
+          # marks the release immutable when it is published. One that is not
+          # goes back to a draft, which customers can't download.
+          require_immutable() {
+            for _ in 1 2 3 4 5; do
+              [ "$(gh api "${api}/$1" | jq -r .immutable)" != true ] || return 0
+              sleep 3
+            done
+            gh api -X PATCH "${api}/$1" -f tag_name="$GITHUB_REF_NAME" -F draft=true >/dev/null ||
+              fail "the GitHub Release of ${GITHUB_REF_NAME} is published and not immutable, and could not be put back to a draft. Put it back by hand, turn on immutable releases in the repository's settings, then use \"Re-run failed jobs\"."
+            fail "immutable releases are off, so the GitHub Release of ${GITHUB_REF_NAME} is back to a draft. Turn them on in the repository's settings, then use \"Re-run failed jobs\"."
           }
 
           (cd dist && echo "${SHA256}  ${archive}" | sha256sum -c -)
@@ -1355,7 +1365,7 @@ jobs:
             if jq -e --arg name "$bundle" 'any(.[0].assets[]; .name == $name)' <<<"$releases" >/dev/null &&
               asset_matches "$id" "$archive"; then
               echo "${GITHUB_REF_NAME} is already published with this module"
-              warn_unless_immutable "$id"
+              require_immutable "$id"
               exit 0
             fi
             fail "the GitHub Release of ${GITHUB_REF_NAME} is already published, without this module: a person published it, or its module differs from this one. A published release is never changed, so release the next patch version, and leave publishing a tag's release to this workflow (a draft with notes is fine)."
@@ -1389,8 +1399,8 @@ jobs:
             -F draft=false -F prerelease="$prerelease" -f make_latest="$make_latest")"
           jq -e --arg tag "$GITHUB_REF_NAME" '.draft == false and .tag_name == $tag' <<<"$published" >/dev/null ||
             fail "GitHub did not publish the release of ${GITHUB_REF_NAME}: $(jq -c '{draft, tag_name}' <<<"$published")"
+          require_immutable "$id"
           echo "published ${archive} on the GitHub Release of ${GITHUB_REF_NAME}"
-          warn_unless_immutable "$id"
 
   # What a customer does, on a fresh runner with no credentials.
   module-public-pull:
