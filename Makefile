@@ -119,8 +119,10 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 #   IMAGE_TAG from make build-dataplane-images.
 # It deploys the images at IMAGE_TAG, by default this checkout's;
 #   IMAGE_TAG=<tag> deploys a build made from another checkout. Every image is
-#   resolved to its digest and pulled onto the kind nodes first, and only the
-#   digest is deployed, so a missing image fails before anything changes.
+#   resolved to its digest in the local registry first, and only the digest is
+#   deployed, so a missing image fails before anything changes. So does a kind
+#   node that cannot pull from that registry: the controlplane repo's
+#   scripts/cluster.sh local-registry sets the nodes up for it.
 #   The marimo image goes into the local charts, whose tool catalog names it;
 #   the others reach the charts through the module's inputs.
 # To put a stack back on the images it ran before, pass the recorded refs: a
@@ -197,8 +199,8 @@ down-tenant:
 #   shared stack lock. Spark Connect clusters and tool sessions the agent has
 #   already spawned keep their image until they are recreated.
 # The registry gives each build the digest that the charts, the agent's tool
-#   catalog and the dev release name it by; scripts/local-images.sh says why the
-#   nodes then need the pull.
+#   catalog and the dev release name it by. The pull onto the nodes only saves
+#   the deploy from waiting for it; scripts/local-images.sh says more.
 # Usage: make build-dataplane-images, then make up-tenant ... IMAGE_TAG=<tag>
 #   from any checkout (this one deploys its own tag by default).
 # ---------------------------------------------------------------------------
@@ -412,8 +414,9 @@ dp-deps:
 # ---------------------------------------------------------------------------
 # chart-registry — start the local OCI registry for the charts and the
 #   data-plane images at https://charts.localhost:5001
-#   (TLS with a mkcert certificate, so helm needs no extra flags). Safe to
-#   re-run. Stop it with: podman stop allodium-chart-registry
+#   (TLS with a mkcert certificate, so helm needs no extra flags), on the kind
+#   network when there is one, so kind nodes can pull from it. Safe to re-run.
+#   Stop it with: podman stop allodium-chart-registry
 # ---------------------------------------------------------------------------
 chart-registry:
 	@bash scripts/local-chart-registry.sh

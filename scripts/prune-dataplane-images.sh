@@ -3,9 +3,9 @@
 # node, the host podman store and the local OCI registry.
 #
 # Every `make build-dataplane-images` tags the images as :<short sha>[-dirty]
-# and pushes them to the registry, and every deploy pulls them onto the node by
-# digest (scripts/local-images.sh). So names pile up in all three stores. This
-# covers these repositories, and no others:
+# pushes them to the registry and pulls them onto the node by digest
+# (scripts/local-images.sh). So names pile up in all three stores. This covers
+# these repositories, and no others:
 #   - charts.localhost:5001/allodium/images/ allodium-agent, spark-connect,
 #     marimo, query-log, issuer and release-verifier, in all three stores;
 #   - localhost/ allodium-agent, spark-connect, allodium-marimo,
@@ -37,7 +37,8 @@
 # run when kubectl cannot reach kind-<cluster>.
 #
 # Node: a digest name carries no tag, so only the cluster or a kept name of the
-# same image keeps it. The next deploy pulls a pruned one again. The node
+# same image keeps it. The kubelet pulls a pruned one again when a pod
+# needs it. The node
 # removes an image with every name it has, which is why an image is kept whole
 # or removed whole, and why a name that is already gone when its turn comes
 # counts as removed. The node refusing to remove an image in use is not an
