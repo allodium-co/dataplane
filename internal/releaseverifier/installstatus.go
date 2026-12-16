@@ -38,15 +38,19 @@ func (v *Verifier) readInstall(ctx context.Context) Install {
 	case !found:
 		return v.configuredInstall(FreshInstall())
 	}
-	return v.statusInstall(applied)
+	return v.statusInstall(ctx, applied)
 }
 
-func (v *Verifier) statusInstall(applied InstalledRelease) Install {
-	v.status = installStatus{applied: &applied, everRead: true}
+func (v *Verifier) statusInstall(ctx context.Context, applied InstalledRelease) Install {
+	v.status.everRead = true
 	if _, err := releasetrust.ParseRunningVersion(applied.Version); err != nil {
 		slog.Warn("release verifier could not read the installed release", "err", err)
 		return UnknownInstall()
 	}
+	if !v.runningWorkloadsConfirm(ctx, applied) {
+		return UnknownInstall()
+	}
+	v.status.applied = &applied
 	if applied.RootFingerprint != "" && applied.RootFingerprint != pinnedRootFingerprint(v.cfg.PinnedRoot) {
 		return KnownInstall(InstalledRelease{Version: applied.Version, Digest: applied.Digest}, nil)
 	}

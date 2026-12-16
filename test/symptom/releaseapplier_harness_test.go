@@ -735,6 +735,7 @@ func (h *applierHarness) newVerifier() *releaseverifier.Verifier {
 			Approvals:          releaseverifier.NewK8sReleaseApprovalStore(h.verifierClient, h.updaterNS),
 			AllowList:          releaseverifier.NewK8sAllowListStore(h.verifierClient, h.updaterNS, releaseverifier.AllowListObjectName),
 			Pods:               releaseverifier.NewK8sPodReader(h.verifierClient),
+			Workloads:          releaseverifier.NewK8sWorkloadReader(h.verifierClient),
 			Installed:          releaseverifier.NewK8sInstalledReleaseReader(h.verifierClient, h.updaterNS),
 			Now:                h.clock.Now,
 		},

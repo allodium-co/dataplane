@@ -356,6 +356,7 @@ func wireDaemonConfig(
 	cfg.CosignPublicKeys = gateCfg.cosignPublicKeys
 	cfg.Approvals = NewK8sReleaseApprovalStore(k8sClient, f.namespace)
 	cfg.Installed = NewK8sInstalledReleaseReader(k8sClient, f.namespace)
+	cfg.Workloads = NewK8sWorkloadReader(k8sClient)
 	cfg.ServerClock = NewK8sServerClock(k8sClient, f.namespace)
 	wireDaemonAllowList(cfg, k8sClient, f.namespace, f.allowListName, policy, platformNS, extraDigests)
 }

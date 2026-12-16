@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -436,9 +437,14 @@ func (v *Verifier) getAllowListSpec(ctx context.Context) (ImageAllowListSpec, er
 func equalAllowListSpec(a, b ImageAllowListSpec) bool {
 	return a.BaselineVersion == b.BaselineVersion &&
 		slices.Equal(a.Extra, b.Extra) &&
+		equalBaselines(a.Baseline, b.Baseline) &&
 		maps.EqualFunc(a.Components, b.Components, slices.Equal) &&
 		maps.EqualFunc(a.Verified, b.Verified, slices.Equal) &&
 		equalVerifiedReleases(a.VerifiedReleases, b.VerifiedReleases)
+}
+
+func equalBaselines(a, b map[string][]string) bool {
+	return (a == nil) == (b == nil) && maps.EqualFunc(a, b, slices.Equal)
 }
 
 func (v *Verifier) listActivePods(ctx context.Context) ([]PodSummary, error) {
@@ -469,17 +475,17 @@ func (v *Verifier) computeDesiredAllowList(
 	promotions []verifiedReleasePromotion,
 ) (ImageAllowListSpec, error) {
 	baselineVersion := cmp.Or(v.cfg.RunningVersion, "running")
-	allow, completeBaseline, err := v.buildBaseAllowMap(current, pods, baselineVersion)
-	if err != nil {
-		return ImageAllowListSpec{}, err
-	}
+	baseline, completeBaseline := v.baselineImages(current, pods, baselineVersion)
 	releases, err := v.verifiedReleases(ctx, current.VerifiedReleases, promotions)
 	if err != nil {
 		return ImageAllowListSpec{}, err
 	}
 	verified := verifiedImages(releases)
-	mergeImages(allow, verified)
-	spec := buildAllowListSpec(allow, baselineVersion, completeBaseline, current.BaselineVersion, v.cfg.ExtraAllowedDigests)
+	components := make(map[string][]string)
+	mergeImages(components, baseline)
+	mergeImages(components, verified)
+	spec := buildAllowListSpec(components, baselineVersion, completeBaseline, current.BaselineVersion, v.cfg.ExtraAllowedDigests)
+	spec.Baseline = baseline
 	spec.Verified = verified
 	spec.VerifiedReleases = releases
 	return spec, nil
@@ -519,58 +525,35 @@ func (v *Verifier) resolvePromotionDecision(ctx context.Context, verified verifi
 	)
 }
 
-func (v *Verifier) buildBaseAllowMap(
-	current ImageAllowListSpec,
-	pods []PodSummary,
-	baselineVersion string,
-) (map[string][]string, bool, error) {
-	if current.BaselineVersion == baselineVersion {
-		allow := normalizeComponentDigests(current.Components)
-		if err := mergeBaselineManifests(allow, v.cfg.InstalledManifest, v.cfg.PreviousManifest, v.cfg.Render.NamespaceMap); err != nil {
-			return nil, false, err
-		}
-		return allow, true, nil
+func (v *Verifier) baselineImages(current ImageAllowListSpec, pods []PodSummary, baselineVersion string) (map[string][]string, bool) {
+	if current.BaselineVersion != baselineVersion {
+		return captureBaseline(pods, toDigestSet(v.cfg.ExtraAllowedDigests))
 	}
-	return captureBaselineAllowMap(pods, v.cfg.InstalledManifest, v.cfg.PreviousManifest, v.cfg.Render.NamespaceMap, toDigestSet(v.cfg.ExtraAllowedDigests))
+	if current.Baseline == nil {
+		slog.Warn("the image allow-list has no recorded baseline, so the listed images that no signed release lists count as it; "+
+			"if this repeats, upgrade the ImageAllowList CRD", "baseline_version", baselineVersion)
+		return imagesWithout(current.Components, current.Verified), true
+	}
+	return normalizeComponentDigests(current.Baseline), true
 }
 
-func mergeBaselineManifests(
-	allow map[string][]string,
-	installed *release.Manifest,
-	previous *release.Manifest,
-	nsMap map[string]string,
-) error {
-	if installed != nil {
-		if err := MergeManifestDigests(allow, *installed, nsMap); err != nil {
-			return err
-		}
-	}
-	if previous != nil {
-		if err := MergeManifestDigests(allow, *previous, nsMap); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func captureBaselineAllowMap(
-	pods []PodSummary,
-	installed *release.Manifest,
-	previous *release.Manifest,
-	nsMap map[string]string,
-	extraSet map[string]struct{},
-) (map[string][]string, bool, error) {
-	allow := make(map[string][]string)
-	if err := mergeBaselineManifests(allow, installed, previous, nsMap); err != nil {
-		return nil, false, err
-	}
+func captureBaseline(pods []PodSummary, extraSet map[string]struct{}) (map[string][]string, bool) {
+	baseline := make(map[string][]string)
 	allResolved := true
 	for _, pod := range pods {
-		if !collectPodBaseline(allow, pod, extraSet) {
+		if !collectPodBaseline(baseline, pod, extraSet) {
 			allResolved = false
 		}
 	}
-	return allow, allResolved, nil
+	return baseline, allResolved
+}
+
+func imagesWithout(images, excluded map[string][]string) map[string][]string {
+	left := make(map[string][]string, len(images))
+	for key, digests := range images {
+		left[key] = slices.DeleteFunc(slices.Clone(digests), func(digest string) bool { return slices.Contains(excluded[key], digest) })
+	}
+	return normalizeComponentDigests(left)
 }
 
 func collectPodBaseline(allow map[string][]string, pod PodSummary, extraSet map[string]struct{}) bool {

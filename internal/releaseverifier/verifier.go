@@ -26,9 +26,8 @@ type Config struct {
 	Channel             release.Channel
 	RunningUpdater      int
 	RunningVersion      string
-	InstalledManifest   *release.Manifest
 	Installed           InstalledReleaseReader
-	PreviousManifest    *release.Manifest
+	Workloads           WorkloadReader
 	CurrentSequence     int64
 	Sigsum              *releasetrust.SigsumConfig
 	Render              RenderOptions

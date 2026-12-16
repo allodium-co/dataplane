@@ -125,6 +125,7 @@ func TestWithdrawStalePromotionsRulesAndErrorHandling(t *testing.T) {
 		PinnedRoot: feed.pinnedRoot,
 		Channel:    release.ChannelStable,
 		Installed:  installedReader{applied: InstalledRelease{Version: "1.2.7", Digest: d127}},
+		Workloads:  workloadsOf("1.2.7"),
 		Render:     RenderOptions{NamespaceMap: testNamespaceMap()},
 		Now:        func() time.Time { return now },
 	}, feed.fsRepo(), nil, store, nil, nil, nil)
@@ -221,6 +222,7 @@ func TestChartFaultOnNonNewestPatchBlocksOlderPatchesInStepSearch(t *testing.T) 
 		Channel:      release.ChannelStable,
 		UpdatePolicy: UpdatePolicyAuto,
 		Installed:    installedReader{applied: InstalledRelease{Version: "1.2.5", Sequence: 10}},
+		Workloads:    workloadsOf("1.2.5"),
 		Render:       RenderOptions{NamespaceMap: testNamespaceMap()},
 		Now:          func() time.Time { return now },
 	}, feed.fsRepo(), nil, store, nil, nil, nil)
@@ -294,6 +296,7 @@ func TestStepChainRendersNoChartTwiceAndCountsRefusalsOnce(t *testing.T) {
 			Channel:      release.ChannelStable,
 			UpdatePolicy: UpdatePolicyAuto,
 			Installed:    at100(1),
+			Workloads:    workloadsOf("1.0.0"),
 			Render:       RenderOptions{NamespaceMap: testNamespaceMap()},
 			Now:          func() time.Time { return now },
 		}, feed.fsRepo(), src, store, nil, nil, nil)

@@ -72,7 +72,7 @@ control-plane credential.
   holds permissions or identifies a platform component, only with the image
   digests that signed releases list for it, which are in the `ImageAllowList`
   resource under `spec.verified`; digests captured from running pods
-  (`spec.components`) or set in `updater_extra_allowed_digests` don't count.
+  (`spec.baseline`) or set in `updater_extra_allowed_digests` don't count.
   A pod that takes the signing key, or runs under one of those
   ServiceAccounts in the issuer namespace, may not override its containers'
   command or use exec hooks or probes, may set only `ISSUER_` environment

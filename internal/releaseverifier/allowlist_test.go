@@ -35,6 +35,7 @@ func cloneAllowListSpec(spec ImageAllowListSpec) ImageAllowListSpec {
 	if spec.Extra != nil {
 		out.Extra = append([]string(nil), spec.Extra...)
 	}
+	out.Baseline = maps.Clone(spec.Baseline)
 	out.Verified = maps.Clone(spec.Verified)
 	out.VerifiedReleases = maps.Clone(spec.VerifiedReleases)
 	return out
@@ -802,6 +803,7 @@ func TestBaselineCaptureNeverTurnsAnExtraDigestIntoAComponentDigest(t *testing.T
 	}
 	want := ImageAllowListSpec{
 		BaselineVersion: "1.0.0",
+		Baseline:        map[string][]string{"tenant-compute__gateway": {dGateway}},
 		Components:      map[string][]string{"tenant-compute__gateway": {dGateway}},
 		Extra:           []string{dExtra},
 	}
@@ -938,10 +940,8 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 				}},
 			},
 		}
-		installed := sampleManifest("1.0.0", 1, nil)
 		v, err := NewVerifier(Config{
 			RunningVersion:     "1.0.0",
-			InstalledManifest:  &installed,
 			PlatformNamespaces: []string{"compute"},
 			Render: RenderOptions{NamespaceMap: map[string]string{
 				NamespaceRoleIssuer:  "issuer",
@@ -1041,21 +1041,9 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			t.Error("expected allowlist update error")
 		}
 
-		badInstalled := release.Manifest{
+		badManifest := release.Manifest{
 			Components: []release.Component{{Name: "rogue", Namespace: "kube-system"}},
 		}
-		vBadInstalled, _ := NewVerifier(Config{
-			RunningVersion:     "1.0.0",
-			InstalledManifest:  &badInstalled,
-			PlatformNamespaces: []string{"ns"},
-			Render:             validRender,
-			AllowList:          newMemAllowListStore(ImageAllowListSpec{}),
-			Pods:               &memPodReader{},
-		}, nil, nil, nil, nil, nil, nil)
-		if _, err := vBadInstalled.PollOnce(context.Background()); !errors.Is(err, ErrUnmappedNamespace) {
-			t.Errorf("bad installed manifest err = %v, want ErrUnmappedNamespace", err)
-		}
-
 		vBadPromo, _ := NewVerifier(Config{
 			RunningVersion:     "1.0.0",
 			PlatformNamespaces: []string{"ns"},
@@ -1065,7 +1053,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			Pods:               &memPodReader{},
 		}, nil, nil, nil, nil, nil, nil)
 		if _, err := vBadPromo.computeDesiredAllowList(context.Background(), ImageAllowListSpec{BaselineVersion: "1.0.0"}, nil, []verifiedReleasePromotion{{
-			manifest: badInstalled,
+			manifest: badManifest,
 			now:      now,
 		}}); !errors.Is(err, ErrUnmappedNamespace) {
 			t.Errorf("bad verified promotion err = %v, want ErrUnmappedNamespace", err)
@@ -1118,7 +1106,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 	})
 }
 
-func TestAllowListRollbackRetentionFloorAndUnmetRequirements(t *testing.T) {
+func TestAllowListIsRebuiltEachPollAndHoldsNoBlockedRelease(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
@@ -1138,23 +1126,22 @@ func TestAllowListRollbackRetentionFloorAndUnmetRequirements(t *testing.T) {
 	promotedManifest := twoMinorTestManifest("1.1.1", 3, 0, "3")
 	blockedManifest := twoMinorTestManifest("1.2.0", 4, 9, "4")
 
-	t.Run("preserves previous and installed manifests alongside promoted digests and never shrinks", func(t *testing.T) {
+	t.Run("emptied components are rebuilt from the recorded baseline and the promoted release", func(t *testing.T) {
 		t.Parallel()
 		feed := newTestFeedRepo(t, now)
 		feed.publish(promotedManifest, true, feed.targetKeys[:2])
 
 		allowStore := newMemAllowListStore(ImageAllowListSpec{})
+		pods := podsRunning(prevManifest, installedManifest)
 		v, err := NewVerifier(Config{
 			PinnedRoot:         feed.pinnedRoot,
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.1.0",
-			InstalledManifest:  &installedManifest,
-			PreviousManifest:   &prevManifest,
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: nsMap},
 			PolicyGate:         &staticPolicyGate{decision: PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}},
 			AllowList:          allowStore,
-			Pods:               &memPodReader{},
+			Pods:               pods,
 			Now:                func() time.Time { return now },
 		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
 		if err != nil {
@@ -1171,21 +1158,15 @@ func TestAllowListRollbackRetentionFloorAndUnmetRequirements(t *testing.T) {
 		}
 
 		allowStore.spec.Components = nil
+		pods.runCoordinator(dBlocked)
 		if _, err := v.PollOnce(context.Background()); err != nil {
 			t.Fatalf("PollOnce 2 after emptied components: %v", err)
 		}
 		if !slices.Equal(allowStore.spec.Components[key], wantAll) {
 			t.Fatalf("allowlist after emptied components = %v, want %v", allowStore.spec.Components[key], wantAll)
 		}
-
-		allowStore.spec.Components = nil
-		desired, err := v.computeDesiredAllowList(context.Background(), ImageAllowListSpec{BaselineVersion: "1.1.0"}, nil, nil)
-		if err != nil {
-			t.Fatalf("computeDesiredAllowList: %v", err)
-		}
-		wantFloor := []string{dPrev, dInstalled}
-		if !slices.Equal(desired.Components[key], wantFloor) {
-			t.Fatalf("allowlist floor = %v, want %v", desired.Components[key], wantFloor)
+		if baseline := allowStore.spec.Baseline[key]; !slices.Equal(baseline, []string{dPrev, dInstalled}) {
+			t.Fatalf("baseline = %v, want only what ran when it was captured", baseline)
 		}
 	})
 
@@ -1199,13 +1180,12 @@ func TestAllowListRollbackRetentionFloorAndUnmetRequirements(t *testing.T) {
 			PinnedRoot:         feed.pinnedRoot,
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.1.0",
-			InstalledManifest:  &installedManifest,
 			InstallConfig:      &memInstallConfigReader{cfg: sampleInstallConfig(), facts: installconfig.Facts{CRDRevision: 2}},
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: nsMap},
 			PolicyGate:         &staticPolicyGate{decision: PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}},
 			AllowList:          allowStore,
-			Pods:               &memPodReader{},
+			Pods:               podsRunning(installedManifest),
 			Now:                func() time.Time { return now },
 		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
 		if err != nil {
@@ -1228,30 +1208,6 @@ func TestAllowListRollbackRetentionFloorAndUnmetRequirements(t *testing.T) {
 		}
 		if !slices.Equal(allowStore.spec.Components[key], []string{dInstalled}) {
 			t.Errorf("allowlist[%s] = %v, want [%s]", key, allowStore.spec.Components[key], dInstalled)
-		}
-	})
-
-	t.Run("bad previous manifest propagates namespace error on both baseline and steady paths", func(t *testing.T) {
-		t.Parallel()
-		badPrev := release.Manifest{
-			Components: []release.Component{{Name: "rogue", Namespace: "kube-system"}},
-		}
-		v, err := NewVerifier(Config{
-			RunningVersion:     "1.1.0",
-			PreviousManifest:   &badPrev,
-			PlatformNamespaces: []string{"tenant-compute"},
-			Render:             RenderOptions{NamespaceMap: nsMap},
-			AllowList:          newMemAllowListStore(ImageAllowListSpec{}),
-			Pods:               &memPodReader{},
-		}, nil, nil, nil, nil, nil, nil)
-		if err != nil {
-			t.Fatalf("NewVerifier: %v", err)
-		}
-		if _, err := v.computeDesiredAllowList(context.Background(), ImageAllowListSpec{}, nil, nil); !errors.Is(err, ErrUnmappedNamespace) {
-			t.Errorf("baseline bad previous err = %v, want ErrUnmappedNamespace", err)
-		}
-		if _, err := v.computeDesiredAllowList(context.Background(), ImageAllowListSpec{BaselineVersion: "1.1.0"}, nil, nil); !errors.Is(err, ErrUnmappedNamespace) {
-			t.Errorf("steady bad previous err = %v, want ErrUnmappedNamespace", err)
 		}
 	})
 }
