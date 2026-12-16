@@ -655,8 +655,8 @@ func writeVerifySummary(w io.Writer, res VerifyResult) {
 		res.RootVersion, res.TargetsVersion, res.SnapshotVersion, res.TimestampVersion)
 	for _, r := range res.Releases {
 		status := formatReleaseVerifyStatus(r)
-		_, _ = fmt.Fprintf(w, "  %s seq=%d kind=%s digest=%s sigsum=%s status=%s\n",
-			r.Manifest.Version, r.Manifest.Sequence, r.Manifest.Kind, r.Digest, r.ProofPath, status)
+		_, _ = fmt.Fprintf(w, "  %s seq=%d digest=%s sigsum=%s status=%s\n",
+			r.Manifest.Version, r.Manifest.Sequence, r.Digest, r.ProofPath, status)
 	}
 }
 

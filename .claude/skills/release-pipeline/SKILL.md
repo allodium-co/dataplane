@@ -59,8 +59,10 @@ A `v*.*.*` tag triggers everything. The version is the tag without its `v`.
   manifest from those archives (`scripts/release-manifest.sh`, Go in
   `internal/releasemanifest`), only then pushes them (`--push`), and uploads
   manifest + archives as the `release-<version>` artifact for the signers.
-  Kind comes from the tag's `Release-Kind:` trailer (default `feature`),
-  sequence from the tagger date. Third-party images must be in
+  Sequence comes from the tagger date. The version decides what installs by
+  itself under `patch-auto`: a patch does after the soak, a minor waits for
+  approval, and a pending irreversible or contract migration always waits.
+  Ship fixes only in patches. Third-party images must be in
   `thirdPartyImages` (`internal/releasemanifest/images.go`), named as the
   charts' `images:` keys. The helm job of CI and gate.sh dry-run it on every PR.
 - The module's `chart_version` input is that same version, so module and chart

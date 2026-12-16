@@ -217,24 +217,17 @@ variable "updater_ring" {
   nullable    = false
 }
 
-variable "updater_security_soak" {
-  description = "Soak duration for security releases, as a Go duration."
+variable "updater_soak" {
+  description = "Soak duration for patches and for releases that need approval, as a Go duration."
   type        = string
   default     = "72h"
   nullable    = false
 }
 
-variable "updater_feature_soak" {
-  description = "Soak duration for feature releases, as a Go duration."
+variable "updater_minor_soak" {
+  description = "Soak duration for every other release, as a Go duration."
   type        = string
   default     = "168h"
-  nullable    = false
-}
-
-variable "updater_approval_soak" {
-  description = "Soak duration for approved releases, as a Go duration."
-  type        = string
-  default     = "72h"
   nullable    = false
 }
 

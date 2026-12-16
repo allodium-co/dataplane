@@ -150,7 +150,7 @@ func TestConfiguredCosignKeysRequireACosignatureUnderEveryPolicy(t *testing.T) {
 	t.Parallel()
 	policies := []releaseverifier.UpdatePolicy{
 		releaseverifier.UpdatePolicyManual, releaseverifier.UpdatePolicyApprove,
-		releaseverifier.UpdatePolicySecurityAuto, releaseverifier.UpdatePolicyAuto,
+		releaseverifier.UpdatePolicyPatchAuto, releaseverifier.UpdatePolicyAuto,
 	}
 	for _, policy := range policies {
 		t.Run(string(policy), func(t *testing.T) {

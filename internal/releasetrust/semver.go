@@ -165,3 +165,9 @@ func comparePrereleaseIdent(a, b string) int {
 func SameMinor(a, b SemVer) bool {
 	return a.Major == b.Major && a.Minor == b.Minor
 }
+
+func IsPatch(installed, candidate SemVer) bool {
+	return SameMinor(installed, candidate) &&
+		candidate.Patch > installed.Patch &&
+		installed.Prerelease == "" && candidate.Prerelease == ""
+}

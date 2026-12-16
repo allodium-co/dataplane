@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "5"
+    lakehouse.allodium.dev/schema-revision: "6"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -31,9 +31,6 @@ spec:
         - name: Phase
           type: string
           jsonPath: .status.phase
-        - name: Kind
-          type: string
-          jsonPath: .status.kind
         - name: Reason
           type: string
           jsonPath: .status.reason
@@ -75,7 +72,7 @@ spec:
               properties:
                 phase:
                   type: string
-                  enum: [Current, Available, Refused, Stale, Blocked]
+                  enum: [Current, Available, Refused, Stale, Blocked, Replaced]
                   description: Overall release verification outcome.
                 verified:
                   type: boolean
@@ -93,12 +90,6 @@ spec:
                 channel:
                   type: string
                   description: Release channel from which this release was evaluated.
-                kind:
-                  type: string
-                  description: Effective release classification computed by the verifier.
-                declaredKind:
-                  type: string
-                  description: Release classification declared in the release manifest.
                 digest:
                   type: string
                   description: Verified content digest of the release manifest.
@@ -118,6 +109,9 @@ spec:
                 message:
                   type: string
                   description: Human-readable summary of the verification outcome.
+                replacedBy:
+                  type: string
+                  description: Version of the release to install instead, when this one no longer installs because a release with a higher sequence is installed.
                 firstVerifiedAt:
                   type: string
                   format: date-time

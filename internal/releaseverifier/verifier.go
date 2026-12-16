@@ -41,9 +41,8 @@ type Config struct {
 	UpdatePolicy         UpdatePolicy
 	ReleaseVersion       string
 	Ring                 release.Ring
-	SecuritySoak         *time.Duration
-	FeatureSoak          *time.Duration
-	ApprovalSoak         *time.Duration
+	Soak                 *time.Duration
+	MinorSoak            *time.Duration
 	CosignPublicKeys     []string
 	Approvals            ReleaseApprovalReader
 	ServerClock          ServerClock
@@ -59,6 +58,8 @@ type Config struct {
 
 type Verifier struct {
 	installed []verifiedReleasePromotion
+	install   Install
+	status    installStatus
 
 	revocations release.RevocationList
 
@@ -134,17 +135,14 @@ func resolvePolicyGate(cfg Config) (PolicyGate, error) {
 	return NewU2PolicyGate(U2PolicyGateConfig{
 		PinnedRootFingerprint: pinnedRootFingerprint(cfg.PinnedRoot),
 
-		Approvals:         cfg.Approvals,
-		ServerClock:       cfg.ServerClock,
-		Ring:              cfg.Ring,
-		ReleaseVersion:    cfg.ReleaseVersion,
-		RunningVersion:    cfg.RunningVersion,
-		InstalledManifest: cfg.InstalledManifest,
-		SecuritySoak:      cfg.SecuritySoak,
-		FeatureSoak:       cfg.FeatureSoak,
-		ApprovalSoak:      cfg.ApprovalSoak,
-		MaxClockSkew:      cfg.MaxClockSkew,
-		CosignPublicKeys:  cfg.CosignPublicKeys,
+		Approvals:        cfg.Approvals,
+		ServerClock:      cfg.ServerClock,
+		Ring:             cfg.Ring,
+		ReleaseVersion:   cfg.ReleaseVersion,
+		Soak:             cfg.Soak,
+		MinorSoak:        cfg.MinorSoak,
+		MaxClockSkew:     cfg.MaxClockSkew,
+		CosignPublicKeys: cfg.CosignPublicKeys,
 	})
 }
 
@@ -214,7 +212,7 @@ func validateUpdatePolicy(policy UpdatePolicy) error {
 func applyConfigDefaults(cfg Config) Config {
 	cfg = applyPolicyDefaults(cfg)
 	if cfg.RunningUpdater <= 0 {
-		cfg.RunningUpdater = release.CurrentSchemaVersion
+		cfg.RunningUpdater = releasetrust.UpdaterVersion
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = defaultPollInterval
@@ -254,7 +252,6 @@ func VerifyFeed(ctx context.Context, repo releasetrust.Repository, cfg Config) (
 		RunningVersion:  cfg.RunningVersion,
 		RunningSequence: cfg.CurrentSequence,
 		Sigsum:          cfg.Sigsum,
-		State:           releasetrust.State{InstalledManifest: cfg.InstalledManifest},
 		Now:             cfg.Now,
 	})
 }
@@ -277,6 +274,7 @@ func (v *Verifier) poll(ctx context.Context) (Release, error) {
 	if err := v.seedStateOnce(ctx); err != nil {
 		return Release{}, err
 	}
+	v.resolveInstall(ctx)
 	currentRel, podDriftCount, err := v.reconcileCurrentState(ctx)
 	if err != nil {
 		return Release{}, err
@@ -286,7 +284,7 @@ func (v *Verifier) poll(ctx context.Context) (Release, error) {
 		v.metrics.ObserveFeedFresh("", v.cfg.Now())
 		return currentRel, nil
 	}
-	res, err := v.verifyAndKeepMetadata(ctx, v.buildTrustRequest())
+	res, err := v.verifyAndKeepMetadata(ctx, v.buildTrustRequest(ctx))
 	if syncErr := v.dropRevokedImages(ctx, res.Revocations); syncErr != nil {
 		return Release{}, syncErr
 	}
@@ -329,35 +327,36 @@ func (v *Verifier) recordCurrentRelease(ctx context.Context, podDrifts []ObjectD
 	if err != nil {
 		return Release{}, 0, err
 	}
-	v.metrics.ObserveCurrentDrift(v.cfg.RunningVersion, len(podDrifts))
+	v.metrics.ObserveCurrentDrift(rel.Status.Version, len(podDrifts))
 	v.emitCurrentDriftEvent(ctx, saved)
 	v.ready.Store(true)
 	return saved, len(podDrifts), nil
 }
 
 func (v *Verifier) buildCurrentRelease(podDrifts []ObjectDiff, now time.Time) Release {
+	installed, _ := v.install.Known()
 	return Release{
 		APIVersion: APIVersion,
 		Kind:       ReleaseKind,
 		Metadata:   ObjectMeta{Name: CurrentReleaseObjectName},
 		Spec: ReleaseSpec{
 			Channel: string(v.cfg.Channel),
-			Version: v.cfg.RunningVersion,
+			Version: installed.Version,
 		},
 		Status: ReleaseStatus{
 			Phase:           PhaseCurrent,
 			Verified:        false,
 			Stale:           false,
-			Version:         v.cfg.RunningVersion,
+			Version:         installed.Version,
 			Channel:         string(v.cfg.Channel),
 			RootFingerprint: rootFingerprint(v.state.Root, v.cfg.PinnedRoot),
-			Message:         currentReleaseMessage(v.cfg.RunningVersion, len(podDrifts)),
+			Message:         currentReleaseMessage(installed.Version, len(podDrifts)),
 			LastCheckedAt:   now.Format(time.RFC3339),
 			Drift: &DriftStatus{
 				Drifted:        len(podDrifts) > 0,
 				DriftedCount:   len(podDrifts),
 				AdoptableCount: 0,
-				CheckedVersion: v.cfg.RunningVersion,
+				CheckedVersion: installed.Version,
 				Objects:        podDrifts,
 			},
 		},
@@ -383,7 +382,6 @@ func (v *Verifier) seedStateOnce(ctx context.Context) error {
 	if v.seeded {
 		return nil
 	}
-	v.state.InstalledManifest = v.cfg.InstalledManifest
 	if v.store != nil {
 		items, err := v.store.List(ctx)
 		if err != nil {
@@ -413,26 +411,29 @@ func seedFromStoredReleases(state *releasetrust.State, channel release.Channel, 
 	}
 }
 
-func (v *Verifier) buildTrustRequest() releasetrust.Request {
+func (v *Verifier) buildTrustRequest(ctx context.Context) releasetrust.Request {
+	installed, _ := v.install.Known()
 	req := releasetrust.Request{
 		PinnedRoot:      v.cfg.PinnedRoot,
 		MinSequence:     v.cfg.MinSequence,
 		Channel:         v.cfg.Channel,
 		RunningUpdater:  v.cfg.RunningUpdater,
-		RunningVersion:  v.cfg.RunningVersion,
-		RunningSequence: v.cfg.CurrentSequence,
+		RunningVersion:  installed.Version,
+		RunningSequence: installed.Sequence,
+		RunningDigest:   installed.Digest,
+		Approved:        v.approvedDigests(ctx),
 		Sigsum:          v.cfg.Sigsum,
 		State:           v.state,
 		Now:             v.cfg.Now,
 	}
-	if targetPath := v.manualTargetPath(); targetPath != "" {
+	if targetPath := v.pinnedTargetPath(); targetPath != "" {
 		req.TargetPath = targetPath
 	}
 	return req
 }
 
-func (v *Verifier) manualTargetPath() string {
-	if v.cfg.UpdatePolicy != UpdatePolicyManual {
+func (v *Verifier) pinnedTargetPath() string {
+	if v.cfg.UpdatePolicy != UpdatePolicyManual && !v.install.Fresh() {
 		return ""
 	}
 	version := strings.TrimSpace(v.cfg.ReleaseVersion)
@@ -462,6 +463,9 @@ func (v *Verifier) handleRefusal(ctx context.Context, verifyErr error) (Release,
 	}
 	if heldDigest := extractHeldDigest(verifyErr); reason == releasetrust.ReasonHeld && heldDigest != "" {
 		v.markHeldReleases(ctx, heldDigest, holdInfo, verifyErr.Error(), now)
+	}
+	if err := v.markReplacedWithoutCandidates(ctx); err != nil {
+		return Release{}, err
 	}
 	v.metrics.ObserveRefused(reason, stale)
 	v.emitRefusalEvent(ctx, stale, saved.Metadata.Name, verifyErr.Error())
@@ -531,6 +535,10 @@ func markReleaseHeld(item Release, holdInfo *HoldInfo, msg string, now time.Time
 }
 
 func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, currentRel Release, podDriftCount int) (Release, error) {
+	res, err := v.withoutSettledReplacements(ctx, res)
+	if err != nil {
+		return Release{}, err
+	}
 	if len(res.Candidates) == 0 {
 		return v.handleUpToDate(ctx, res, currentRel)
 	}
@@ -541,6 +549,7 @@ func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, 
 	if err != nil {
 		return Release{}, err
 	}
+	pollCfg.CurrentSequence = res.RunningSequence
 	rendered, chartErr := v.renderCandidates(ctx, res.Candidates, pollCfg)
 	if chartErr != nil {
 		return v.handleRefusal(ctx, wrapChartRefusal(chartErr))
@@ -567,6 +576,9 @@ func (v *Verifier) commitVerifiedResult(
 	}
 	savedReleases, err := v.persistVerifiedAndRefusals(ctx, prepared, res.Refusals, now)
 	if err != nil {
+		return Release{}, err
+	}
+	if err := v.markReplaced(ctx, res); err != nil {
 		return Release{}, err
 	}
 	return v.finalizeVerified(ctx, savedReleases, now, podDriftCount), nil
@@ -614,6 +626,12 @@ func (v *Verifier) validateCandidateNamespaces(candidates []releasetrust.Candida
 func (v *Verifier) handleUpToDate(ctx context.Context, res releasetrust.Result, currentRel Release) (Release, error) {
 	now := v.cfg.Now().UTC()
 	v.state = res.State
+	if err := v.saveCandidateRefusals(ctx, res.Refusals, now); err != nil {
+		return Release{}, err
+	}
+	if err := v.markReplaced(ctx, res); err != nil {
+		return Release{}, err
+	}
 	v.clearFeedStatus(ctx)
 	v.metrics.ObserveFeedFresh(timestampExpiry(res.State.Timestamp), now)
 	v.ready.Store(true)
@@ -680,7 +698,8 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	serverTime, serverSkewed := v.observeServerClock(ctx, now)
 	evalFirst := selectEvaluationFirstVerifiedAt(existingFirst, hasExistingFirst, serverTime, serverSkewed, now)
 	reqs := evaluateRequirements(cand.Manifest.Requires, pollCfg)
-	decision := v.cfg.PolicyGate.Evaluate(ctx, v.cfg.UpdatePolicy, cand.Manifest, cand.Digest, evalFirst, now)
+	installed := v.install.withManifest(res.InstalledManifest)
+	decision := v.cfg.PolicyGate.Evaluate(ctx, v.cfg.UpdatePolicy, installed, cand.Manifest, cand.Digest, evalFirst, now)
 	decision = applyObservedClockSkew(decision, serverSkewed)
 	firstVerifiedAt := v.recordFirstVerifiedAt(cand.Digest, existingFirst, hasExistingFirst, evalFirst, decision.ClockSkewed)
 	gateStatus := buildPolicyGateStatus(v.cfg.UpdatePolicy, decision, reqs.Met)
@@ -693,6 +712,7 @@ func (v *Verifier) evaluateVerifiedCandidate(
 		firstVerifiedAt: firstVerifiedAt,
 	}, now)
 	promo := verifiedReleasePromotion{
+		installed:       installed,
 		manifest:        cand.Manifest,
 		digest:          cand.Digest,
 		rendered:        rendered,
@@ -999,7 +1019,6 @@ func (v *Verifier) buildVerifiedRelease(
 	cand := eval.cand
 	reqs := eval.reqs
 	gate := eval.gate
-	effKind := effectiveReleaseKind(cand.Manifest, v.cfg.InstalledManifest, v.cfg.RunningVersion)
 	phase, reason, msg := verifiedPhaseSummary(cand.Manifest.Version, reqs, gate)
 	return Release{
 		APIVersion: APIVersion,
@@ -1018,8 +1037,6 @@ func (v *Verifier) buildVerifiedRelease(
 			Version:            cand.Manifest.Version,
 			Sequence:           cand.Manifest.Sequence,
 			Channel:            string(cand.Manifest.Channel),
-			Kind:               string(effKind),
-			DeclaredKind:       string(cand.Manifest.Kind),
 			Digest:             string(cand.Digest),
 			RootVersion:        res.RootVersion,
 			RootFingerprint:    rootFingerprint(res.State.Root, v.cfg.PinnedRoot),
@@ -1197,20 +1214,6 @@ func verifiedUnderAnotherPinnedRoot(status ReleaseStatus, pinnedFingerprint stri
 	return status.PinnedRootFingerprint != "" && status.PinnedRootFingerprint != pinnedFingerprint
 }
 
-func effectiveReleaseKind(manifest release.Manifest, installed *release.Manifest, runningVersion string) release.Kind {
-	if manifest.Kind != release.KindSecurity || len(manifest.Migrations) > 0 {
-		return release.KindFeature
-	}
-	baseline := runningVersion
-	if installed != nil {
-		baseline = installed.Version
-	}
-	if baseline != "" && !sameMajorMinor(manifest.Version, baseline) {
-		return release.KindFeature
-	}
-	return release.KindSecurity
-}
-
 func evaluateRequirements(req release.Requirements, cfg Config) RequirementsStatus {
 	var blocked []string
 	blocked = appendIfBlocked(blocked, "updater", req.Updater > cfg.RunningUpdater)
@@ -1290,12 +1293,6 @@ func timestampExpiry(raw []byte) string {
 		return ""
 	}
 	return doc.Signed.Expires
-}
-
-func sameMajorMinor(a, b string) bool {
-	majA, minA, _, okA := parseSemverTriplet(a)
-	majB, minB, _, okB := parseSemverTriplet(b)
-	return okA && okB && majA == majB && minA == minB
 }
 
 func compareSemver(a, b string) int {

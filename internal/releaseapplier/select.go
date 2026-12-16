@@ -1,7 +1,6 @@
 package releaseapplier
 
 import (
-	"cmp"
 	"fmt"
 	"slices"
 	"time"
@@ -33,6 +32,7 @@ type selection struct {
 type releaseFilter struct {
 	channel        release.Channel
 	policy         releaseverifier.UpdatePolicy
+	freshInstall   bool
 	releaseVersion string
 	pinned         string
 	maxAge         time.Duration
@@ -66,15 +66,15 @@ func (f releaseFilter) choose(releases []releaseverifier.Release) selection {
 	return sel
 }
 
-func newestFirst(a, b work) int {
-	return cmp.Or(cmp.Compare(b.sequence, a.sequence), cmp.Compare(a.digest, b.digest))
-}
-
 func (f releaseFilter) matches(status releaseverifier.ReleaseStatus) bool {
 	if status.Channel != string(f.channel) || status.Version == "" || !release.Digest(status.Digest).Valid() {
 		return false
 	}
-	return f.policy != releaseverifier.UpdatePolicyManual || status.Version == f.releaseVersion
+	return !f.onlyReleaseVersion() || status.Version == f.releaseVersion
+}
+
+func (f releaseFilter) onlyReleaseVersion() bool {
+	return f.freshInstall || f.policy == releaseverifier.UpdatePolicyManual
 }
 
 func isPromoted(status releaseverifier.ReleaseStatus) bool {
@@ -90,13 +90,6 @@ func (f releaseFilter) isFresh(status releaseverifier.ReleaseStatus) bool {
 	}
 	age := f.now.Sub(checked)
 	return age <= f.maxAge && age >= -maxFutureSkew
-}
-
-func (s selection) newerThan(sequence int64) (work, bool) {
-	if len(s.fresh) == 0 || s.fresh[0].sequence <= sequence {
-		return work{}, false
-	}
-	return s.fresh[0], true
 }
 
 func (s selection) staleSuccessor(applied *AppliedRelease, floor int64, manual bool) (work, bool) {
@@ -118,11 +111,8 @@ func (s selection) onlyUnderAnotherRoot(applied *AppliedRelease) (work, bool) {
 	return candidate, applied == nil || candidate.digest != applied.Digest
 }
 
-func (s *session) chooseWork(sel selection) (work, bool, error) {
+func (s *session) workWithoutCandidates(sel selection) (work, bool, error) {
 	applied := s.state.Status.Applied
-	if len(sel.fresh) > 0 && (applied == nil || sel.fresh[0].digest != applied.Digest) {
-		return sel.fresh[0], true, nil
-	}
 	manual := s.cfg.Policy == releaseverifier.UpdatePolicyManual
 	if stale, found := sel.staleSuccessor(applied, s.appliedSequence(), manual); found {
 		return stale, false, blocked(ReasonReleaseStale, "release %s was last checked more than %s ago or in the future", stale.version, s.cfg.ReleaseMaxAge)
@@ -131,10 +121,21 @@ func (s *session) chooseWork(sel selection) (work, bool, error) {
 		return other, false, blocked(ReasonOtherPinnedRoot, "release %s was verified under another pinned root", other.version)
 	}
 	if op, found := s.partlyAppliedRelease(); found {
-		return operationWork(op), false, blocked(ReasonOperationIncomplete, "release %s is only partly applied and no promoted release can replace it", op.Version)
+		return operationWork(op), false, s.nothingCompletes(op)
 	}
 	facts, found := s.factsWork()
 	return facts, found, nil
+}
+
+func (s *session) nothingCompletes(op Operation) error {
+	if s.abandonedFirstInstall(op) {
+		return blocked(ReasonOperationIncomplete, "release %s is only partly applied: set release_version to it or to a newer promoted release", op.Version)
+	}
+	return blocked(ReasonOperationIncomplete, "release %s is only partly applied and no promoted release can replace it", op.Version)
+}
+
+func (s *session) abandonedFirstInstall(op Operation) bool {
+	return s.state.Status.Applied == nil && op.Version != s.cfg.ReleaseVersion
 }
 
 func (s *session) partlyAppliedRelease() (Operation, bool) {
@@ -171,7 +172,7 @@ func operationWork(op Operation) work {
 
 func (s *session) resumableOperation() (work, bool) {
 	status := s.state.Status
-	if status.Operation == nil || status.Failure != nil || status.Operation.ConfigHash != s.facts.Hash {
+	if status.Operation == nil || status.Failure != nil || status.Operation.ConfigHash != s.facts.Hash || s.abandonedFirstInstall(*status.Operation) {
 		return work{}, false
 	}
 	return operationWork(*status.Operation), true
@@ -191,7 +192,10 @@ func (s *session) retryToken() string {
 }
 
 func (f releaseFilter) idleMessage(applied *AppliedRelease) string {
-	if f.policy != releaseverifier.UpdatePolicyManual || f.releaseVersion == "" {
+	if f.freshInstall && f.releaseVersion == "" {
+		return "nothing is installed yet: set release_version to the release to install first"
+	}
+	if !f.onlyReleaseVersion() || f.releaseVersion == "" {
 		return ""
 	}
 	if applied != nil && applied.Version == f.releaseVersion {

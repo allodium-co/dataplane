@@ -16,8 +16,8 @@ github.com/Masterminds/sprig/v3 v3.3.0 h1:mQh0Yrg1XPo6vjYXgtf5OtijNAKJRNcTdOOGZe
 github.com/Masterminds/sprig/v3 v3.3.0/go.mod h1:Zy1iXRYNqNLUolqCpL4uhk6SHUMAOSCzdgBfDb35Lz0=
 github.com/alicebob/miniredis/v2 v2.40.0 h1:6IgTQbvm2JiMYZ8yur/acNJzVjtSOWCelxXbk/LUBXc=
 github.com/alicebob/miniredis/v2 v2.40.0/go.mod h1:TcL7YfarKPGDAthEtl5NBeHZfeUQj6OXMm/+iu5cLMM=
-github.com/allodium-co/contract v0.12.0 h1:d+HhUY+uL35cKCFmddtZAEZvEIwlFzJ0O3RteCS/2XI=
-github.com/allodium-co/contract v0.12.0/go.mod h1:KYY9NYQhNOhbzMTTAaLyksK1tqbaWP6FIJAl3KsIxV4=
+github.com/allodium-co/contract v0.13.0 h1:M5U8E9QOcCulXrU2eQJSy6RKR8yiin3MAq7Y3C+o7Ww=
+github.com/allodium-co/contract v0.13.0/go.mod h1:KYY9NYQhNOhbzMTTAaLyksK1tqbaWP6FIJAl3KsIxV4=
 github.com/allodium-co/crap v0.0.0-20261209154133-96529118ee2e h1:DdmKAM5I0lPpdnmvxnGvhJVGfrLWH4whsy0vEHtP9z8=
 github.com/allodium-co/crap v0.0.0-20261209154133-96529118ee2e/go.mod h1:syBT7jJvTiLfQweEooMYJAupgu2zhD9lNreSqkVHc8E=
 github.com/antlr4-go/antlr/v4 v4.13.0 h1:lxCg3LAv+EUK6t1i0y1V6/SLeUi0eKEKdhQAlS8TVTI=

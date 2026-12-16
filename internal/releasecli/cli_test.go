@@ -71,7 +71,7 @@ func TestCLIFullProductionWorkflowAndHardwareRefusal(t *testing.T) {
 		t.Fatalf("root init failed code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	rawV1 := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
+	rawV1 := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
 	manifestPath := filepath.Join(tmp, "1.4.0.json")
 	if err := os.WriteFile(manifestPath, rawV1, 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
