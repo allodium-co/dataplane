@@ -139,6 +139,7 @@ func TestARecordNamingAReleaseThatStillSoaksDoesNotInstallIt(t *testing.T) {
 				claimed.Version, claimed.Sequence, claimed.Digest = "1.0.1", 2, string(soaking)
 				h.editStatus(func(status *releaseapplier.PlatformStatus) { tc.forge(status, claimed) })
 				for range 2 {
+					h.verifierPoll()
 					status := h.wantRefused(tc.reason)
 					if status.Target == nil || status.Target.Version != "1.0.1" {
 						t.Errorf("target = %+v, want 1.0.1", status.Target)
