@@ -242,7 +242,7 @@ func TestK8sReaderAndLoadFile(t *testing.T) {
 	cfg := sampleConfig()
 	raw, _ := json.Marshal(cfg)
 
-	if _, err := NewK8sReader(nil, "ns", "").Read(context.Background()); err == nil {
+	if _, err := NewK8sReader(nil, "ns", "").ReadFacts(context.Background()); err == nil {
 		t.Fatal("expected error for nil client")
 	}
 
@@ -266,27 +266,27 @@ func TestK8sReaderAndLoadFile(t *testing.T) {
 
 	client := k8sclient.NewWithBaseURL(srv.URL, "tok", srv.Client())
 	reader := NewK8sReader(client, "tenant-acme-updater", "")
-	got, err := reader.Read(context.Background())
+	got, err := reader.ReadFacts(context.Background())
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if got.Domain != cfg.Domain {
-		t.Fatalf("domain = %q, want %q", got.Domain, cfg.Domain)
+	if got.Config.Domain != cfg.Domain {
+		t.Fatalf("domain = %q, want %q", got.Config.Domain, cfg.Domain)
 	}
 
 	statusToReturn = http.StatusNotFound
-	if _, err := reader.Read(context.Background()); !errors.Is(err, ErrMissingInstallConfig) {
+	if _, err := reader.ReadFacts(context.Background()); !errors.Is(err, ErrMissingInstallConfig) {
 		t.Fatalf("404 err = %v, want ErrMissingInstallConfig", err)
 	}
 
 	statusToReturn = http.StatusInternalServerError
-	if _, err := reader.Read(context.Background()); err == nil {
+	if _, err := reader.ReadFacts(context.Background()); err == nil {
 		t.Fatal("expected error on HTTP 500")
 	}
 
 	statusToReturn = http.StatusOK
 	bodyToReturn = []byte("not-json")
-	if _, err := reader.Read(context.Background()); err == nil {
+	if _, err := reader.ReadFacts(context.Background()); err == nil {
 		t.Fatal("expected error on invalid JSON")
 	}
 

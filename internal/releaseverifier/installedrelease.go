@@ -97,11 +97,11 @@ func (v *Verifier) verifyInstalled(ctx context.Context, installed InstalledRelea
 	if res.Digest != installed.Digest {
 		return verifiedReleasePromotion{}, fmt.Errorf("the feed serves digest %s, not the installed %s", res.Digest, installed.Digest)
 	}
-	pollCfg, err := v.resolvePollConfig(ctx)
+	_, render, err := v.readInstallFacts(ctx)
 	if err != nil {
 		return verifiedReleasePromotion{}, err
 	}
-	rendered, err := v.renderIfNeeded(ctx, res.Manifest, pollCfg.Render)
+	rendered, err := v.renderIfNeeded(ctx, res.Manifest, render)
 	if err != nil {
 		return verifiedReleasePromotion{}, err
 	}

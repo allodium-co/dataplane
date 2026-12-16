@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
@@ -933,17 +934,18 @@ func TestVerifier_BlockedRequirementsSigsumWarnAndRun(t *testing.T) {
 	events := &memEventRecorder{}
 	metrics := NewMetrics()
 	v, err := NewVerifier(Config{
-		PinnedRoot:           feed.pinnedRoot,
-		Channel:              release.ChannelStable,
-		CurrentCRDRevision:   2,
-		CurrentConfigSchema:  1,
-		RunningVersion:       "0.9.0",
-		CurrentSequence:      1,
-		CurrentModuleVersion: "1.5.0",
-		CurrentKubeVersion:   "1.30.0",
-		Render:               RenderOptions{NamespaceMap: testNamespaceMap()},
-		PollInterval:         5 * time.Millisecond,
-		Now:                  func() time.Time { return now },
+		PinnedRoot:      feed.pinnedRoot,
+		Channel:         release.ChannelStable,
+		RunningVersion:  "0.9.0",
+		CurrentSequence: 1,
+		InstallConfig: &memInstallConfigReader{
+			cfg:   sampleInstallConfig(),
+			facts: installconfig.Facts{CRDRevision: 2, ModuleVersion: "1.5.0"},
+		},
+		KubeVersion:  staticKubeVersion("v1.30.0"),
+		Render:       RenderOptions{NamespaceMap: testNamespaceMap()},
+		PollInterval: 5 * time.Millisecond,
+		Now:          func() time.Time { return now },
 	}, feed.fsRepo(), nil, newMemReleaseStore(), nil, events, metrics)
 	if err != nil {
 		t.Fatal(err)
@@ -1052,18 +1054,11 @@ func TestVerifier_ErrorPathsAndHelpers(t *testing.T) {
 	if r, ok := releasetrust.ReasonOf(wrapChartRefusal(fmt.Errorf("%w: net", ErrChartFetch))); !ok || r != releasetrust.ReasonRepositoryUnavailable {
 		t.Errorf("wrapChartRefusal(fetch) = %s, want repository_unavailable", r)
 	}
-	if compareSemver("1.30", ">=1.29.0") <= 0 || compareSemver("1.29.1-rc.1", "1.29.1") != 0 || compareSemver("abc", "def") >= 0 {
-		t.Error("compareSemver failed")
-	}
 	if timestampExpiry(nil) != "" || timestampExpiry([]byte("{bad")) != "" {
 		t.Error("timestampExpiry invalid input should return empty")
 	}
 	if buildPlanStatus(release.Manifest{}) != nil {
 		t.Error("empty manifest should produce nil PlanStatus")
-	}
-	reqBlocked := evaluateRequirements(release.Requirements{Updater: 2}, Config{RunningUpdater: 1})
-	if reqBlocked.Met || !slices.Equal(reqBlocked.BlockedBy, []string{"updater"}) {
-		t.Errorf("updater blocked = %+v", reqBlocked)
 	}
 }
 
@@ -1169,9 +1164,9 @@ func TestVerifier_TwoSupportedMinorsUpToDateOn151(t *testing.T) {
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, 2, "b")
-	m143 := twoMinorTestManifest("1.4.3", 11, 1, "c")
+	m142 := twoMinorTestManifest("1.4.2", 8, 0, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, 0, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, 0, "c")
 	feed.publish(m142, true, feed.targetKeys[:2])
 	feed.publish(m151, true, feed.targetKeys[:2])
 	feed.publish(m143, true, feed.targetKeys[:2])
@@ -1228,10 +1223,10 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, 2, "b")
-	m143 := twoMinorTestManifest("1.4.3", 11, 1, "c")
-	m152 := twoMinorTestManifest("1.5.2", 12, 2, "d")
+	m142 := twoMinorTestManifest("1.4.2", 8, 0, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, 0, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, 0, "c")
+	m152 := twoMinorTestManifest("1.5.2", 12, 0, "d")
 	feed.publish(m142, true, feed.targetKeys[:2])
 	feed.publish(m151, true, feed.targetKeys[:2])
 	feed.publish(m143, true, feed.targetKeys[:2])
@@ -1322,10 +1317,10 @@ func TestVerifier_TwoSupportedMinorsInstallOn143Then152Published(t *testing.T) {
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, 2, "b")
-	m143 := twoMinorTestManifest("1.4.3", 11, 1, "c")
-	m152 := twoMinorTestManifest("1.5.2", 12, 2, "d")
+	m142 := twoMinorTestManifest("1.4.2", 8, 0, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, 0, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, 0, "c")
+	m152 := twoMinorTestManifest("1.5.2", 12, 0, "d")
 	feed.publish(m142, true, feed.targetKeys[:2])
 	feed.publish(m151, true, feed.targetKeys[:2])
 	feed.publish(m143, true, feed.targetKeys[:2])
@@ -1370,9 +1365,9 @@ func TestVerifier_TwoSupportedMinorsCandidateRefusalIsolation(t *testing.T) {
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, 2, "b")
-	m143 := twoMinorTestManifest("1.4.3", 11, 1, "c")
+	m142 := twoMinorTestManifest("1.4.2", 8, 0, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, 0, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, 0, "c")
 	feed.publish(m142, true, feed.targetKeys[:2])
 	tgt151 := feed.publish(m151, true, feed.targetKeys[:2])
 	feed.publish(m143, true, feed.targetKeys[:2])
@@ -1452,10 +1447,10 @@ func TestVerifier_TwoSupportedMinorsChartRenderFailureDoesNotAdvanceState(t *tes
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
 	_, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.5.1", standardChartFiles("allodium-agent", "1.5.1"))
-	m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, 2, "b")
+	m142 := twoMinorTestManifest("1.4.2", 8, 0, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, 0, "b")
 	m151.Components[0].Chart = &chartMeta
-	m143 := twoMinorTestManifest("1.4.3", 11, 1, "c")
+	m143 := twoMinorTestManifest("1.4.3", 11, 0, "c")
 	feed.publish(m142, true, feed.targetKeys[:2])
 	feed.publish(m151, true, feed.targetKeys[:2])
 	feed.publish(m143, true, feed.targetKeys[:2])
@@ -1583,8 +1578,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 		currentTime := t0
 		feed := newTestFeedRepo(t, t0)
-		installed := twoMinorTestManifest("1.4.2", 8, 1, "a")
-		patchRelease := twoMinorTestManifest("1.4.3", 9, 1, "b")
+		installed := twoMinorTestManifest("1.4.2", 8, 0, "a")
+		patchRelease := twoMinorTestManifest("1.4.3", 9, 0, "b")
 		feed.publish(installed, true, feed.targetKeys[:2])
 		feed.publish(patchRelease, true, feed.targetKeys[:2])
 		feed.writeTimestamp(t0.Add(10 * 24 * time.Hour))
@@ -1692,8 +1687,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		backdated := observedAt.Add(-10 * 24 * time.Hour)
 		currentTime := observedAt
 		feed := newTestFeedRepo(t, backdated)
-		installed := twoMinorTestManifest("1.4.2", 8, 1, "a")
-		minor := twoMinorTestManifest("1.5.0", 9, 1, "c")
+		installed := twoMinorTestManifest("1.4.2", 8, 0, "a")
+		minor := twoMinorTestManifest("1.5.0", 9, 0, "c")
 		minor.Rollout = &release.Rollout{
 			RingDelayHours: map[release.Ring]int{release.RingLate: 24},
 		}
@@ -1759,8 +1754,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		t.Parallel()
 		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 		feed := newTestFeedRepo(t, t0)
-		installed := twoMinorTestManifest("1.4.2", 8, 1, "a")
-		nextRel := twoMinorTestManifest("1.5.0", 9, 1, "d")
+		installed := twoMinorTestManifest("1.4.2", 8, 0, "a")
+		nextRel := twoMinorTestManifest("1.5.0", 9, 0, "d")
 		feed.publish(installed, true, feed.targetKeys[:2])
 		tgt := feed.publish(nextRel, true, feed.targetKeys[:2])
 
@@ -1826,9 +1821,9 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		t.Parallel()
 		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 		feed := newTestFeedRepo(t, t0)
-		m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
-		m150 := twoMinorTestManifest("1.5.0", 9, 1, "b")
-		m160 := twoMinorTestManifest("1.6.0", 10, 1, "c")
+		m142 := twoMinorTestManifest("1.4.2", 8, 0, "a")
+		m150 := twoMinorTestManifest("1.5.0", 9, 0, "b")
+		m160 := twoMinorTestManifest("1.6.0", 10, 0, "c")
 		feed.publish(m142, true, feed.targetKeys[:2])
 		tgt150 := feed.publish(m150, true, feed.targetKeys[:2])
 		feed.publish(m160, true, feed.targetKeys[:2])
@@ -1926,8 +1921,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		t.Parallel()
 		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 		feed := newTestFeedRepo(t, t0.Add(-10*24*time.Hour))
-		m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
-		m143 := twoMinorTestManifest("1.4.3", 9, 1, "b")
+		m142 := twoMinorTestManifest("1.4.2", 8, 0, "a")
+		m143 := twoMinorTestManifest("1.4.3", 9, 0, "b")
 		feed.publish(m142, true, feed.targetKeys[:2])
 		feed.publish(m143, true, feed.targetKeys[:2])
 		feed.writeTimestamp(t0.Add(30 * 24 * time.Hour))

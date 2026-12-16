@@ -1586,10 +1586,10 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	img143 := "sha256:" + strings.Repeat("c", 64)
 	img152 := "sha256:" + strings.Repeat("d", 64)
 
-	m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
-	m151 := twoMinorVerifierManifest("1.5.1", 10, 2, img151)
-	m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
-	m152 := twoMinorVerifierManifest("1.5.2", 12, 2, img152)
+	m142 := twoMinorVerifierManifest("1.4.2", 8, 0, img142)
+	m151 := twoMinorVerifierManifest("1.5.1", 10, 0, img151)
+	m143 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
+	m152 := twoMinorVerifierManifest("1.5.2", 12, 0, img152)
 
 	d142 := h.publish(m142)
 	h.publish(m151)

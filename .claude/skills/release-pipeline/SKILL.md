@@ -62,7 +62,12 @@ A `v*.*.*` tag triggers everything. The version is the tag without its `v`.
   Sequence comes from the tagger date. The version decides what installs by
   itself under `patch-auto`: a patch does after the soak, a minor waits for
   approval, and a pending irreversible or contract migration always waits.
-  Ship fixes only in patches. Third-party images must be in
+  Ship fixes only in patches. `requires.crd_revision` is the sum of the CRDs'
+  schema revisions, which orders only one line of history: a patch for an older
+  minor must not change a CRD. On such a branch run the gate with
+  `LINT_BASE=<that minor's last tag>`, so that `scripts/check-crds.sh` compares
+  with it, and check that `git diff <tag> -- charts/allodium-agent/crds` is
+  empty. Third-party images must be in
   `thirdPartyImages` (`internal/releasemanifest/images.go`), named as the
   charts' `images:` keys. The helm job of CI and gate.sh dry-run it on every PR.
 - The module's `chart_version` input is that same version, so module and chart

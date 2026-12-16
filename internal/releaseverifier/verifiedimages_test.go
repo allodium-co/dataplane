@@ -145,7 +145,7 @@ func newVerifiedFeed(t *testing.T) *verifiedFeed {
 }
 
 func (f *verifiedFeed) offer(version string, sequence int64, image string) release.Digest {
-	target := f.publish(twoMinorTestManifest(version, sequence, 1, image), true, f.targetKeys[:2])
+	target := f.publish(twoMinorTestManifest(version, sequence, 0, image), true, f.targetKeys[:2])
 	return target.Digest()
 }
 
@@ -283,7 +283,7 @@ func TestReleaseIsNotPromotedBeforeItsImagesAreListed(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	feed.publish(twoMinorTestManifest("1.5.0", 9, 1, "a"), true, feed.targetKeys[:2])
+	feed.publish(twoMinorTestManifest("1.5.0", 9, 0, "a"), true, feed.targetKeys[:2])
 	allowList := newMemAllowListStore(ImageAllowListSpec{BaselineVersion: "1.4.2"})
 	releases := newMemReleaseStore()
 	poll := func() error {

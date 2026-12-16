@@ -26,6 +26,7 @@ const (
 	allowListPath   = "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/tenant-updater/imageallowlists/" + releaseverifier.AllowListObjectName
 	eventsPath      = "/api/v1/namespaces/tenant-updater/events"
 	factsPath       = "/api/v1/namespaces/tenant-updater/configmaps/install-config"
+	versionPath     = "/version"
 	settingsPath    = "/api/v1/namespaces/tenant-compute/configmaps/settings"
 	claimPath       = "/api/v1/namespaces/tenant-compute/persistentvolumeclaims/data"
 	webPath         = "/apis/apps/v1/namespaces/tenant-compute/deployments/web"
@@ -181,6 +182,7 @@ func newHarnessWithRoot(t *testing.T, mode releasetrust.LogProofMode, configure 
 	}
 	h.restart()
 	h.writeFacts("one.example.com", installconfig.HandoffReadyValue)
+	h.api.put(t, versionPath, map[string]any{"gitVersion": "v1.33.2-eks-1"})
 	h.allowImages(appImage)
 	return h
 }
@@ -188,15 +190,16 @@ func newHarnessWithRoot(t *testing.T, mode releasetrust.LogProofMode, configure 
 func (h *harness) dependencies() Dependencies {
 	client := h.api.client()
 	return Dependencies{
-		Repo:      h.feed,
-		Charts:    h.charts,
-		State:     NewK8sStateStore(client, updaterNamespace),
-		Facts:     installconfig.NewK8sReader(client, updaterNamespace, ""),
-		Releases:  releaseverifier.NewK8sReleaseStore(client, updaterNamespace),
-		Approvals: releaseverifier.NewK8sReleaseApprovalStore(client, updaterNamespace),
-		AllowList: releaseverifier.NewK8sAllowListStore(client, updaterNamespace, releaseverifier.AllowListObjectName),
-		Cluster:   NewK8sCluster(client),
-		Events:    releaseverifier.NewK8sEventRecorderFor(client, updaterNamespace, "applier-a", PlatformStateKind, EventSource, h.clock.Now),
+		Repo:        h.feed,
+		Charts:      h.charts,
+		State:       NewK8sStateStore(client, updaterNamespace),
+		Facts:       installconfig.NewK8sReader(client, updaterNamespace, ""),
+		KubeVersion: releaseverifier.NewK8sKubeVersionReader(client),
+		Releases:    releaseverifier.NewK8sReleaseStore(client, updaterNamespace),
+		Approvals:   releaseverifier.NewK8sReleaseApprovalStore(client, updaterNamespace),
+		AllowList:   releaseverifier.NewK8sAllowListStore(client, updaterNamespace, releaseverifier.AllowListObjectName),
+		Cluster:     NewK8sCluster(client),
+		Events:      releaseverifier.NewK8sEventRecorderFor(client, updaterNamespace, "applier-a", PlatformStateKind, EventSource, h.clock.Now),
 	}
 }
 
@@ -226,7 +229,24 @@ func (h *harness) writeFacts(domain, ready string) {
 		installconfig.SchemaVersionKey: "1",
 		installconfig.HandoffReadyKey:  ready,
 		installconfig.InstallJSONKey:   `{"schemaVersion":1,"enabled":true,"domain":"` + domain + `"}`,
+		installconfig.CRDRevisionKey:   "19",
+		installconfig.ModuleVersionKey: "1.4.0",
 	}})
+}
+
+func withRequirement(change func(r *release.Requirements)) releaseOption {
+	return withManifest(func(m *release.Manifest) { change(&m.Requires) })
+}
+
+func forgetting(factKey string, require func(r *release.Requirements)) func(h *harness) {
+	return func(h *harness) {
+		h.api.edit(factsPath, func(object map[string]any) {
+			if data, ok := object["data"].(map[string]any); ok {
+				delete(data, factKey)
+			}
+		})
+		h.publish("1.0.0", 1, withRequirement(require))
+	}
 }
 
 func (h *harness) allowImages(digests ...string) {

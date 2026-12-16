@@ -139,8 +139,8 @@ func TestReplacedReleaseSurvivesRefusedPolls(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	digest := feed.publish(twoMinorTestManifest("1.2.7", 12, 1, "a"), true, feed.targetKeys[:2]).Digest()
-	feed.writeHold(feed.publish(twoMinorTestManifest("1.2.8", 13, 1, "b"), true, feed.targetKeys[:2]).Digest(), "halt")
+	digest := feed.publish(twoMinorTestManifest("1.2.7", 12, 0, "a"), true, feed.targetKeys[:2]).Digest()
+	feed.writeHold(feed.publish(twoMinorTestManifest("1.2.8", 13, 0, "b"), true, feed.targetKeys[:2]).Digest(), "halt")
 	store := newMemReleaseStore()
 	settled := storedRelease("1.4.0", 10, PhaseReplaced)
 	settled.Status.ReplacedBy = "1.4.1"
