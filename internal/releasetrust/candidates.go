@@ -37,7 +37,7 @@ func resolveChannelFeed(
 		return channelFeed{}, refuse(ReasonNoRelease, fmt.Sprintf("no releases found for channel %q", vreq.channel), nil)
 	}
 	revocation, revoked := detectInstalledRevocation(channel, vreq, revocations)
-	runningSeq := resolveRunningSequence(channel, vreq)
+	runningSeq := max(resolveRunningSequence(channel, vreq), findSignedRunningSequence(targets, vreq))
 	if err := checkFeedAntiRollback(channel, vreq, feedFloorAfter(runningSeq, revocation, revoked), revocations); err != nil {
 		return channelFeed{}, err
 	}

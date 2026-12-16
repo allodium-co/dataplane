@@ -622,8 +622,9 @@ Its images are added to the list only when a workload shows its version, or when
 the release is already on the list. The annotation can therefore keep a release
 on the list, but one that is left behind can't add a release by itself.
 
-The sequence of the installed release is the signed one from the feed, never the
-one in the record. A release older than the newest version that the workloads
+Upgrade requirements are checked against the sequence that the feed signs for the
+installed release, never the one in the record. A lower one in the record does
+not bring an earlier release back either. A release older than the newest version that the workloads
 show always needs a `ReleaseApproval`.
 
 Otherwise the installed release is unknown. The verifier logs a warning with the
@@ -717,7 +718,14 @@ Do this only when there is no backup. The policy stays on here too.
    ```
 
 4. Write it with the same `kubectl replace` command as for a backup.
-5. Start the applier again. It installs `release_version` and records it.
+5. Restart the release verifier. Until then it treats the installed release as
+   unknown and promotes nothing, because it has read the earlier record.
+6. Start the applier again. It installs `release_version` and records it.
+
+Without a record, the verifier takes the `chart_version` set in Terraform as the
+installed release. When that is older than what runs, and what runs may only be
+installed over a release later than `chart_version`, the verifier refuses to
+promote it, with `requirements` in the gate. This repair does not work then.
 
 An install that the applier took over from Helm is taken over again here. That
 works only when what runs matches `release_version` and the current settings.

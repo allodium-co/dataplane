@@ -8,6 +8,7 @@ import (
 
 	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/releaseapplier"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
@@ -251,8 +252,8 @@ func TestARecordLostHalfwayAnUpdateIsMadeAgain(t *testing.T) {
 
 	h.restart(installing("1.0.0"))
 	h.approve("1.0.0", installed, "")
+	h.configuredVersion = "1.0.0"
 	h.verifierPoll()
-	h.forgePromotion("1.0.0", 2, installed)
 	h.wantApplied("1.0.0")
 	h.wantWorkloadsOf("1.0.0")
 }
@@ -280,4 +281,32 @@ func TestAnUpdateUnderWayWhenThePinnedRootChangesCanBeCompleted(t *testing.T) {
 			h.wantWorkloadsOf("1.0.1")
 		})
 	}
+}
+
+func TestARecordWithALowerSequenceBringsNoEarlierReleaseBack(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.gate = h.gateWithoutSoaks()
+	h.publish("1.0.0", 1)
+	h.verifierPoll()
+	h.wantApplied("1.0.0")
+	h.publish("1.0.5", 5)
+	h.verifierPoll()
+	h.wantApplied("1.0.5")
+	earlier := h.publish("1.1.0", 3)
+	claimed := *h.status().Applied
+	claimed.Sequence = 2
+	h.editStatus(func(status *releaseapplier.PlatformStatus) { claimInstalled(status, claimed) })
+	for range 2 {
+		h.verifierPoll()
+		for name, rel := range listEnvtestReleases(t, releaseverifier.NewK8sReleaseStore(h.admin, h.updaterNS)) {
+			if rel.Status.Version == "1.1.0" && rel.Status.Gate != nil && rel.Status.Gate.Promoted {
+				t.Errorf("%s is promoted", name)
+			}
+		}
+	}
+	before := h.platform()
+	h.forgePromotion("1.1.0", 3, earlier)
+	h.wantRefused(string(releasetrust.ReasonRollback))
+	h.wantPlatform(before)
 }
