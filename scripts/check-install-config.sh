@@ -4,7 +4,9 @@
 #   - schema_version = "1" and handoff_ready = "1";
 #   - valid install.json containing non-secret install facts and idpMappingHash;
 #   - zero secret values (raw or base64-encoded) anywhere in the ConfigMap;
-#   - zero image references anywhere in the ConfigMap.
+#   - zero image references anywhere in the ConfigMap;
+#   - crd_revision = the sum of the schema revisions of the cluster's CRDs,
+#     here stand-in revisions, since the plan has no cluster to read.
 #
 # Usage:
 #   scripts/check-install-config.sh
@@ -39,6 +41,19 @@ SENTINEL_AGENT_REPO="registry.example.com/sentinel-agent"
 SENTINEL_SPARK_REPO="registry.example.com/sentinel-spark"
 SENTINEL_MARIMO_IMG="registry.example.com/sentinel-marimo@sha256:3333333333333333333333333333333333333333333333333333333333333333"
 
+module="$root/module"
+mkdir "$module"
+tar -cf - --exclude=.terraform --exclude='.terraform.lock.hcl' --exclude='terraform.tfstate*' \
+  -C "$MODULE_DIR" . | tar -xf - -C "$module"
+cat >"$module/cluster_override.tf" <<'EOF'
+locals {
+  installed_crd_revisions = {
+    "clusterspecs.lakehouse.allodium.dev" = 5
+    "releases.lakehouse.allodium.dev"     = 6
+  }
+}
+EOF
+
 cat >"$root/main.tf" <<EOF
 terraform {
   required_providers {
@@ -64,7 +79,7 @@ provider "helm" {
 }
 
 module "data_plane" {
-  source = "$MODULE_DIR"
+  source = "./module"
 
   chart_version          = "0.0.0"
   s3_endpoint            = "https://s3.example.com"
@@ -174,6 +189,9 @@ check "schema_version is 1" \
 
 check "handoff_ready marker is 1" \
   jq -e '.data.handoff_ready == "1"' <<<"$cm_json"
+
+check "crd_revision is the sum of the cluster's schema revisions" \
+  jq -e '.data.crd_revision == "11"' <<<"$cm_json"
 
 install_json="$(jq -er '.data["install.json"]' <<<"$cm_json")"
 

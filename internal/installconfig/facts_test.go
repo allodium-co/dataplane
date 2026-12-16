@@ -3,9 +3,13 @@ package installconfig
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"testing"
 
 	"github.com/allodium-co/dataplane/internal/k8sclient"
@@ -73,5 +77,53 @@ func TestReadFacts(t *testing.T) {
 	code = http.StatusNotFound
 	if _, err := reader.ReadFacts(t.Context()); !errors.Is(err, ErrMissingInstallConfig) {
 		t.Errorf("missing: %v", err)
+	}
+}
+
+func TestFactsOutsideTheRenderedConfig(t *testing.T) {
+	t.Parallel()
+	const install = `{"schemaVersion":1,"enabled":true}`
+	without, err := ParseFacts(factsData("1", install))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		data     map[string]string
+		revision int
+		module   string
+	}{
+		"absent":               {map[string]string{}, 0, ""},
+		"written":              {map[string]string{CRDRevisionKey: "19", ModuleVersionKey: "1.4.0"}, 19, "1.4.0"},
+		"not a number":         {map[string]string{CRDRevisionKey: "many"}, 0, ""},
+		"negative":             {map[string]string{CRDRevisionKey: "-4"}, 0, ""},
+		"surrounded by spaces": {map[string]string{CRDRevisionKey: " 19\n", ModuleVersionKey: " 1.4.0\n"}, 19, "1.4.0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			data := factsData("1", install)
+			maps.Copy(data, tc.data)
+			got, err := ParseFacts(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.CRDRevision != tc.revision || got.ModuleVersion != tc.module {
+				t.Errorf("facts = %d %q, want %d %q", got.CRDRevision, got.ModuleVersion, tc.revision, tc.module)
+			}
+			if got.Hash != without.Hash {
+				t.Errorf("hash = %s, want %s: these facts change no rendered object", got.Hash, without.Hash)
+			}
+		})
+	}
+}
+
+func TestTheTerraformModuleWritesTheCurrentSchemaVersion(t *testing.T) {
+	t.Parallel()
+	module, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "install_config.tf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := regexp.MustCompile(`install_config_schema_version = (\d+)`).FindSubmatch(module)
+	if written == nil || string(written[1]) != strconv.Itoa(CurrentSchemaVersion) {
+		t.Errorf("the module writes schema version %q, releases require %d", written, CurrentSchemaVersion)
 	}
 }

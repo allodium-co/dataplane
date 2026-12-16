@@ -20,6 +20,8 @@ const (
 	HandoffReadyKey      = "handoff_ready"
 	HandoffReadyValue    = "1"
 	InstallJSONKey       = "install.json"
+	CRDRevisionKey       = "crd_revision"
+	ModuleVersionKey     = "module_version"
 )
 
 var (
@@ -239,6 +241,9 @@ type Facts struct {
 	Config       Config
 	HandoffReady bool
 	Hash         string
+
+	CRDRevision   int
+	ModuleVersion string
 }
 
 func ParseFacts(data map[string]string) (Facts, error) {
@@ -251,10 +256,20 @@ func ParseFacts(data map[string]string) (Facts, error) {
 		return Facts{}, err
 	}
 	return Facts{
-		Config:       cfg,
-		HandoffReady: data[HandoffReadyKey] == HandoffReadyValue,
-		Hash:         hash,
+		Config:        cfg,
+		HandoffReady:  data[HandoffReadyKey] == HandoffReadyValue,
+		Hash:          hash,
+		CRDRevision:   knownRevision(data[CRDRevisionKey]),
+		ModuleVersion: strings.TrimSpace(data[ModuleVersionKey]),
 	}, nil
+}
+
+func knownRevision(raw string) int {
+	revision, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return 0
+	}
+	return max(revision, 0)
 }
 
 func hashFacts(schemaVersion int, installJSON string) (string, error) {

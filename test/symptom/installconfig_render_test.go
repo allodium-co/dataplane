@@ -703,12 +703,12 @@ func TestInstallConfigRBACReadOnlyNamedConfigMap(t *testing.T) {
 		t.Fatalf("create updater-pinned-root: HTTP %d, %v", st, err)
 	}
 
-	got, err := installconfig.NewK8sReader(saClient, updaterNS, "").Read(ctx)
+	got, err := installconfig.NewK8sReader(saClient, updaterNS, "").ReadFacts(ctx)
 	if err != nil {
-		t.Fatalf("verifier Read(install-config) failed: %v", err)
+		t.Fatalf("verifier ReadFacts(install-config) failed: %v", err)
 	}
-	if got.Domain != ic.Domain {
-		t.Fatalf("domain = %q, want %q", got.Domain, ic.Domain)
+	if got.Config.Domain != ic.Domain {
+		t.Fatalf("domain = %q, want %q", got.Config.Domain, ic.Domain)
 	}
 
 	assertForbidden := func(op string, status int, err error) {

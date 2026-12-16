@@ -72,6 +72,7 @@ func Check(raw []byte, opts CheckOptions) error {
 		checkImagesListed(m, loaded, opts.Inputs),
 		checkPolarisChange(loaded, m.Version, opts),
 		checkRingDelays(m),
+		checkRequirements(m, loaded),
 	)
 }
 

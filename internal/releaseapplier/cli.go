@@ -184,15 +184,16 @@ func buildApplier(flags cliFlags) (*Applier, error) {
 
 func newK8sDependencies(inputs releaseverifier.CommonInputs, namespace, holder string, flags cliFlags) Dependencies {
 	return Dependencies{
-		Repo:      inputs.Repo,
-		Charts:    inputs.Charts,
-		State:     NewK8sStateStore(inputs.Client, namespace),
-		Facts:     installconfig.NewK8sReader(inputs.Client, namespace, strings.TrimSpace(flags.installConfigName)),
-		Releases:  releaseverifier.NewK8sReleaseStore(inputs.Client, namespace),
-		Approvals: releaseverifier.NewK8sReleaseApprovalStore(inputs.Client, namespace),
-		AllowList: releaseverifier.NewK8sAllowListStore(inputs.Client, namespace, strings.TrimSpace(flags.allowListName)),
-		Cluster:   NewK8sCluster(inputs.Client),
-		Events:    releaseverifier.NewK8sEventRecorderFor(inputs.Client, namespace, holder, PlatformStateKind, EventSource, nil),
+		Repo:        inputs.Repo,
+		Charts:      inputs.Charts,
+		State:       NewK8sStateStore(inputs.Client, namespace),
+		Facts:       installconfig.NewK8sReader(inputs.Client, namespace, strings.TrimSpace(flags.installConfigName)),
+		KubeVersion: releaseverifier.NewK8sKubeVersionReader(inputs.Client),
+		Releases:    releaseverifier.NewK8sReleaseStore(inputs.Client, namespace),
+		Approvals:   releaseverifier.NewK8sReleaseApprovalStore(inputs.Client, namespace),
+		AllowList:   releaseverifier.NewK8sAllowListStore(inputs.Client, namespace, strings.TrimSpace(flags.allowListName)),
+		Cluster:     NewK8sCluster(inputs.Client),
+		Events:      releaseverifier.NewK8sEventRecorderFor(inputs.Client, namespace, holder, PlatformStateKind, EventSource, nil),
 	}
 }
 

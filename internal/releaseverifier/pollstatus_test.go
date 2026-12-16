@@ -220,10 +220,10 @@ type blockingInstallConfigReader struct {
 	started func()
 }
 
-func (r blockingInstallConfigReader) Read(ctx context.Context) (installconfig.Config, error) {
+func (r blockingInstallConfigReader) ReadFacts(ctx context.Context) (installconfig.Facts, error) {
 	r.started()
 	<-ctx.Done()
-	return installconfig.Config{}, ctx.Err()
+	return installconfig.Facts{}, ctx.Err()
 }
 
 func TestInterruptedPollIsRecordedOnlyWhenItRanOutOfTime(t *testing.T) {

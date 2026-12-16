@@ -39,14 +39,14 @@ func versionRuleHarness(t *testing.T, cfg releaseverifier.Config, manifests ...r
 func TestPatchInstallsItselfAndMinorWaitsForApproval(t *testing.T) {
 	img125, img126, img131 := versionRuleImage("1"), versionRuleImage("2"), versionRuleImage("3")
 	lateDelay := &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingLate: 168}}
-	patch := twoMinorVerifierManifest("1.2.6", 11, 1, img126)
+	patch := twoMinorVerifierManifest("1.2.6", 11, 0, img126)
 	patch.Rollout = lateDelay
-	minor := twoMinorVerifierManifest("1.3.1", 12, 1, img131)
+	minor := twoMinorVerifierManifest("1.3.1", 12, 0, img131)
 	minor.Rollout = lateDelay
 	h, digests := versionRuleHarness(t, releaseverifier.Config{
 		UpdatePolicy: releaseverifier.UpdatePolicyPatchAuto,
 		Ring:         release.RingLate,
-	}, twoMinorVerifierManifest("1.2.5", 10, 1, img125), patch, minor)
+	}, twoMinorVerifierManifest("1.2.5", 10, 0, img125), patch, minor)
 
 	h.pollAt(versionRuleStart)
 	h.pollAt(versionRuleStart.Add(72*time.Hour - time.Second))
@@ -86,8 +86,8 @@ func TestOnlyMigrationsTheInstallLacksNeedApproval(t *testing.T) {
 		for _, policy := range []releaseverifier.UpdatePolicy{releaseverifier.UpdatePolicyPatchAuto, releaseverifier.UpdatePolicyAuto} {
 			t.Run(name+"/"+string(policy), func(t *testing.T) {
 				h, digests := versionRuleHarness(t, releaseverifier.Config{UpdatePolicy: policy},
-					withMigrations(twoMinorVerifierManifest("1.2.5", 10, 1, img125), shared),
-					withMigrations(twoMinorVerifierManifest("1.2.6", 11, 1, img126), tc.migrations...))
+					withMigrations(twoMinorVerifierManifest("1.2.5", 10, 0, img125), shared),
+					withMigrations(twoMinorVerifierManifest("1.2.6", 11, 0, img126), tc.migrations...))
 				soaked := versionRuleStart.Add(168 * time.Hour)
 				h.pollAt(versionRuleStart)
 				h.pollAt(soaked)
@@ -115,9 +115,9 @@ func TestUpdaterFromBeforeTheVersionRuleRefusesOnlyTheNewRelease(t *testing.T) {
 		UpdatePolicy:   releaseverifier.UpdatePolicyApprove,
 		RunningUpdater: versionBeforeTheRule,
 	},
-		requiring(twoMinorVerifierManifest("1.2.5", 10, 1, img125), versionBeforeTheRule),
-		requiring(twoMinorVerifierManifest("1.2.6", 11, 1, versionRuleImage("2")), versionBeforeTheRule),
-		twoMinorVerifierManifest("1.3.0", 12, 1, versionRuleImage("3")))
+		requiring(twoMinorVerifierManifest("1.2.5", 10, 0, img125), versionBeforeTheRule),
+		requiring(twoMinorVerifierManifest("1.2.6", 11, 0, versionRuleImage("2")), versionBeforeTheRule),
+		twoMinorVerifierManifest("1.3.0", 12, 0, versionRuleImage("3")))
 
 	h.pollAt(versionRuleStart)
 	assertEnvtestReleaseAvailable(t, h.updaterNS, "release-1.2.6")

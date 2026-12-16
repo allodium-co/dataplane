@@ -380,10 +380,6 @@ func evaluateManual(
 	return decision
 }
 
-func EvaluateRequirements(req release.Requirements, running Config) RequirementsStatus {
-	return evaluateRequirements(req, running)
-}
-
 func (g *U2PolicyGate) applySoak(
 	decision *PolicyGateDecision,
 	manifest release.Manifest,

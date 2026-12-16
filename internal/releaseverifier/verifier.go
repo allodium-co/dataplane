@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,39 +20,36 @@ import (
 const defaultPollInterval = 5 * time.Minute
 
 type Config struct {
-	PinnedRoot           []byte
-	MinSequence          int64
-	Channel              release.Channel
-	RunningUpdater       int
-	RunningVersion       string
-	InstalledManifest    *release.Manifest
-	Installed            InstalledReleaseReader
-	PreviousManifest     *release.Manifest
-	CurrentCRDRevision   int
-	CurrentModuleVersion string
-	CurrentConfigSchema  int
-	CurrentKubeVersion   string
-	CurrentSequence      int64
-	Sigsum               *releasetrust.SigsumConfig
-	Render               RenderOptions
-	InstallConfig        installconfig.Reader
-	Diff                 DiffOptions
-	UpdatePolicy         UpdatePolicy
-	ReleaseVersion       string
-	Ring                 release.Ring
-	Soak                 *time.Duration
-	MinorSoak            *time.Duration
-	CosignPublicKeys     []string
-	Approvals            ReleaseApprovalReader
-	ServerClock          ServerClock
-	MaxClockSkew         time.Duration
-	PlatformNamespaces   []string
-	ExtraAllowedDigests  []string
-	PolicyGate           PolicyGate
-	AllowList            AllowListStore
-	Pods                 PodReader
-	PollInterval         time.Duration
-	Now                  func() time.Time
+	PinnedRoot          []byte
+	MinSequence         int64
+	Channel             release.Channel
+	RunningUpdater      int
+	RunningVersion      string
+	InstalledManifest   *release.Manifest
+	Installed           InstalledReleaseReader
+	PreviousManifest    *release.Manifest
+	CurrentSequence     int64
+	Sigsum              *releasetrust.SigsumConfig
+	Render              RenderOptions
+	InstallConfig       installconfig.Reader
+	KubeVersion         KubeVersionReader
+	Diff                DiffOptions
+	UpdatePolicy        UpdatePolicy
+	ReleaseVersion      string
+	Ring                release.Ring
+	Soak                *time.Duration
+	MinorSoak           *time.Duration
+	CosignPublicKeys    []string
+	Approvals           ReleaseApprovalReader
+	ServerClock         ServerClock
+	MaxClockSkew        time.Duration
+	PlatformNamespaces  []string
+	ExtraAllowedDigests []string
+	PolicyGate          PolicyGate
+	AllowList           AllowListStore
+	Pods                PodReader
+	PollInterval        time.Duration
+	Now                 func() time.Time
 }
 
 type Verifier struct {
@@ -545,28 +541,31 @@ func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, 
 	if err := v.validateCandidateNamespaces(res.Candidates); err != nil {
 		return v.handleRefusal(ctx, wrapNamespaceRefusal(err))
 	}
-	pollCfg, err := v.resolvePollConfig(ctx)
+	facts, render, err := v.readInstallFacts(ctx)
 	if err != nil {
 		return Release{}, err
 	}
-	pollCfg.CurrentSequence = res.RunningSequence
-	rendered, chartErr := v.renderCandidates(ctx, res.Candidates, pollCfg)
+	running, err := v.runningInstall(ctx, facts, res)
+	if err != nil {
+		return Release{}, err
+	}
+	rendered, chartErr := v.renderCandidates(ctx, res.Candidates, render, running)
 	if chartErr != nil {
 		return v.handleRefusal(ctx, wrapChartRefusal(chartErr))
 	}
 	v.state = res.State
-	return v.commitVerifiedResult(ctx, res, rendered, pollCfg, podDriftCount)
+	return v.commitVerifiedResult(ctx, res, rendered, running, podDriftCount)
 }
 
 func (v *Verifier) commitVerifiedResult(
 	ctx context.Context,
 	res releasetrust.Result,
 	rendered [][]RenderedObject,
-	pollCfg Config,
+	running RunningInstall,
 	podDriftCount int,
 ) (Release, error) {
 	now := v.cfg.Now().UTC()
-	prepared, promotions, err := v.prepareVerifiedCandidates(ctx, res, rendered, pollCfg, now)
+	prepared, promotions, err := v.prepareVerifiedCandidates(ctx, res, rendered, running, now)
 	if err != nil {
 		return Release{}, err
 	}
@@ -600,18 +599,32 @@ func (v *Verifier) persistVerifiedAndRefusals(
 	return savedReleases, nil
 }
 
-func (v *Verifier) resolvePollConfig(ctx context.Context) (Config, error) {
-	pollCfg := v.cfg
+func (v *Verifier) readInstallFacts(ctx context.Context) (installconfig.Facts, RenderOptions, error) {
+	render := v.cfg.Render
 	if v.cfg.InstallConfig == nil {
-		return pollCfg, nil
+		return installconfig.Facts{}, render, nil
 	}
-	ic, err := v.cfg.InstallConfig.Read(ctx)
+	facts, err := v.cfg.InstallConfig.ReadFacts(ctx)
 	if err != nil {
-		return Config{}, fmt.Errorf("read install config: %w", err)
+		return installconfig.Facts{}, RenderOptions{}, fmt.Errorf("read install config: %w", err)
 	}
-	pollCfg.CurrentConfigSchema = ic.SchemaVersion
-	pollCfg.Render.InstallConfig = &ic
-	return pollCfg, nil
+	render.InstallConfig = &facts.Config
+	return facts, render, nil
+}
+
+func (v *Verifier) runningInstall(ctx context.Context, facts installconfig.Facts, res releasetrust.Result) (RunningInstall, error) {
+	manifests := make([]release.Manifest, 0, len(res.Candidates))
+	for _, cand := range res.Candidates {
+		manifests = append(manifests, cand.Manifest)
+	}
+	kubeVersion, err := ReadKubeVersion(ctx, v.cfg.KubeVersion, manifests...)
+	if err != nil {
+		return RunningInstall{}, err
+	}
+	running := NewRunningInstall(facts, v.install, res.RunningSequence)
+	running.Updater = v.cfg.RunningUpdater
+	running.KubeVersion = kubeVersion
+	return running, nil
 }
 
 func (v *Verifier) validateCandidateNamespaces(candidates []releasetrust.Candidate) error {
@@ -638,13 +651,13 @@ func (v *Verifier) handleUpToDate(ctx context.Context, res releasetrust.Result, 
 	return currentRel, nil
 }
 
-func (v *Verifier) renderCandidates(ctx context.Context, candidates []releasetrust.Candidate, pollCfg Config) ([][]RenderedObject, error) {
+func (v *Verifier) renderCandidates(ctx context.Context, candidates []releasetrust.Candidate, render RenderOptions, running RunningInstall) ([][]RenderedObject, error) {
 	rendered := make([][]RenderedObject, len(candidates))
 	for i, cand := range candidates {
-		if exceedsPositive(cand.Manifest.Requires.ConfigSchema, pollCfg.CurrentConfigSchema) {
+		if cand.Manifest.Requires.ConfigSchema > running.ConfigSchema {
 			continue
 		}
-		objs, err := v.renderIfNeeded(ctx, cand.Manifest, pollCfg.Render)
+		objs, err := v.renderIfNeeded(ctx, cand.Manifest, render)
 		if err != nil {
 			return nil, err
 		}
@@ -657,7 +670,7 @@ type evaluatedCandidate struct {
 	cand            releasetrust.Candidate
 	diffStatus      *DiffStatus
 	driftStatus     *DriftStatus
-	reqs            RequirementsStatus
+	reqs            Requirements
 	gate            PolicyGateStatus
 	firstVerifiedAt time.Time
 }
@@ -666,13 +679,13 @@ func (v *Verifier) prepareVerifiedCandidates(
 	ctx context.Context,
 	res releasetrust.Result,
 	rendered [][]RenderedObject,
-	pollCfg Config,
+	running RunningInstall,
 	now time.Time,
 ) ([]Release, []verifiedReleasePromotion, error) {
 	prepared := make([]Release, 0, len(res.Candidates))
 	promotions := make([]verifiedReleasePromotion, 0, len(res.Candidates))
 	for i, cand := range res.Candidates {
-		rel, promo, err := v.evaluateVerifiedCandidate(ctx, res, cand, rendered[i], pollCfg, now)
+		rel, promo, err := v.evaluateVerifiedCandidate(ctx, res, cand, rendered[i], running, now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -687,7 +700,7 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	res releasetrust.Result,
 	cand releasetrust.Candidate,
 	rendered []RenderedObject,
-	pollCfg Config,
+	running RunningInstall,
 	now time.Time,
 ) (Release, verifiedReleasePromotion, error) {
 	diffStatus, driftStatus, err := v.diffIfNeeded(ctx, cand.Manifest.Version, rendered)
@@ -697,12 +710,12 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	existingFirst, hasExistingFirst := v.existingFirstVerifiedAt(ctx, cand)
 	serverTime, serverSkewed := v.observeServerClock(ctx, now)
 	evalFirst := selectEvaluationFirstVerifiedAt(existingFirst, hasExistingFirst, serverTime, serverSkewed, now)
-	reqs := evaluateRequirements(cand.Manifest.Requires, pollCfg)
+	reqs := EvaluateRequirements(cand.Manifest, running)
 	installed := v.install.withManifest(res.InstalledManifest)
 	decision := v.cfg.PolicyGate.Evaluate(ctx, v.cfg.UpdatePolicy, installed, cand.Manifest, cand.Digest, evalFirst, now)
 	decision = applyObservedClockSkew(decision, serverSkewed)
 	firstVerifiedAt := v.recordFirstVerifiedAt(cand.Digest, existingFirst, hasExistingFirst, evalFirst, decision.ClockSkewed)
-	gateStatus := buildPolicyGateStatus(v.cfg.UpdatePolicy, decision, reqs.Met)
+	gateStatus := buildPolicyGateStatus(v.cfg.UpdatePolicy, decision, reqs.Status.Met)
 	rel := v.buildVerifiedRelease(res, evaluatedCandidate{
 		cand:            cand,
 		diffStatus:      diffStatus,
@@ -720,7 +733,7 @@ func (v *Verifier) evaluateVerifiedCandidate(
 		now:             now,
 		decision:        decision,
 		decisionReady:   true,
-		reqsMet:         reqs.Met,
+		reqsMet:         reqs.Status.Met,
 		reqsChecked:     true,
 	}
 	return rel, promo, nil
@@ -1046,8 +1059,8 @@ func (v *Verifier) buildVerifiedRelease(
 			LastCheckedAt:      now.Format(time.RFC3339),
 			TimestampExpiresAt: timestampExpiry(res.State.Timestamp),
 			Warnings:           convertWarnings(cand.Warnings),
-			Checks:             buildVerifiedChecks(cand.Warnings, hasAnyChart(cand.Manifest), reqs.Met),
-			Requirements:       &reqs,
+			Checks:             buildVerifiedChecks(cand.Warnings, hasAnyChart(cand.Manifest), reqs.Status.Met),
+			Requirements:       &reqs.Status,
 			Gate:               &gate,
 			Plan:               buildPlanStatus(cand.Manifest),
 			Diff:               eval.diffStatus,
@@ -1056,9 +1069,9 @@ func (v *Verifier) buildVerifiedRelease(
 	}
 }
 
-func verifiedPhaseSummary(version string, reqs RequirementsStatus, gate PolicyGateStatus) (Phase, string, string) {
-	if !reqs.Met {
-		return PhaseBlocked, "requirements_unmet", fmt.Sprintf("release %s blocked by unmet requirements: %s", version, strings.Join(reqs.BlockedBy, ", "))
+func verifiedPhaseSummary(version string, reqs Requirements, gate PolicyGateStatus) (Phase, string, string) {
+	if !reqs.Status.Met {
+		return PhaseBlocked, "requirements_unmet", reqs.Message(version)
 	}
 	if gate.Promoted {
 		return PhaseAvailable, "", fmt.Sprintf("release %s verified and promoted", version)
@@ -1214,45 +1227,6 @@ func verifiedUnderAnotherPinnedRoot(status ReleaseStatus, pinnedFingerprint stri
 	return status.PinnedRootFingerprint != "" && status.PinnedRootFingerprint != pinnedFingerprint
 }
 
-func evaluateRequirements(req release.Requirements, cfg Config) RequirementsStatus {
-	var blocked []string
-	blocked = appendIfBlocked(blocked, "updater", req.Updater > cfg.RunningUpdater)
-	blocked = appendIfBlocked(blocked, "crd_revision", exceedsPositive(req.CRDRevision, cfg.CurrentCRDRevision))
-	blocked = appendIfBlocked(blocked, "config_schema", exceedsPositive(req.ConfigSchema, cfg.CurrentConfigSchema))
-	blocked = appendIfBlocked(blocked, "upgrade_from_sequence", belowMinSeq(cfg.CurrentSequence, req.UpgradeFromSequence))
-	blocked = appendIfBlocked(blocked, "module", belowMinSemver(cfg.CurrentModuleVersion, req.Module))
-	blocked = appendIfBlocked(blocked, "kubernetes", belowMinSemver(cfg.CurrentKubeVersion, req.Kubernetes))
-	return RequirementsStatus{
-		Met:                 len(blocked) == 0,
-		Updater:             req.Updater,
-		Module:              req.Module,
-		CRDRevision:         req.CRDRevision,
-		ConfigSchema:        req.ConfigSchema,
-		Kubernetes:          req.Kubernetes,
-		UpgradeFromSequence: req.UpgradeFromSequence,
-		BlockedBy:           blocked,
-	}
-}
-
-func appendIfBlocked(blocked []string, name string, fail bool) []string {
-	if fail {
-		return append(blocked, name)
-	}
-	return blocked
-}
-
-func exceedsPositive(required, current int) bool {
-	return required > 0 && current > 0 && required > current
-}
-
-func belowMinSeq(current, required int64) bool {
-	return required > 0 && current > 0 && current < required
-}
-
-func belowMinSemver(current, required string) bool {
-	return required != "" && current != "" && compareSemver(current, required) < 0
-}
-
 func buildPlanStatus(manifest release.Manifest) *PlanStatus {
 	if manifest.Disruption == "" && len(manifest.Steps) == 0 && len(manifest.Migrations) == 0 {
 		return nil
@@ -1293,46 +1267,4 @@ func timestampExpiry(raw []byte) string {
 		return ""
 	}
 	return doc.Signed.Expires
-}
-
-func compareSemver(a, b string) int {
-	majA, minA, patA, okA := parseSemverTriplet(a)
-	majB, minB, patB, okB := parseSemverTriplet(b)
-	if !okA || !okB {
-		return cmp.Compare(a, b)
-	}
-	return cmp.Or(cmp.Compare(majA, majB), cmp.Compare(minA, minB), cmp.Compare(patA, patB))
-}
-
-func parseSemverTriplet(raw string) (int, int, int, bool) {
-	parts := strings.Split(stripSemverDecorations(raw), ".")
-	if len(parts) < 2 {
-		return 0, 0, 0, false
-	}
-	maj, ok1 := parseIntPart(parts[0])
-	minVal, ok2 := parseIntPart(parts[1])
-	pat, ok3 := parseOptionalPatch(parts)
-	return maj, minVal, pat, ok1 && ok2 && ok3
-}
-
-func stripSemverDecorations(raw string) string {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, ">=")
-	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
-	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
-		return s[:idx]
-	}
-	return s
-}
-
-func parseIntPart(part string) (int, bool) {
-	v, err := strconv.Atoi(part)
-	return v, err == nil
-}
-
-func parseOptionalPatch(parts []string) (int, bool) {
-	if len(parts) < 3 {
-		return 0, true
-	}
-	return parseIntPart(parts[2])
 }

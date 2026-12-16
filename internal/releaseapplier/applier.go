@@ -52,10 +52,6 @@ type Config struct {
 	Now                   func() time.Time
 }
 
-type FactsReader interface {
-	ReadFacts(ctx context.Context) (installconfig.Facts, error)
-}
-
 type ReleaseLister interface {
 	List(ctx context.Context) ([]releaseverifier.Release, error)
 }
@@ -65,15 +61,16 @@ type AllowListReader interface {
 }
 
 type Dependencies struct {
-	Repo      releasetrust.Repository
-	Charts    releaseverifier.ChartSource
-	State     StateStore
-	Facts     FactsReader
-	Releases  ReleaseLister
-	Approvals releaseverifier.ReleaseApprovalReader
-	AllowList AllowListReader
-	Cluster   Cluster
-	Events    releaseverifier.EventRecorder
+	Repo        releasetrust.Repository
+	Charts      releaseverifier.ChartSource
+	State       StateStore
+	Facts       installconfig.Reader
+	KubeVersion releaseverifier.KubeVersionReader
+	Releases    ReleaseLister
+	Approvals   releaseverifier.ReleaseApprovalReader
+	AllowList   AllowListReader
+	Cluster     Cluster
+	Events      releaseverifier.EventRecorder
 }
 
 type Applier struct {
@@ -436,7 +433,7 @@ func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
 	if err := s.checkApproval(ctx, w, verified); err != nil {
 		return plannedRelease{}, err
 	}
-	if err := s.checkRequirements(verified.manifest); err != nil {
+	if err := s.checkRequirements(ctx, verified); err != nil {
 		return plannedRelease{}, err
 	}
 	objects, err := s.render(ctx, verified.manifest)

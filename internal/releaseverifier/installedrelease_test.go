@@ -72,7 +72,7 @@ func TestK8sInstalledReleaseReader(t *testing.T) {
 func TestInstalledReleaseStaysInTheAllowList(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	installed := twoMinorTestManifest("1.4.2", 8, 1, "a")
+	installed := twoMinorTestManifest("1.4.2", 8, 0, "a")
 	type setup struct {
 		feed   *testFeedRepo
 		cfg    *Config
@@ -101,7 +101,7 @@ func TestInstalledReleaseStaysInTheAllowList(t *testing.T) {
 			t.Parallel()
 			feed := newTestFeedRepo(t, now)
 			digest := feed.publish(installed, true, feed.targetKeys[:2]).Digest()
-			feed.publish(twoMinorTestManifest("1.5.0", 9, 1, "d"), true, feed.targetKeys[:2])
+			feed.publish(twoMinorTestManifest("1.5.0", 9, 0, "d"), true, feed.targetKeys[:2])
 			reader := &stubInstalledRelease{installed: InstalledRelease{Version: "1.4.2", Sequence: 8, Digest: digest}, found: true}
 			allowList := newMemAllowListStore(ImageAllowListSpec{})
 			cfg := Config{
