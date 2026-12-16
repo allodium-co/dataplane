@@ -220,8 +220,17 @@ func (s *memoryMetadataStore) Persist(ctx context.Context, role string, data []b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if role == metadata.ROOT && dropsSnapshotKey(s.get(metadata.ROOT), data) {
+		s.forget(metadata.TIMESTAMP)
+	}
 	s.seed(role, data)
 	return nil
+}
+
+func (s *memoryMetadataStore) forget(role string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.data, role)
 }
 
 type repoFetcher struct {

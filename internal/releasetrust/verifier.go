@@ -80,6 +80,7 @@ type Result struct {
 	Warnings    []Warning
 	State       State
 	Versions    MetadataVersions
+	Served      ServedVersions
 
 	InstalledManifest *release.Manifest
 	RunningSequence   int64
@@ -141,13 +142,14 @@ type trustContext struct {
 	targets     map[string]*metadata.TargetFiles
 	state       State
 	versions    MetadataVersions
+	served      ServedVersions
 	revocations release.RevocationList
 	sigsum      resolvedSigsum
 	holds       HoldsIndex
 }
 
 func (tc trustContext) withoutCandidates() Result {
-	return Result{Revocations: tc.revocations, State: tc.state, Versions: tc.versions}
+	return Result{Revocations: tc.revocations, State: tc.state, Versions: tc.versions, Served: tc.served}
 }
 
 func Verify(ctx context.Context, repo Repository, req Request) (Result, error) {
@@ -211,6 +213,7 @@ func refreshMetadata(ctx context.Context, repo Repository, vreq validatedRequest
 		tc.state = store.stateAfter(vreq.state)
 		return tc, classifyTUFError(trusted, rf.getLastRole(), refreshErr)
 	}
+	tc.served = served
 	if err := served.checkMetadataAgainst(vreq.recorded()); err != nil {
 		return tc, err
 	}
@@ -227,6 +230,7 @@ func (tc *trustContext) acceptRevocations(list release.RevocationList) {
 	tc.state.RevocationList = &kept
 	tc.revocations = list
 	tc.versions.Revocations = max(tc.versions.Revocations, list.Version)
+	tc.served.Revocations = list.Version
 }
 
 func verifyPlan(
@@ -1170,6 +1174,7 @@ func buildResult(
 		SigsumMode:  tc.sigsum.rootMode,
 		State:       state,
 		Versions:    tc.versions,
+		Served:      tc.served,
 	}
 	populateResultCandidates(&res, verified)
 	return res

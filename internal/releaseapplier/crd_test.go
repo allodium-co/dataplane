@@ -57,8 +57,8 @@ func loadStatusSchema(t *testing.T) *schemaNode {
 	if err := yaml.Unmarshal(chart, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if revision := doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"]; revision != "2" {
-		t.Errorf("schema-revision = %q, want 2", revision)
+	if revision := doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"]; revision != "3" {
+		t.Errorf("schema-revision = %q, want 3", revision)
 	}
 	version := doc.Spec.Versions[0]
 	if doc.Spec.Group+"/"+version.Name != releaseverifier.APIVersion || doc.Spec.Scope != "Namespaced" ||
@@ -110,7 +110,7 @@ func compareStruct(t *testing.T, path string, goType reflect.Type, schema *schem
 	for field := range goType.Fields() {
 		name, options, _ := strings.Cut(field.Tag.Get("json"), ",")
 		fields = append(fields, name)
-		if options != "omitempty" {
+		if options != "omitempty" && options != "omitzero" {
 			required = append(required, name)
 		}
 		compareSchema(t, path+"."+name, field.Type, schema.Properties[name])
@@ -156,9 +156,12 @@ func assertDigestsHavePatterns(t *testing.T, path string, schema *schemaNode) {
 		assertDigestsHavePatterns(t, path+"[]", schema.Items)
 	}
 	for name, property := range schema.Properties {
-		isDigest := name == "digest" || name == "configHash" || strings.HasSuffix(name, "Keys") || strings.HasSuffix(strings.ToLower(name), "rootfingerprint")
+		isDigest := name == "digest" || name == "configHash" || strings.HasSuffix(strings.ToLower(name), "rootfingerprint")
 		if isDigest && property.Pattern != "^sha256:[0-9a-f]{64}$" {
 			t.Errorf("%s.%s pattern = %q", path, name, property.Pattern)
+		}
+		if name == "keys" && property.Items.Pattern != "^sha256:[0-9a-f]{64}$" {
+			t.Errorf("%s.%s[] pattern = %q", path, name, property.Items.Pattern)
 		}
 		assertDigestsHavePatterns(t, path+"."+name, property)
 	}

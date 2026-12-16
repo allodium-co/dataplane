@@ -3,6 +3,7 @@ package symptom
 import (
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -348,7 +349,7 @@ func TestAnIdleInstallSaysWhatIsWrongWithTheFeedAndStaysIdle(t *testing.T) {
 		if !strings.Contains(status.Message, tc.message) {
 			t.Errorf("%s: message = %q, want %q in it", name, status.Message, tc.message)
 		}
-		if !slices.Equal(status.FeedRecords, applied.FeedRecords) || !slices.Equal(status.Floors, applied.Floors) {
+		if !reflect.DeepEqual(status.FeedRecords, applied.FeedRecords) || !slices.Equal(status.Floors, applied.Floors) {
 			t.Errorf("%s: records = %+v floors = %+v, want them kept", name, status.FeedRecords, status.Floors)
 		}
 	}
@@ -624,7 +625,10 @@ func TestAnAdoptionRemembersTheFeedLikeAnInstall(t *testing.T) {
 				t.Fatalf("feed records = %+v, want one", status.FeedRecords)
 			}
 			record := status.FeedRecords[0]
-			got := []int64{record.RootVersion, record.TimestampVersion, record.SnapshotVersion, record.TargetsVersion, record.RevocationsVersion}
+			if len(record.TimestampVersions) != 1 || len(record.SnapshotVersions) != 1 {
+				t.Fatalf("feed record = %+v, want one version for each online role", record)
+			}
+			got := []int64{record.RootVersion, record.TimestampVersions[0].Version, record.SnapshotVersions[0].Version, record.TargetsVersion, record.RevocationsVersion}
 			want := []int64{h.repo.rootVersion, h.repo.tsVersion, h.repo.snapVersion, h.repo.tgtVersion, h.repo.revocations.Version}
 			if record.RootFingerprint != root || !slices.Equal(got, want) {
 				t.Errorf("feed record = %+v, want versions %v under root %s", record, want, root)

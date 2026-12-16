@@ -78,15 +78,18 @@ type Floor struct {
 }
 
 type FeedRecord struct {
-	RootFingerprint       string `json:"rootFingerprint"`
-	ActiveRootFingerprint string `json:"activeRootFingerprint"`
-	RootVersion           int64  `json:"rootVersion"`
-	TimestampVersion      int64  `json:"timestampVersion"`
-	TimestampKeys         string `json:"timestampKeys,omitempty"`
-	SnapshotVersion       int64  `json:"snapshotVersion"`
-	SnapshotKeys          string `json:"snapshotKeys,omitempty"`
-	TargetsVersion        int64  `json:"targetsVersion"`
-	RevocationsVersion    int64  `json:"revocationsVersion"`
+	RootFingerprint       string        `json:"rootFingerprint"`
+	ActiveRootFingerprint string        `json:"activeRootFingerprint"`
+	RootVersion           int64         `json:"rootVersion"`
+	TimestampVersions     []RoleVersion `json:"timestampVersions,omitzero"`
+	SnapshotVersions      []RoleVersion `json:"snapshotVersions,omitzero"`
+	TargetsVersion        int64         `json:"targetsVersion"`
+	RevocationsVersion    int64         `json:"revocationsVersion"`
+}
+
+type RoleVersion struct {
+	Version int64    `json:"version"`
+	Keys    []string `json:"keys"`
 }
 
 type AppliedRelease struct {

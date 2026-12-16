@@ -52,6 +52,7 @@ type RootInitResult struct {
 	SHA256     string
 	Signatures int
 	Threshold  int
+	Warnings   []string
 }
 
 type RootRotateOptions struct {
@@ -277,7 +278,16 @@ func RotateRoot(opts RootRotateOptions) (RootInitResult, error) {
 	if err := refuseReturningKeysInRoot(opts.RepoDir, next); err != nil {
 		return RootInitResult{}, err
 	}
-	return signAndWriteRoot(opts.RepoDir, next, prev, opts.Signers)
+	warnings, err := droppedKeyWarnings(&prev.Signed, &next.Signed)
+	if err != nil {
+		return RootInitResult{}, err
+	}
+	res, err := signAndWriteRoot(opts.RepoDir, next, prev, opts.Signers)
+	if err != nil {
+		return RootInitResult{}, err
+	}
+	res.Warnings = warnings
+	return res, nil
 }
 
 func prepareRotatedRoot(prev *metadata.Metadata[metadata.RootType], opts RootRotateOptions) (*metadata.Metadata[metadata.RootType], error) {

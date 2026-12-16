@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/theupdateframework/go-tuf/v2/metadata"
 	"github.com/theupdateframework/go-tuf/v2/metadata/trustedmetadata"
 )
 
@@ -70,23 +71,29 @@ func (f *versionedFeed) revocationList(version int64, revoked ...release.Revocat
 	}
 }
 
-func keySetDigest(keys ...unitKey) release.Digest {
-	var ids []string
+func keyDigests(t *testing.T, keys ...unitKey) []release.Digest {
+	t.Helper()
+	var digests []release.Digest
 	for _, key := range keys {
-		ids = append(ids, key.keyID)
+		digest, err := PublicKeyDigest(key.tufKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digests = append(digests, digest)
 	}
-	slices.Sort(ids)
-	return release.DigestBytes([]byte(strings.Join(ids, "\n")))
+	slices.Sort(digests)
+	return digests
 }
 
-func (f *versionedFeed) served() MetadataVersions {
-	return MetadataVersions{
+func (f *versionedFeed) served() ServedVersions {
+	f.t.Helper()
+	return ServedVersions{
 		Root:          f.rootVersion,
 		RootDigest:    release.DigestBytes(f.files[fmt.Sprintf("metadata/%d.root.json", f.rootVersion)]),
 		Timestamp:     f.tsVersion,
-		TimestampKeys: keySetDigest(f.tsKey),
+		TimestampKeys: keyDigests(f.t, f.tsKey),
 		Snapshot:      f.snapVersion,
-		SnapshotKeys:  keySetDigest(f.snapKey),
+		SnapshotKeys:  keyDigests(f.t, f.snapKey),
 		Targets:       f.tgtVersion,
 		Revocations:   1,
 	}
@@ -114,20 +121,23 @@ func (a acceptedRoles) expected(f *versionedFeed, prev Result, list *release.Rev
 	}
 	if a.timestamp {
 		want.State.Timestamp = state.Timestamp
-		want.Versions.Timestamp = served.Timestamp
+		want.Versions.Timestamps = []RoleVersion{{served.Timestamp, served.TimestampKeys}}
 	}
 	if a.snapshot {
 		want.State.Snapshot = state.Snapshot
-		want.Versions.Snapshot = served.Snapshot
+		want.Versions.Snapshots = []RoleVersion{{served.Snapshot, served.SnapshotKeys}}
 	}
 	if a.targets {
 		want.State.Targets = state.Targets
 		want.Versions.Targets = served.Targets
+		want.Served = served
+		want.Served.Revocations = 0
 	}
 	if a.revocations {
 		want.State.RevocationList = list
 		want.Revocations = *list
 		want.Versions.Revocations = list.Version
+		want.Served.Revocations = list.Version
 	}
 	return want
 }
@@ -182,8 +192,8 @@ func TestRefusalKeepsWhatWasAcceptedBeforeIt(t *testing.T) {
 			t.Parallel()
 			f := newVersionedFeed(t)
 			prev := f.accept(f.req)
-			if want := f.served(); prev.Versions != want {
-				t.Fatalf("versions = %+v, want %+v", prev.Versions, want)
+			if want := f.served(); !reflect.DeepEqual(prev.Served, want) || !reflect.DeepEqual(prev.Versions, want.record()) {
+				t.Fatalf("served %+v and recorded %+v, want %+v", prev.Served, prev.Versions, want)
 			}
 			list := f.revocationList(2)
 			f.writeRevocations(list, f.rootKeys[:2])
@@ -199,7 +209,7 @@ func TestRefusalKeepsWhatWasAcceptedBeforeIt(t *testing.T) {
 				t.Fatalf("Verify = %v, want refusal %q", err, tc.reason)
 			}
 			if want := tc.accepted.expected(f, prev, &list); !reflect.DeepEqual(res, want) {
-				t.Errorf("result after %v:\nversions %+v\nwant     %+v\nstate equal: %v", err, res.Versions, want.Versions, reflect.DeepEqual(res.State, want.State))
+				t.Errorf("result after %v:\nversions %+v\nwant     %+v\nserved %+v\nwant   %+v\nstate equal: %v", err, res.Versions, want.Versions, res.Served, want.Served, reflect.DeepEqual(res.State, want.State))
 			}
 		})
 	}
@@ -256,32 +266,52 @@ func TestUnverifiableCachedRootLeavesTheStateAlone(t *testing.T) {
 
 func TestFloorRefusesLowerVersions(t *testing.T) {
 	t.Parallel()
-	otherKeys := release.DigestBytes([]byte("other keys"))
+	const other = release.Digest("sha256:other")
+	alsoUnder := func(recorded []RoleVersion, version int64, keys ...release.Digest) []RoleVersion {
+		return append(recorded, RoleVersion{version, keys})
+	}
 	cases := map[string]struct {
 		change func(floor *MetadataVersions)
 		reason Reason
 		detail string
 	}{
-		"equal":                            {func(*MetadataVersions) {}, "", ""},
-		"root":                             {func(v *MetadataVersions) { v.Root++ }, ReasonRollback, "root version 1 is below recorded version 2"},
-		"timestamp":                        {func(v *MetadataVersions) { v.Timestamp++ }, ReasonRollback, "timestamp version 3 is below recorded version 4"},
-		"snapshot":                         {func(v *MetadataVersions) { v.Snapshot++ }, ReasonRollback, "snapshot version 3 is below recorded version 4"},
-		"targets":                          {func(v *MetadataVersions) { v.Targets++ }, ReasonRollback, "targets version 3 is below recorded version 4"},
-		"revocations":                      {func(v *MetadataVersions) { v.Revocations++ }, ReasonInvalidRevocationList, "revocation list version 1 is below recorded version 2"},
-		"timestamp of other keys":          {func(v *MetadataVersions) { v.Timestamp, v.TimestampKeys = 99, otherKeys }, "", ""},
-		"snapshot of other keys":           {func(v *MetadataVersions) { v.Snapshot, v.SnapshotKeys = 99, otherKeys }, "", ""},
-		"timestamp beside a snapshot's":    {func(v *MetadataVersions) { v.Timestamp, v.SnapshotKeys = 99, otherKeys }, ReasonRollback, "timestamp"},
-		"snapshot beside a timestamp's":    {func(v *MetadataVersions) { v.Snapshot, v.TimestampKeys = 99, otherKeys }, ReasonRollback, "snapshot"},
-		"targets outlive every key change": {func(v *MetadataVersions) { v.Targets, v.TimestampKeys, v.SnapshotKeys = 99, otherKeys, otherKeys }, ReasonRollback, "targets"},
+		"equal":       {func(*MetadataVersions) {}, "", ""},
+		"root":        {func(v *MetadataVersions) { v.Root++ }, ReasonRollback, "root version 1 is below recorded version 2"},
+		"timestamp":   {func(v *MetadataVersions) { v.Timestamps[0].Version++ }, ReasonRollback, "timestamp version 3 is below recorded version 4"},
+		"snapshot":    {func(v *MetadataVersions) { v.Snapshots[0].Version++ }, ReasonRollback, "snapshot version 3 is below recorded version 4"},
+		"targets":     {func(v *MetadataVersions) { v.Targets++ }, ReasonRollback, "targets version 3 is below recorded version 4"},
+		"revocations": {func(v *MetadataVersions) { v.Revocations++ }, ReasonInvalidRevocationList, "revocation list version 1 is below recorded version 2"},
+		"timestamp under a dropped key": {func(v *MetadataVersions) {
+			v.Timestamps = alsoUnder(v.Timestamps, 99, other)
+		}, "", ""},
+		"snapshot under a dropped key": {func(v *MetadataVersions) {
+			v.Snapshots = alsoUnder(v.Snapshots, 99, other)
+		}, "", ""},
+		"timestamp under a kept and a dropped key": {func(v *MetadataVersions) {
+			v.Timestamps = alsoUnder(v.Timestamps, 99, other, v.Timestamps[0].Keys[0])
+		}, "", ""},
+		"snapshot under a kept and a dropped key": {func(v *MetadataVersions) {
+			v.Snapshots = alsoUnder(v.Snapshots, 99, other, v.Snapshots[0].Keys[0])
+		}, "", ""},
+		"the highest timestamp that counts is named": {func(v *MetadataVersions) {
+			kept := v.Timestamps[0].Keys[0]
+			v.Timestamps = []RoleVersion{{7, []release.Digest{kept}}, {5, []release.Digest{kept}}, {99, []release.Digest{other}}}
+		}, ReasonRollback, "timestamp version 3 is below recorded version 7"},
+		"the timestamp's keys do not count for the snapshot": {func(v *MetadataVersions) {
+			v.Snapshots = alsoUnder(v.Snapshots, 99, v.Timestamps[0].Keys...)
+		}, "", ""},
+		"targets outlive every key change": {func(v *MetadataVersions) {
+			v.Targets, v.Timestamps, v.Snapshots = 99, alsoUnder(nil, 1, other), alsoUnder(nil, 1, other)
+		}, ReasonRollback, "targets"},
 		"a withheld root hides nothing behind a key change": {func(v *MetadataVersions) {
-			v.Root, v.Timestamp, v.Snapshot, v.TimestampKeys, v.SnapshotKeys = 2, 99, 99, otherKeys, otherKeys
+			v.Root, v.Timestamps, v.Snapshots = 2, alsoUnder(nil, 99, other), alsoUnder(nil, 99, other)
 		}, ReasonRollback, "root version 1"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newVersionedFeed(t)
-			floor := f.served()
+			floor := f.served().record()
 			tc.change(&floor)
 			for field, req := range map[string]Request{"floor": {Floor: floor}, "carried": {Carried: []MetadataVersions{{}, floor, {}}}} {
 				req.PinnedRoot, req.Channel, req.Now = f.req.PinnedRoot, f.req.Channel, f.req.Now
@@ -305,15 +335,16 @@ func TestCarriedVersionsStayOutOfTheResult(t *testing.T) {
 	t.Parallel()
 	f := newVersionedFeed(t)
 	req := f.req
-	req.Carried = []MetadataVersions{{Targets: 1, Revocations: 1, Timestamp: 99, TimestampKeys: release.DigestBytes(nil)}}
-	if got := f.accept(req).Versions; got != f.served() {
-		t.Errorf("versions = %+v, want only the served %+v", got, f.served())
+	req.Carried = []MetadataVersions{{Targets: 1, Revocations: 1, Timestamps: []RoleVersion{{99, []release.Digest{"sha256:other"}}}}}
+	if got, want := f.accept(req).Versions, f.served().record(); !reflect.DeepEqual(got, want) {
+		t.Errorf("versions = %+v, want only the served %+v", got, want)
 	}
 	req.Carried[0].Targets = 50
 	want := f.served()
 	want.Revocations = 0
-	if got := f.refused(req, ReasonRollback, "targets version 3 is below recorded version 50").Versions; got != want {
-		t.Errorf("versions = %+v, want %+v", got, want)
+	got := f.refused(req, ReasonRollback, "targets version 3 is below recorded version 50")
+	if !reflect.DeepEqual(got.Versions, want.record()) || !reflect.DeepEqual(got.Served, want) {
+		t.Errorf("versions = %+v served = %+v, want %+v", got.Versions, got.Served, want)
 	}
 }
 
@@ -321,17 +352,21 @@ func TestVersionsNeverGoDown(t *testing.T) {
 	t.Parallel()
 	f := newVersionedFeed(t)
 	req := f.req
-	req.Floor = f.served()
+	req.Floor = f.served().record()
 	req.Floor.Root, req.Floor.Targets = 5, 1
-	if got := f.refused(req, ReasonRollback, "root").Versions; got != req.Floor {
+	if got := f.refused(req, ReasonRollback, "root").Versions; !reflect.DeepEqual(got, req.Floor) {
 		t.Errorf("a withheld root changed the floor to %+v", got)
 	}
-	req.Floor = f.served()
-	req.Floor.Timestamp, req.Floor.Targets, req.Floor.Revocations = 8, 1, 6
-	want := f.served()
-	want.Timestamp, want.Revocations = 8, 6
-	if got := f.refused(req, ReasonRollback, "timestamp").Versions; got != want {
-		t.Errorf("versions = %+v, want %+v", got, want)
+	req.Floor = f.served().record()
+	req.Floor.Timestamps[0].Version, req.Floor.Targets, req.Floor.Revocations = 8, 1, 6
+	want := f.served().record()
+	want.Timestamps[0].Version, want.Revocations = 8, 6
+	refused := f.refused(req, ReasonRollback, "timestamp")
+	if !reflect.DeepEqual(refused.Versions, want) {
+		t.Errorf("versions = %+v, want %+v", refused.Versions, want)
+	}
+	if refused.Served.Timestamp != f.tsVersion {
+		t.Errorf("served timestamp = %d, want what the feed showed, %d", refused.Served.Timestamp, f.tsVersion)
 	}
 }
 
@@ -349,93 +384,262 @@ func TestNewTimestampKeyStartsItsVersionsOver(t *testing.T) {
 	rotated := f.served()
 	want := before.Versions
 	want.Root, want.RootDigest = rotated.Root, rotated.RootDigest
-	want.Timestamp, want.TimestampKeys = 0, rotated.TimestampKeys
-	if failed.Versions != want {
-		t.Fatalf("versions = %+v, want the new root and no timestamp seen under its keys %+v", failed.Versions, want)
+	if !reflect.DeepEqual(failed.Versions, want) {
+		t.Fatalf("versions = %+v, want the new root and nothing recorded under its keys %+v", failed.Versions, want)
 	}
 
 	f.files["metadata/timestamp.json"] = withheld
 	req.Floor = failed.Versions
 	f.refused(req, ReasonInsufficientSignatures, "timestamp")
 	f.resign()
-	want = f.served()
-	if got := f.accept(req).Versions; got != want || got.Timestamp != 1 {
+	want = f.served().record()
+	want.Timestamps = append(want.Timestamps, before.Versions.Timestamps...)
+	if got := f.accept(req).Versions; !reflect.DeepEqual(got, want) || got.Timestamps[0].Version != 1 {
 		t.Errorf("versions = %+v, want %+v", got, want)
 	}
 }
 
-func TestRoleKeysDigestIgnoresOrderAndDuplicates(t *testing.T) {
+func TestOnlyADroppedSnapshotKeyForgetsTheCachedTimestamp(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		change func(f *versionedFeed)
+		kept   bool
+	}{
+		"same keys":          {func(*versionedFeed) {}, true},
+		"new timestamp key":  {func(f *versionedFeed) { f.tsKey = makeEd25519Key(f.t) }, true},
+		"new snapshot key":   {func(f *versionedFeed) { f.snapKey = makeEd25519Key(f.t) }, false},
+		"an unreadable root": {func(f *versionedFeed) { f.files["metadata/2.root.json"] = []byte("{") }, true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newVersionedFeed(t)
+			store, err := initMetadataStore(f.pinnedRoot, f.servedState(State{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.change(f)
+			if f.files["metadata/2.root.json"] == nil {
+				f.rotateRoot()
+			}
+			if err := store.Persist(context.Background(), metadata.ROOT, f.files["metadata/2.root.json"]); err != nil {
+				t.Fatal(err)
+			}
+			if kept := store.get(metadata.TIMESTAMP) != nil; kept != tc.kept || store.get(metadata.SNAPSHOT) == nil {
+				t.Errorf("timestamp kept = %t, want %t beside the snapshot", kept, tc.kept)
+			}
+		})
+	}
+}
+
+func TestTrustedKeysAreTheRolesKeyMaterial(t *testing.T) {
 	t.Parallel()
 	f := newVersionedFeed(t)
 	trusted, err := trustedmetadata.New(f.pinnedRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := keySetDigest(f.targetKeys...)
-	role := trusted.Root.Signed.Roles["targets"]
-	role.KeyIDs = append([]string{role.KeyIDs[2]}, role.KeyIDs...)
-	if got := roleKeysDigest(trusted.Root, "targets"); got != want {
-		t.Errorf("digest = %s, want %s", got, want)
+	root := trusted.Root
+	want := keyDigests(t, f.targetKeys...)
+	list := func(id string, key *metadata.Key) func() {
+		return func() {
+			root.Signed.Keys[id] = key
+			root.Signed.Roles[metadata.TARGETS].KeyIDs = append(root.Signed.Roles[metadata.TARGETS].KeyIDs, id)
+		}
 	}
-	if got := observedVersions(*trusted, nil); got != (MetadataVersions{}) {
+	original := f.targetKeys[0].tufKey
+	for _, step := range []struct {
+		name   string
+		change func()
+	}{
+		{"as published", func() {}},
+		{"in another order", func() { slices.Reverse(root.Signed.Roles[metadata.TARGETS].KeyIDs) }},
+		{"with one listed twice", list(f.targetKeys[1].keyID, f.targetKeys[1].tufKey)},
+		{"with one under another key ID", list("alias", &metadata.Key{Type: metadata.KeyTypeECDSA_SHA2_P256_COMPAT, Scheme: original.Scheme, Value: original.Value})},
+		{"with one that cannot be parsed", list("unparsable", &metadata.Key{Type: original.Type, Scheme: original.Scheme, Value: metadata.KeyVal{PublicKey: "not a PEM"}})},
+		{"with one that has no entry", list("missing", nil)},
+	} {
+		step.change()
+		if got := trustedKeys(root, metadata.TARGETS); !slices.Equal(got, want) {
+			t.Errorf("keys %s = %v, want %v", step.name, got, want)
+		}
+	}
+	if got := observedVersions(*trusted, nil); !reflect.DeepEqual(got, ServedVersions{}) {
 		t.Errorf("versions without a stored root = %+v", got)
+	}
+}
+
+func TestPublicKeyDigestNamesWhyAKeyHasNone(t *testing.T) {
+	t.Parallel()
+	for want, key := range map[string]*metadata.Key{
+		"listed for the role but missing from the root's keys": nil,
+		"parse public key: ": {Type: metadata.KeyTypeEd25519, Scheme: metadata.KeySchemeEd25519, Value: metadata.KeyVal{PublicKey: "00"}},
+	} {
+		if digest, err := PublicKeyDigest(key); err == nil || !strings.HasPrefix(err.Error(), want) || digest != "" {
+			t.Errorf("PublicKeyDigest = %q, %v, want %q", digest, err, want)
+		}
+	}
+}
+
+func under(version int64, keys ...release.Digest) RoleVersion {
+	return RoleVersion{Version: version, Keys: keys}
+}
+
+func TestMergeRoleVersions(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		a, b, want []RoleVersion
+	}{
+		"nothing":                       {nil, []RoleVersion{}, nil},
+		"the same entry":                {[]RoleVersion{under(5, "a")}, []RoleVersion{under(5, "a")}, []RoleVersion{under(5, "a")}},
+		"a higher version":              {[]RoleVersion{under(5, "a")}, []RoleVersion{under(6, "a")}, []RoleVersion{under(6, "a")}},
+		"an added key, same version":    {[]RoleVersion{under(5, "a")}, []RoleVersion{under(5, "a", "b")}, []RoleVersion{under(5, "a")}},
+		"an added key, higher version":  {[]RoleVersion{under(5, "a")}, []RoleVersion{under(9, "a", "b")}, []RoleVersion{under(5, "a"), under(9, "a", "b")}},
+		"a dropped key, higher version": {[]RoleVersion{under(5, "a", "b")}, []RoleVersion{under(9, "a")}, []RoleVersion{under(9, "a")}},
+		"a replaced key":                {[]RoleVersion{under(5, "a")}, []RoleVersion{under(1, "b")}, []RoleVersion{under(1, "b"), under(5, "a")}},
+		"overlapping keys":              {[]RoleVersion{under(5, "a", "b")}, []RoleVersion{under(5, "a", "c")}, []RoleVersion{under(5, "a", "b"), under(5, "a", "c")}},
+		"one entry that covers several": {[]RoleVersion{under(5, "a", "b"), under(6, "a", "c")}, []RoleVersion{under(6, "a")}, []RoleVersion{under(6, "a")}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got := mergeRoleVersions(tc.a, tc.b)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("merge = %v, want %v", got, tc.want)
+			}
+			if reversed := mergeRoleVersions(tc.b, tc.a); !reflect.DeepEqual(reversed, got) {
+				t.Errorf("merged the other way = %v, want %v", reversed, got)
+			}
+			for _, again := range [][]RoleVersion{tc.a, tc.b, got} {
+				if repeated := mergeRoleVersions(got, again); !reflect.DeepEqual(repeated, got) {
+					t.Errorf("merging %v again = %v, want %v", again, repeated, got)
+				}
+			}
+		})
+	}
+}
+
+func TestMergingTheSameKeysInAnotherOrderForgetsNothing(t *testing.T) {
+	t.Parallel()
+	got := mergeRoleVersions([]RoleVersion{under(5, "a", "b")}, []RoleVersion{under(5, "b", "a"), under(4, "b", "a")})
+	if want := []RoleVersion{under(5, "a", "b")}; !reflect.DeepEqual(got, want) {
+		t.Errorf("merge = %v, want %v", got, want)
 	}
 }
 
 func TestMergeVersions(t *testing.T) {
 	t.Parallel()
-	base := MetadataVersions{
-		Root: 2, RootDigest: "r2", Timestamp: 5, TimestampKeys: "ta", Snapshot: 5, SnapshotKeys: "sa", Targets: 5, Revocations: 5,
+	base := func() MetadataVersions {
+		return MetadataVersions{
+			Root: 2, RootDigest: "r2", Timestamps: []RoleVersion{under(5, "ta")}, Snapshots: []RoleVersion{under(5, "sa")}, Targets: 5, Revocations: 5,
+		}
 	}
 	cases := map[string]struct {
 		other, want func(v *MetadataVersions)
 	}{
-		"itself":            {func(*MetadataVersions) {}, func(*MetadataVersions) {}},
-		"nothing":           {func(v *MetadataVersions) { *v = MetadataVersions{} }, func(*MetadataVersions) {}},
-		"higher everywhere": {func(v *MetadataVersions) { v.Timestamp, v.Snapshot, v.Targets, v.Revocations = 6, 7, 8, 9 }, func(v *MetadataVersions) { v.Timestamp, v.Snapshot, v.Targets, v.Revocations = 6, 7, 8, 9 }},
-		"lower everywhere":  {func(v *MetadataVersions) { v.Timestamp, v.Snapshot, v.Targets, v.Revocations = 1, 1, 1, 1 }, func(*MetadataVersions) {}},
+		"itself":  {func(*MetadataVersions) {}, func(*MetadataVersions) {}},
+		"nothing": {func(v *MetadataVersions) { *v = MetadataVersions{} }, func(*MetadataVersions) {}},
+		"higher everywhere": {
+			func(v *MetadataVersions) {
+				v.Timestamps[0].Version, v.Snapshots[0].Version, v.Targets, v.Revocations = 6, 7, 8, 9
+			},
+			func(v *MetadataVersions) {
+				v.Timestamps[0].Version, v.Snapshots[0].Version, v.Targets, v.Revocations = 6, 7, 8, 9
+			},
+		},
+		"lower everywhere": {
+			func(v *MetadataVersions) {
+				v.Timestamps[0].Version, v.Snapshots[0].Version, v.Targets, v.Revocations = 1, 1, 1, 1
+			},
+			func(*MetadataVersions) {},
+		},
 		"keys of a newer root": {
 			func(v *MetadataVersions) {
-				v.Root, v.RootDigest, v.Timestamp, v.TimestampKeys, v.Targets = 3, "r3", 1, "tb", 1
+				v.Root, v.RootDigest, v.Timestamps, v.Targets = 3, "r3", []RoleVersion{under(1, "tb")}, 1
 			},
-			func(v *MetadataVersions) { v.Root, v.RootDigest, v.Timestamp, v.TimestampKeys = 3, "r3", 1, "tb" },
+			func(v *MetadataVersions) {
+				v.Root, v.RootDigest, v.Timestamps = 3, "r3", []RoleVersion{under(1, "tb"), under(5, "ta")}
+			},
 		},
-		"keys of an older root": {func(v *MetadataVersions) { v.Root, v.RootDigest, v.Snapshot, v.SnapshotKeys = 1, "r1", 9, "sb" }, func(*MetadataVersions) {}},
-		"a tie":                 {func(v *MetadataVersions) { v.RootDigest, v.Snapshot, v.SnapshotKeys = "other", 9, "sb" }, func(*MetadataVersions) {}},
-		"a newer root with the same keys that saw no timestamp yet": {
-			func(v *MetadataVersions) { v.Root, v.RootDigest, v.Timestamp = 3, "r3", 0 },
+		"keys of an older root": {
+			func(v *MetadataVersions) {
+				v.Root, v.RootDigest, v.Snapshots = 1, "r1", []RoleVersion{under(9, "sb")}
+			},
+			func(v *MetadataVersions) { v.Snapshots = []RoleVersion{under(5, "sa"), under(9, "sb")} },
+		},
+		"a newer root that saw no timestamp yet": {
+			func(v *MetadataVersions) { v.Root, v.RootDigest, v.Timestamps = 3, "r3", nil },
 			func(v *MetadataVersions) { v.Root, v.RootDigest = 3, "r3" },
 		},
-		"a newer root with new keys that saw no timestamp yet": {
-			func(v *MetadataVersions) { v.Root, v.RootDigest, v.Timestamp, v.TimestampKeys = 3, "r3", 0, "tb" },
-			func(v *MetadataVersions) { v.Root, v.RootDigest, v.Timestamp, v.TimestampKeys = 3, "r3", 0, "tb" },
-		},
-		"the same root that saw no timestamp yet": {func(v *MetadataVersions) { v.Timestamp, v.Snapshot = 0, 0 }, func(*MetadataVersions) {}},
+		"the same root that saw no timestamp yet": {func(v *MetadataVersions) { v.Timestamps, v.Snapshots = nil, nil }, func(*MetadataVersions) {}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			other, want := base, base
+			other, want := base(), base()
 			tc.other(&other)
 			tc.want(&want)
-			if got := base.Merge(other); got != want {
+			got := base().Merge(other)
+			if !reflect.DeepEqual(got, want) {
 				t.Errorf("Merge = %+v, want %+v", got, want)
 			}
-			if err := base.Merge(other).CheckNotBelow(base); err != nil {
-				t.Errorf("the merge is below its receiver: %v", err)
+			if reversed := other.Merge(base()); !reflect.DeepEqual(reversed, got) {
+				t.Errorf("merged the other way = %+v, want %+v", reversed, got)
+			}
+			if repeated := got.Merge(other); !reflect.DeepEqual(repeated, got) {
+				t.Errorf("merged again = %+v, want %+v", repeated, got)
 			}
 		})
+	}
+	tied := base()
+	tied.RootDigest = "other"
+	if got := base().Merge(tied); got.RootDigest != "r2" {
+		t.Errorf("root digest on a tie = %s, want the receiver's", got.RootDigest)
+	}
+}
+
+func TestAServedFeedAdvancesTheRecord(t *testing.T) {
+	t.Parallel()
+	recorded := MetadataVersions{Root: 2, RootDigest: "r2", Timestamps: []RoleVersion{under(100, "a")}, Snapshots: []RoleVersion{under(100, "s")}, Targets: 5, Revocations: 5}
+	withLeakedKey := recorded.advancedBy(ServedVersions{
+		Root: 3, RootDigest: "r3", Timestamp: 1_000_000_000, TimestampKeys: []release.Digest{"a", "b"}, Snapshot: 101, SnapshotKeys: []release.Digest{"s"}, Targets: 5,
+	})
+	want := MetadataVersions{
+		Root: 3, RootDigest: "r3", Targets: 5, Revocations: 5,
+		Timestamps: []RoleVersion{under(100, "a"), under(1_000_000_000, "a", "b")},
+		Snapshots:  []RoleVersion{under(101, "s")},
+	}
+	if !reflect.DeepEqual(withLeakedKey, want) {
+		t.Fatalf("record = %+v, want %+v", withLeakedKey, want)
+	}
+
+	recovered := ServedVersions{Root: 4, TimestampKeys: []release.Digest{"a", "c"}, Snapshot: 101, SnapshotKeys: []release.Digest{"s"}, Targets: 5}
+	for version, refused := range map[int64]bool{99: true, 100: false, 101: false} {
+		recovered.Timestamp = version
+		if err := recovered.checkMetadata(withLeakedKey); (err != nil) != refused {
+			t.Errorf("timestamp %d without the leaked key: %v, want refused %t", version, err, refused)
+		}
+	}
+
+	nothingAccepted := recorded.advancedBy(ServedVersions{Root: 3, RootDigest: "r3", TimestampKeys: []release.Digest{"b"}, SnapshotKeys: []release.Digest{"s"}})
+	want = recorded
+	want.Root, want.RootDigest = 3, "r3"
+	if !reflect.DeepEqual(nothingAccepted, want) {
+		t.Errorf("record = %+v, want only the root raised %+v", nothingAccepted, want)
+	}
+	if got := recorded.advancedBy(ServedVersions{Root: 1, Timestamp: 200, TimestampKeys: []release.Digest{"a"}, Targets: 9}); !reflect.DeepEqual(got, recorded) {
+		t.Errorf("record = %+v, want a withheld root to change nothing", got)
 	}
 }
 
 func TestCheckNotBelowCoversTheRevocationList(t *testing.T) {
 	t.Parallel()
 	var refusal *RefusalError
-	err := MetadataVersions{Root: 1, Revocations: 1}.CheckNotBelow(MetadataVersions{Root: 1, Revocations: 2})
+	err := ServedVersions{Root: 1, Revocations: 1}.CheckNotBelow(MetadataVersions{Root: 1, Revocations: 2})
 	if !errors.As(err, &refusal) || refusal.Reason != ReasonRollback || !strings.Contains(refusal.Detail, "revocation list version 1") {
 		t.Errorf("CheckNotBelow = %v", err)
 	}
-	if err := (MetadataVersions{Root: 1}).CheckNotBelow(MetadataVersions{Root: 2}); err == nil {
+	if err := (ServedVersions{Root: 1}).CheckNotBelow(MetadataVersions{Root: 2}); err == nil {
 		t.Error("a lower root was accepted")
 	}
 }

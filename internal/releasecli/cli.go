@@ -291,8 +291,15 @@ func runRootRotate(args []string, deps CLIDeps) int {
 	if err != nil {
 		return failCommand(deps.Stderr, err)
 	}
+	printWarnings(deps.Stderr, res.Warnings)
 	_, _ = fmt.Fprintf(deps.Stdout, "Rotated root to %s (v%d)\nSHA-256: %s\nSignatures: %d/%d\n", res.Path, res.Version, res.SHA256, res.Signatures, res.Threshold)
 	return exitOK
+}
+
+func printWarnings(w io.Writer, warnings []string) {
+	for _, warning := range warnings {
+		_, _ = fmt.Fprintf(w, "warning: %s\n", warning)
+	}
 }
 
 func buildRootRotateOptions(
@@ -419,6 +426,7 @@ func revokeRoleKey(deps CLIDeps, repoDir, role, keyID string, expiresDays int, s
 	if err != nil {
 		return failCommand(deps.Stderr, err)
 	}
+	printWarnings(deps.Stderr, res.Warnings)
 	_, _ = fmt.Fprintf(deps.Stdout, "Revoked key %s from %s in %s (v%d)\nSHA-256: %s\nSignatures: %d/%d\n", keyID, role, res.Path, res.Version, res.SHA256, res.Signatures, res.Threshold)
 	return exitOK
 }
