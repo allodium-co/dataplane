@@ -23,6 +23,7 @@ import (
 const (
 	DefaultInterval      = 30 * time.Second
 	DefaultReleaseMaxAge = 30 * time.Minute
+	DefaultWatchPeriod   = 5 * time.Minute
 
 	defaultStepPollInterval  = 2 * time.Second
 	defaultLockRenewInterval = 20 * time.Second
@@ -44,6 +45,7 @@ type Config struct {
 	Holder                string
 	Interval              time.Duration
 	ReleaseMaxAge         time.Duration
+	WatchPeriod           time.Duration
 	StepPollInterval      time.Duration
 	LockRenewInterval     time.Duration
 	AllowUnenforcedSigsum bool
@@ -79,11 +81,14 @@ type Applier struct {
 	pinned             string
 	platformNamespaces []string
 	ready              atomic.Bool
+	metrics            *metrics
 
 	trusted          releasetrust.State
 	rendered         renderedRelease
 	driftAttemptedAt time.Time
 	resetAnnounced   bool
+	lastReported     *reportedOutcome
+	unblockedStep    string
 }
 
 func NewApplier(cfg Config, deps Dependencies) (*Applier, error) {
@@ -102,6 +107,7 @@ func NewApplier(cfg Config, deps Dependencies) (*Applier, error) {
 		deps:               deps,
 		pinned:             string(release.DigestBytes(cfg.PinnedRoot)),
 		platformNamespaces: platformNamespaces(cfg.Render.NamespaceMap),
+		metrics:            newMetrics(),
 	}, nil
 }
 
@@ -120,6 +126,7 @@ func withDefaults(cfg Config) Config {
 	cfg.InstallConfigName = cmp.Or(strings.TrimSpace(cfg.InstallConfigName), installconfig.ConfigMapName)
 	cfg.Interval = cmp.Or(cfg.Interval, DefaultInterval)
 	cfg.ReleaseMaxAge = cmp.Or(cfg.ReleaseMaxAge, DefaultReleaseMaxAge)
+	cfg.WatchPeriod = cmp.Or(cfg.WatchPeriod, DefaultWatchPeriod)
 	cfg.StepPollInterval = cmp.Or(cfg.StepPollInterval, defaultStepPollInterval)
 	cfg.LockRenewInterval = cmp.Or(cfg.LockRenewInterval, defaultLockRenewInterval)
 	if cfg.Now == nil {
@@ -135,8 +142,8 @@ func validateIdentity(cfg Config) error {
 	if cfg.Holder == "" {
 		return errors.New("lock holder identity is required")
 	}
-	if min(cfg.Interval, cfg.ReleaseMaxAge, cfg.StepPollInterval, cfg.LockRenewInterval) <= 0 {
-		return errors.New("intervals and the release max age must be positive")
+	if min(cfg.Interval, cfg.ReleaseMaxAge, cfg.WatchPeriod, cfg.StepPollInterval, cfg.LockRenewInterval) <= 0 {
+		return errors.New("intervals, the release max age and the watch period must be positive")
 	}
 	if cfg.LockRenewInterval >= lockTTL {
 		return fmt.Errorf("lock renew interval must be below %s", lockTTL)
@@ -217,7 +224,7 @@ func (a *Applier) clearOwnLock(ctx context.Context) error {
 func (a *Applier) Tick(ctx context.Context) (PlatformState, error) {
 	s, locked, err := a.openSession(ctx)
 	if errors.Is(err, ErrStateUndecodable) {
-		return a.blockUndecodableState(ctx, err)
+		return a.blockUndecodableState(ctx, s.state.Status, err)
 	}
 	if err != nil {
 		return PlatformState{}, err
@@ -231,19 +238,23 @@ func (a *Applier) Tick(ctx context.Context) (PlatformState, error) {
 	return s.state, err
 }
 
-func (a *Applier) blockUndecodableState(ctx context.Context, cause error) (PlatformState, error) {
+func (a *Applier) blockUndecodableState(ctx context.Context, decodable PlatformStatus, cause error) (PlatformState, error) {
 	status := PlatformStatus{
 		Phase:   PhaseBlocked,
 		Reason:  ReasonTrustRecordUnreadable,
 		Message: truncateMessage(fmt.Sprintf("the PlatformState cannot show what was accepted and applied before: %v. Nothing is applied until it is restored", cause)),
+		Target:  decodable.Target,
 	}
 	if err := a.deps.State.ReportPhase(ctx, status.Phase, status.Reason, status.Message); err != nil {
 		return PlatformState{}, errors.Join(cause, err)
 	}
+	a.metrics.observePhase(status.Phase)
+	a.reportSettled(ctx, a.reportedBefore(decodable), status)
 	return PlatformState{Status: status}, nil
 }
 
 func (s *session) reconcileAndSettle(ctx context.Context) error {
+	before := s.reportedBefore(s.state.Status)
 	result, err := s.reconcile(ctx)
 	if err != nil {
 		return err
@@ -253,7 +264,11 @@ func (s *session) reconcileAndSettle(ctx context.Context) error {
 	status.Reason = result.reason
 	status.Message = s.statusMessage(result.message, result.hint)
 	status.Target = result.target
-	return s.persistIfChanged(ctx)
+	if err := s.persistIfChanged(ctx); err != nil {
+		return err
+	}
+	s.reportSettled(ctx, before, s.state.Status)
+	return nil
 }
 
 func (s *session) reconcile(ctx context.Context) (outcome, error) {
@@ -447,6 +462,10 @@ func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
 func (s *session) begin(ctx context.Context, w work, plan plannedRelease) error {
 	status := &s.state.Status
 	if !w.resume {
+		running, err := s.runningCompute(ctx)
+		if err != nil {
+			return err
+		}
 		status.Operation = &Operation{
 			ID:              rand.Text(),
 			Trigger:         w.trigger,
@@ -457,6 +476,7 @@ func (s *session) begin(ctx context.Context, w work, plan plannedRelease) error 
 			RootFingerprint: s.pinned,
 			ConfigHash:      s.facts.Hash,
 			StartedAt:       formatTime(s.cfg.Now()),
+			RunningCompute:  running,
 		}
 		status.Failure = nil
 	}
@@ -510,5 +530,9 @@ func (s *session) complete(ctx context.Context, plan plannedRelease) error {
 	status.Target = &Target{Version: op.Version, Digest: op.Digest}
 	s.rendered = renderedRelease{digest: op.Digest, configHash: op.ConfigHash, objects: plan.objects}
 	s.driftAttemptedAt = time.Time{}
-	return s.persist(ctx)
+	if err := s.persist(ctx); err != nil {
+		return err
+	}
+	s.reportApplied(ctx, *op)
+	return nil
 }

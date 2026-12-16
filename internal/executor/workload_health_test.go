@@ -11,6 +11,7 @@ import (
 
 	"github.com/allodium-co/contract/clusterspec"
 	"github.com/allodium-co/dataplane/internal/domain"
+	"github.com/allodium-co/dataplane/internal/podhealth"
 )
 
 // plantedText stands for anything a container wrote into its own status. It
@@ -351,48 +352,20 @@ func TestWarehousePhase_ReadyIgnoresPastCrashes(t *testing.T) {
 	}
 }
 
-// TestShortRun pins which last runs count towards a crash loop: one shorter
-// than the window, and one that never started, whether its start reads as
-// the epoch or was not recorded at all.
-func TestShortRun(t *testing.T) {
-	run := func(start time.Time, ran time.Duration) *containerTerminated {
-		return &containerTerminated{StartedAt: start, FinishedAt: start.Add(ran)}
-	}
-	tests := []struct {
-		name string
-		t    *containerTerminated
-		want bool
-	}{
-		{"no termination recorded", nil, false},
-		{"never started, epoch start", run(neverStarted, 0), true},
-		{"never started, no start", &containerTerminated{FinishedAt: testNow}, true},
-		{"just under the window", run(testNow, crashLoopWindow-time.Second), true},
-		{"the whole window", run(testNow, crashLoopWindow), false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			if got := shortRun(tc.t); got != tc.want {
-				t.Errorf("shortRun = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 // TestContainerLabel pins when a crash-loop message names the container: not
 // for the role's main container alone in its pod, and otherwise always.
 func TestContainerLabel(t *testing.T) {
 	role := workloadRole{subject: "the engine", mainContainer: "main"}
-	pod := func(names ...string) workloadPod {
-		var p workloadPod
+	pod := func(names ...string) podhealth.Pod {
+		var p podhealth.Pod
 		for _, n := range names {
-			p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, workloadContainerStatus{Name: n})
+			p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, podhealth.ContainerStatus{Name: n})
 		}
 		return p
 	}
 	tests := []struct {
 		name      string
-		p         workloadPod
+		p         podhealth.Pod
 		container string
 		want      string
 	}{
@@ -415,12 +388,12 @@ func TestContainerLabel(t *testing.T) {
 // loop.
 func TestCrashLoopMessage_ExitWithoutReason(t *testing.T) {
 	role := workloadRole{subject: "the engine", mainContainer: "main"}
-	c := workloadContainerStatus{Name: "main", RestartCount: 5}
-	c.LastState.Terminated = &containerTerminated{ExitCode: 2, StartedAt: testNow.Add(-time.Minute), FinishedAt: testNow.Add(-50 * time.Second)}
-	var p workloadPod
-	p.Status.ContainerStatuses = []workloadContainerStatus{c}
+	c := podhealth.ContainerStatus{Name: "main", RestartCount: 5}
+	c.LastState.Terminated = &podhealth.Terminated{ExitCode: 2, StartedAt: testNow.Add(-time.Minute), FinishedAt: testNow.Add(-50 * time.Second)}
+	var p podhealth.Pod
+	p.Status.ContainerStatuses = []podhealth.ContainerStatus{c}
 
-	if got, ok := crashLoopMessage(role, []workloadPod{p}, testNow); !ok || got != "the engine keeps crashing: restarted 5 times, last exit code 2" {
+	if got, ok := crashLoopMessage(role, []podhealth.Pod{p}, testNow); !ok || got != "the engine keeps crashing: restarted 5 times, last exit code 2" {
 		t.Errorf("got (%q, %v), want the exit code alone", got, ok)
 	}
 	if got, ok := crashLoopMessage(role, nil, testNow); ok || got != "" {

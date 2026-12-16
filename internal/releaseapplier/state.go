@@ -103,18 +103,21 @@ type AppliedRelease struct {
 }
 
 type Operation struct {
-	ID              string  `json:"id"`
-	Trigger         Trigger `json:"trigger"`
-	Version         string  `json:"version"`
-	Sequence        int64   `json:"sequence"`
-	Digest          string  `json:"digest"`
-	Channel         string  `json:"channel"`
-	RootFingerprint string  `json:"rootFingerprint"`
-	ConfigHash      string  `json:"configHash"`
-	StartedAt       string  `json:"startedAt"`
-	StepIndex       int     `json:"stepIndex"`
-	StepName        string  `json:"stepName,omitempty"`
-	StepStartedAt   string  `json:"stepStartedAt,omitempty"`
+	ID                string   `json:"id"`
+	Trigger           Trigger  `json:"trigger"`
+	Version           string   `json:"version"`
+	Sequence          int64    `json:"sequence"`
+	Digest            string   `json:"digest"`
+	Channel           string   `json:"channel"`
+	RootFingerprint   string   `json:"rootFingerprint"`
+	ConfigHash        string   `json:"configHash"`
+	StartedAt         string   `json:"startedAt"`
+	StepIndex         int      `json:"stepIndex"`
+	StepName          string   `json:"stepName,omitempty"`
+	StepStartedAt     string   `json:"stepStartedAt,omitempty"`
+	BlockedReason     string   `json:"blockedReason,omitempty"`
+	RunningCompute    []string `json:"runningCompute,omitempty"`
+	AgentReconciledAt string   `json:"agentReconciledAt,omitempty"`
 }
 
 type Failure struct {

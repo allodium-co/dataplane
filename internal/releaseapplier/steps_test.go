@@ -29,26 +29,25 @@ func TestRolloutProgress(t *testing.T) {
 		live    map[string]any
 		done    bool
 		waiting string
-		failed  bool
+		stalled string
 	}{
-		{"rolled out", live(two, rolledOut(3, 2)), true, "", false},
-		{"default replicas", live(map[string]any{}, rolledOut(3, 1)), true, "", false},
-		{"scaled to zero", live(map[string]any{"replicas": float64(0)}, nil), true, "", false},
-		{"change not observed", live(two, rolledOut(2, 2)), false, "unobserved", false},
-		{"old deadline of an unobserved change", live(two, with(rolledOut(2, 2), "conditions", deadline)), false, "unobserved", false},
-		{"deadline exceeded", live(two, with(rolledOut(3, 2), "conditions", deadline)), false, "", true},
-		{"old replicas left", live(two, with(rolledOut(3, 2), "replicas", float64(3))), false, "previous revision", false},
-		{"not updated", live(two, rolledOut(3, 1)), false, "1 of 2", false},
-		{"not ready", live(two, with(rolledOut(3, 2), "readyReplicas", float64(0))), false, "0 of 2", false},
-		{"not available", live(two, with(rolledOut(3, 2), "availableReplicas", float64(1))), false, "1 of 2", false},
+		{"rolled out", live(two, rolledOut(3, 2)), true, "", ""},
+		{"default replicas", live(map[string]any{}, rolledOut(3, 1)), true, "", ""},
+		{"scaled to zero", live(map[string]any{"replicas": float64(0)}, nil), true, "", ""},
+		{"change not observed", live(two, rolledOut(2, 2)), false, "unobserved", ""},
+		{"old deadline of an unobserved change", live(two, with(rolledOut(2, 2), "conditions", deadline)), false, "unobserved", ""},
+		{"deadline exceeded", live(two, with(rolledOut(3, 1), "conditions", deadline)), false, "1 of 2", "ProgressDeadlineExceeded: stuck"},
+		{"old replicas left", live(two, with(rolledOut(3, 2), "replicas", float64(3))), false, "previous revision", ""},
+		{"not updated", live(two, rolledOut(3, 1)), false, "1 of 2", ""},
+		{"not ready", live(two, with(rolledOut(3, 2), "readyReplicas", float64(0))), false, "0 of 2", ""},
+		{"not available", live(two, with(rolledOut(3, 2), "availableReplicas", float64(1))), false, "1 of 2", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			progress, err := rolloutProgress(key, tc.live)
-			var failure *stepError
-			if errors.As(err, &failure) != tc.failed || progress.done != tc.done || !strings.Contains(progress.waiting, tc.waiting) {
-				t.Errorf("progress = %+v, %v", progress, err)
+			progress := rolloutProgress(key, tc.live)
+			if progress.done != tc.done || !strings.Contains(progress.waiting, tc.waiting) || !strings.Contains(progress.stalled, tc.stalled) || (progress.stalled == "") != (tc.stalled == "") {
+				t.Errorf("progress = %+v", progress)
 			}
 		})
 	}

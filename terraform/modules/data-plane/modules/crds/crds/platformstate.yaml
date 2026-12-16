@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "3"
+    lakehouse.allodium.dev/schema-revision: "4"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -318,7 +318,18 @@ spec:
                     stepStartedAt:
                       type: string
                       format: date-time
-                      description: Time the current step started.
+                      description: Time the current step started. It starts over while the step is blocked.
+                    blockedReason:
+                      type: string
+                      description: Why the cluster did not let the current step run when it was last seen blocked. Empty once a pod of the step was seen that is not blocked.
+                    runningCompute:
+                      type: array
+                      description: IDs of the warehouses and Spark clusters that ran before the operation. One of these in error after the last step fails the release.
+                      items:
+                        type: string
+                    agentReconciledAt:
+                      type: string
+                      description: lastReconcileTime of the ClusterSpec when the watch period began. The agent must report another one before the release counts as applied.
                 failure:
                   type: object
                   required: [version, digest, configHash, step, reason, failedAt]

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/allodium-co/dataplane/internal/k8sclient"
+	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
 const (
@@ -39,6 +40,10 @@ var (
 	claimType         = resourceType{apiVersion: "v1", kind: "PersistentVolumeClaim"}
 	budgetType        = resourceType{apiVersion: "policy/v1", kind: "PodDisruptionBudget"}
 	networkPolicyType = resourceType{apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy"}
+	podType           = resourceType{apiVersion: "v1", kind: "Pod"}
+	replicaSetType    = resourceType{apiVersion: "apps/v1", kind: "ReplicaSet"}
+	eventType         = resourceType{apiVersion: "v1", kind: "Event"}
+	clusterSpecType   = resourceType{apiVersion: releaseverifier.APIVersion, kind: "ClusterSpec"}
 
 	writablePlurals = map[resourceType]string{
 		deploymentType:    "deployments",
@@ -50,6 +55,13 @@ var (
 		claimType:         "persistentvolumeclaims",
 		budgetType:        "poddisruptionbudgets",
 		networkPolicyType: "networkpolicies",
+	}
+
+	onlyListedPlurals = map[resourceType]string{
+		podType:         "pods",
+		replicaSetType:  "replicasets",
+		eventType:       "events",
+		clusterSpecType: "clusterspecs",
 	}
 )
 
@@ -79,6 +91,7 @@ type Cluster interface {
 	GetObject(ctx context.Context, apiVersion, kind, namespace, name string) (map[string]any, bool, error)
 	List(ctx context.Context, resource resourceType, namespace string) ([]map[string]any, error)
 	ListPods(ctx context.Context, namespace string) ([]map[string]any, error)
+	ListEvents(ctx context.Context, namespace, involvedUID, reason string) ([]map[string]any, error)
 	Probe(ctx context.Context, key objectKey, object map[string]any) (map[string]any, error)
 	Apply(ctx context.Context, key objectKey, object map[string]any) error
 	Patch(ctx context.Context, key objectKey, operations []patchOperation) error
@@ -114,6 +127,13 @@ func resourcePath(resource resourceType, namespace string) (string, error) {
 		return "", fmt.Errorf("%s %s is not a kind the applier manages", resource.apiVersion, resource.kind)
 	}
 	return namespacedPath(resource.apiVersion, plural, namespace)
+}
+
+func listPath(resource resourceType, namespace string) (string, error) {
+	if plural, ok := onlyListedPlurals[resource]; ok {
+		return namespacedPath(resource.apiVersion, plural, namespace)
+	}
+	return resourcePath(resource, namespace)
 }
 
 func namespacedPath(apiVersion, plural, namespace string) (string, error) {
@@ -159,7 +179,7 @@ func (c *K8sCluster) GetObject(ctx context.Context, apiVersion, kind, namespace,
 }
 
 func (c *K8sCluster) List(ctx context.Context, resource resourceType, namespace string) ([]map[string]any, error) {
-	path, err := resourcePath(resource, namespace)
+	path, err := listPath(resource, namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -167,11 +187,16 @@ func (c *K8sCluster) List(ctx context.Context, resource resourceType, namespace 
 }
 
 func (c *K8sCluster) ListPods(ctx context.Context, namespace string) ([]map[string]any, error) {
-	path, err := namespacedPath("v1", "pods", namespace)
+	return c.List(ctx, podType, namespace)
+}
+
+func (c *K8sCluster) ListEvents(ctx context.Context, namespace, involvedUID, reason string) ([]map[string]any, error) {
+	path, err := listPath(eventType, namespace)
 	if err != nil {
 		return nil, err
 	}
-	return c.listAt(ctx, path, "Pod", namespace)
+	selector := url.Values{"fieldSelector": {"involvedObject.uid=" + involvedUID + ",reason=" + reason}}
+	return c.listAt(ctx, path+"?"+selector.Encode(), eventType.kind, namespace)
 }
 
 func (c *K8sCluster) listAt(ctx context.Context, path, kind, namespace string) ([]map[string]any, error) {

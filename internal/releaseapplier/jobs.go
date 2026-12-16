@@ -41,14 +41,25 @@ func (s *session) jobProgress(ctx context.Context, job releaseverifier.RenderedO
 	if text(live, "metadata", "annotations", OperationAnnotation) != s.state.Status.Operation.ID {
 		return s.retirePredecessor(ctx, key, live, state)
 	}
-	switch state {
-	case jobComplete:
+	switch {
+	case state == jobComplete:
 		return waitProgress{done: true}, nil
-	case jobFailed:
-		return waitProgress{}, stepFailed(ReasonJobFailed, "%s: %s", key, message)
+	case state == jobRunning:
+		return s.runningJobProgress(ctx, key, live, key.String()+" is still running")
+	case s.ranOutOfTimeWhileBlocked(live):
+		return s.retirePredecessor(ctx, key, live, state)
 	default:
-		return waitProgress{waiting: key.String() + " is still running"}, nil
+		return waitProgress{}, stepFailed(ReasonJobFailed, "%s: %s", key, message)
 	}
+}
+
+func (s *session) runningJobProgress(ctx context.Context, key objectKey, live map[string]any, waiting string) (waitProgress, error) {
+	health, err := s.newClusterView().diagnose(ctx, key, live)
+	return waitProgress{waiting: waiting, health: health}, err
+}
+
+func (s *session) ranOutOfTimeWhileBlocked(job map[string]any) bool {
+	return conditionThatHolds(job, "Failed", "DeadlineExceeded") != nil && s.state.Status.Operation.BlockedReason != ""
 }
 
 func (s *session) createJob(ctx context.Context, key objectKey, job releaseverifier.RenderedObject) (waitProgress, error) {
@@ -72,7 +83,7 @@ func (s *session) createJob(ctx context.Context, key objectKey, job releaseverif
 
 func (s *session) retirePredecessor(ctx context.Context, key objectKey, live map[string]any, state jobState) (waitProgress, error) {
 	if state == jobRunning {
-		return waitProgress{waiting: "an earlier " + key.String() + " is still running"}, nil
+		return s.runningJobProgress(ctx, key, live, "an earlier "+key.String()+" is still running")
 	}
 	progress := waitProgress{waiting: "an earlier " + key.String() + " is being deleted"}
 	if text(live, "metadata", "deletionTimestamp") != "" {

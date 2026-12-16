@@ -83,7 +83,7 @@ func (a *fakeAPI) serve(w http.ResponseWriter, req *http.Request) {
 	}
 	switch verb {
 	case http.MethodGet:
-		a.get(w, path)
+		a.get(w, path, req.URL.Query().Get("fieldSelector"))
 	case http.MethodPost:
 		a.create(w, path+"/"+cmp.Or(text(body, "metadata", "name"), a.generatedName(body)), body)
 	case dryRunVerb:
@@ -119,7 +119,7 @@ func respondStatus(w http.ResponseWriter, code int, message string) {
 	respond(w, code, map[string]any{"kind": "Status", "message": message, "code": code})
 }
 
-func (a *fakeAPI) get(w http.ResponseWriter, path string) {
+func (a *fakeAPI) get(w http.ResponseWriter, path, fieldSelector string) {
 	if object, ok := a.objects[path]; ok {
 		respond(w, http.StatusOK, object)
 		return
@@ -131,11 +131,33 @@ func (a *fakeAPI) get(w http.ResponseWriter, path string) {
 	}
 	list := []any{}
 	for _, itemPath := range slices.Sorted(maps.Keys(a.objects)) {
-		if strings.HasPrefix(itemPath, path+"/") {
+		if strings.HasPrefix(itemPath, path+"/") && hasFields(a.objects[itemPath], fieldSelector) {
 			list = append(list, a.objects[itemPath])
 		}
 	}
 	respond(w, http.StatusOK, map[string]any{"items": list})
+}
+
+func hasFields(object map[string]any, selector string) bool {
+	for requirement := range strings.SplitSeq(selector, ",") {
+		field, want, _ := strings.Cut(requirement, "=")
+		if field != "" && text(object, strings.Split(field, ".")...) != want {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *fakeAPI) postedEvents(reason string) []map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var posted []map[string]any
+	for _, write := range a.writes {
+		if write.verb == http.MethodPost && write.path == eventsPath && text(write.body, "reason") == reason {
+			posted = append(posted, write.body)
+		}
+	}
+	return posted
 }
 
 func (a *fakeAPI) create(w http.ResponseWriter, path string, body map[string]any) {

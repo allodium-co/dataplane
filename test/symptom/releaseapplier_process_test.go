@@ -60,6 +60,7 @@ func (h *applierHarness) startProcess(binary, pinnedRoot, podName string) *appli
 		"APPLIER_POD_NAME=" + podName,
 		"APPLIER_METRICS_ADDR=" + p.address,
 		"APPLIER_INTERVAL=100ms",
+		"APPLIER_WATCH_PERIOD=1ms",
 	}
 	p.cmd.Stdout = p.output
 	p.cmd.Stderr = p.output

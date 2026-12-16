@@ -30,9 +30,14 @@ const (
 	ReasonWriteRefused          = "write_refused"
 	ReasonTrustRecordUnreadable = "trust_record_unreadable"
 
+	ReasonPodsRefused     = "pods_refused"
+	ReasonUnschedulable   = "unschedulable"
+	ReasonImagePullFailed = "image_pull_failed"
+
 	ReasonStepTimeout   = "step_timeout"
 	ReasonJobFailed     = "job_failed"
 	ReasonRolloutFailed = "rollout_failed"
+	ReasonUnhealthy     = "unhealthy"
 )
 
 type outcome struct {

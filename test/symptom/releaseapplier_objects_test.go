@@ -281,6 +281,7 @@ func fullPlatformStatus() releaseapplier.PlatformStatus {
 		Operation: &releaseapplier.Operation{
 			ID: "op", Trigger: releaseapplier.TriggerRelease, Version: "1.0.2", Sequence: 3, Digest: digest, Channel: "stable",
 			RootFingerprint: digest, ConfigHash: digest, StartedAt: at, StepIndex: 2, StepName: "migrate-app", StepStartedAt: at,
+			BlockedReason: releaseapplier.ReasonUnschedulable, RunningCompute: []string{"wh-1"}, AgentReconciledAt: at,
 		},
 		Failure:   &releaseapplier.Failure{Version: "1.0.2", Digest: digest, ConfigHash: digest, Step: "migrate-app", Reason: "job_failed", Message: "message", FailedAt: at, RetryToken: "1"},
 		Inventory: []releaseapplier.InventoryEntry{{Component: "app", APIVersion: "v1", Kind: "ConfigMap", Namespace: "ns", Name: "settings"}},
@@ -435,6 +436,11 @@ func TestUpdaterIdentitiesHoldOnlyTheirOwnRights(t *testing.T) {
 	for _, ns := range h.platformNamespaces() {
 		ask(h.applierClient, ns, "", "pods", "", true, "list")
 		ask(h.applierClient, ns, "", "pods", "", false, "get", "watch")
+		for resource, group := range map[string]string{"replicasets": "apps", "events": "", "clusterspecs": group} {
+			ask(h.applierClient, ns, group, resource, "", true, "list")
+			ask(h.applierClient, ns, group, resource, "", false, append(write, "get", "watch")...)
+			ask(h.applierClient, ns, group, resource, "status", false, write...)
+		}
 	}
 	ask(h.applierClient, h.updaterNS, "", "pods", "", false, "get", "list", "watch")
 	ask(h.applierClient, h.updaterNS, "", "configmaps", "", false, write...)

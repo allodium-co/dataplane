@@ -108,7 +108,7 @@ func decodeState(action string, body []byte, status int) (PlatformState, error) 
 	}
 	var state PlatformState
 	if err := json.Unmarshal(body, &state); err != nil {
-		return PlatformState{}, fmt.Errorf("%w: %w", ErrStateUndecodable, err)
+		return state, fmt.Errorf("%w: %w", ErrStateUndecodable, err)
 	}
 	return state, nil
 }

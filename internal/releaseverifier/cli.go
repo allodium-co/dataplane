@@ -1280,11 +1280,12 @@ func k8sClientFromRESTConfig(rc *rest.Config) (*k8sclient.Client, error) {
 	return k8sclient.NewWithBaseURL(strings.TrimSuffix(base.String(), "/"), "", httpClient), nil
 }
 
-func StartHealthServer(ctx context.Context, addr string, ready func() bool) (func(), error) {
+func StartHealthServer(ctx context.Context, addr string, ready func() bool, metrics http.Handler) (func(), error) {
 	probes := NewHTTPHandler(nil, ready)
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", probes)
 	mux.Handle("/readyz", probes)
+	mux.Handle("/metrics", metrics)
 	srv, err := startHTTPServer(ctx, addr, mux)
 	if err != nil {
 		return nil, err

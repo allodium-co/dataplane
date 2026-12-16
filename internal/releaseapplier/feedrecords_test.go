@@ -423,13 +423,12 @@ func TestResetIsAnnouncedOnceAndNeverLowersAFloor(t *testing.T) {
 			t.Errorf("message = %q, want nothing about a setting that is in effect", status.Message)
 		}
 	}
-	posted := h.api.countWrites(http.MethodPost, eventsPath)
-	event := h.api.lastBody(http.MethodPost, eventsPath)
-	message := text(event, "message")
-	if posted != 1 || text(event, "type") != "Warning" || text(event, "reason") != FloorResetEventReason ||
-		text(event, "involvedObject", "kind") != PlatformStateKind || text(event, "involvedObject", "name") != PlatformStateObjectName {
-		t.Errorf("%d events, last %v, want one FloorReset warning on the PlatformState", posted, event)
+	posted := h.api.postedEvents(FloorResetEventReason)
+	if len(posted) != 1 || text(posted[0], "type") != "Warning" ||
+		text(posted[0], "involvedObject", "kind") != PlatformStateKind || text(posted[0], "involvedObject", "name") != PlatformStateObjectName {
+		t.Fatalf("events = %v, want one FloorReset warning on the PlatformState", posted)
 	}
+	message := text(posted[0], "message")
 	for _, part := range []string{"sequence 5", before.Floors[0].RootFingerprint, h.applier.pinned} {
 		if !strings.Contains(message, part) {
 			t.Errorf("event message = %q, want %q in it", message, part)

@@ -52,6 +52,7 @@ func newCLIHarness(t *testing.T) (*harness, map[string]string) {
 		"VERIFIER_RELEASE_VERSION": "1.0.0",
 		"VERIFIER_K8S_API_SERVER":  h.api.srv.URL,
 		"APPLIER_POD_NAME":         "applier-0",
+		"APPLIER_WATCH_PERIOD":     "1ms",
 		"APPLIER_METRICS_ADDR":     "127.0.0.1:0",
 		"FEED_DIR":                 dir,
 	}
@@ -137,6 +138,8 @@ func TestCLIRefusesBadInput(t *testing.T) {
 		{"bad boolean", map[string]string{"APPLIER_ALLOW_UNENFORCED_SIGSUM": "maybe"}, nil, 2, "APPLIER_ALLOW_UNENFORCED_SIGSUM"},
 		{"bad reset root", map[string]string{ResetFloorVariable: "sha256:short"}, nil, 1, "sha256:short"},
 		{"bad max age", map[string]string{"APPLIER_RELEASE_MAX_AGE": "soon"}, nil, 2, "APPLIER_RELEASE_MAX_AGE"},
+		{"bad watch period", map[string]string{"APPLIER_WATCH_PERIOD": "later"}, nil, 2, "APPLIER_WATCH_PERIOD"},
+		{"no watch period", map[string]string{"APPLIER_WATCH_PERIOD": "0s"}, nil, 1, "must be positive"},
 		{"bad policy", map[string]string{"VERIFIER_UPDATE_POLICY": "always"}, nil, 1, "always"},
 		{"empty namespace", nil, []string{"--namespace", " "}, 1, "namespace"},
 		{"no root", map[string]string{"VERIFIER_PINNED_ROOT": ""}, nil, 1, "pinned-root"},
@@ -168,6 +171,7 @@ func TestFlagsComeFromTheEnvironment(t *testing.T) {
 		"VERIFIER_ALLOWLIST_NAME":         "images",
 		"APPLIER_INTERVAL":                "45s",
 		"APPLIER_RELEASE_MAX_AGE":         "1h",
+		"APPLIER_WATCH_PERIOD":            "90s",
 		"APPLIER_ALLOW_UNENFORCED_SIGSUM": "true",
 		"APPLIER_RESET_FLOOR_FOR_ROOT":    "sha256:from-env",
 	}
@@ -177,7 +181,7 @@ func TestFlagsComeFromTheEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.namespace != "ns" || got.releaseVersion != "2.0.0" || got.installConfigName != "facts" || got.allowListName != "images" ||
-		got.interval != 45*time.Second || got.releaseMaxAge != time.Hour || !got.allowUnenforcedSigsum || got.resetFloorForRoot != "sha256:from-env" {
+		got.interval != 45*time.Second || got.releaseMaxAge != time.Hour || got.watchPeriod != 90*time.Second || !got.allowUnenforcedSigsum || got.resetFloorForRoot != "sha256:from-env" {
 		t.Errorf("flags = %+v", got)
 	}
 	defaults, err := parseFlags(nil, func(string) string { return "" }, &stderr)
@@ -185,7 +189,7 @@ func TestFlagsComeFromTheEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	if defaults.allowUnenforcedSigsum || defaults.resetFloorForRoot != "" || defaults.updatePolicy != string(releaseverifier.UpdatePolicyManual) ||
-		defaults.releaseMaxAge != DefaultReleaseMaxAge || defaults.interval != DefaultInterval {
+		defaults.releaseMaxAge != DefaultReleaseMaxAge || defaults.interval != DefaultInterval || defaults.watchPeriod != 5*time.Minute {
 		t.Errorf("defaults = %+v", defaults)
 	}
 }

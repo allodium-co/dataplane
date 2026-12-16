@@ -30,6 +30,7 @@ type cliFlags struct {
 	allowListName         string
 	interval              time.Duration
 	releaseMaxAge         time.Duration
+	watchPeriod           time.Duration
 	allowUnenforcedSigsum bool
 	resetFloorForRoot     string
 	holder                string
@@ -48,6 +49,7 @@ var flagEnvironment = []struct{ flag, variable string }{
 	{"cosign-public-keys-file", "VERIFIER_COSIGN_PUBLIC_KEYS_FILE"},
 	{"interval", "APPLIER_INTERVAL"},
 	{"release-max-age", "APPLIER_RELEASE_MAX_AGE"},
+	{"watch-period", "APPLIER_WATCH_PERIOD"},
 	{"allow-unenforced-sigsum", "APPLIER_ALLOW_UNENFORCED_SIGSUM"},
 	{"reset-floor-for-root", ResetFloorVariable},
 	{"holder", "APPLIER_POD_NAME"},
@@ -82,11 +84,12 @@ func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (cl
 	fs.StringVar(&f.allowListName, "allowlist-name", releaseverifier.AllowListObjectName, "ImageAllowList name in the updater namespace")
 	fs.DurationVar(&f.interval, "interval", DefaultInterval, "time between reconciles")
 	fs.DurationVar(&f.releaseMaxAge, "release-max-age", DefaultReleaseMaxAge, "oldest accepted verification of a Release object")
+	fs.DurationVar(&f.watchPeriod, "watch-period", DefaultWatchPeriod, "how long a release must stay healthy after its last step before it is recorded as applied")
 	fs.BoolVar(&f.allowUnenforcedSigsum, "allow-unenforced-sigsum", false, "accept a root that does not require sigsum log proofs (development and staging roots only)")
 	fs.StringVar(&f.resetFloorForRoot, "reset-floor-for-root", "", "sha256 fingerprint of a newly pinned root that may start at a lower sequence than other roots reached, never at a lower version than the applied release; has no effect once a release was applied under it")
 	fs.StringVar(&f.cosignPublicKeysFile, "cosign-public-keys-file", "", "path to PEM file of cosign public keys; when set, every release needs a cosigned ReleaseApproval")
 	fs.StringVar(&f.holder, "holder", "", "identity recorded in the PlatformState lock (default: the host name)")
-	fs.StringVar(&f.metricsAddr, "metrics-addr", defaultMetricsAddr, "HTTP listen address for /healthz and /readyz")
+	fs.StringVar(&f.metricsAddr, "metrics-addr", defaultMetricsAddr, "HTTP listen address for /metrics, /healthz and /readyz")
 	fs.BoolVar(&f.once, "once", false, "run a single reconcile, print the PlatformState and exit")
 	if err := applyEnvironment(fs, getenv); err != nil {
 		_, _ = fmt.Fprintf(stderr, "release-verifier apply: %v\n", err)
@@ -124,7 +127,7 @@ func runApply(ctx context.Context, flags cliFlags, stdout io.Writer) error {
 		return runOnce(ctx, applier, stdout)
 	}
 	if flags.metricsAddr != "" {
-		stop, err := releaseverifier.StartHealthServer(ctx, flags.metricsAddr, applier.Ready)
+		stop, err := releaseverifier.StartHealthServer(ctx, flags.metricsAddr, applier.Ready, applier.MetricsHandler())
 		if err != nil {
 			return err
 		}
@@ -152,6 +155,9 @@ func buildApplier(flags cliFlags) (*Applier, error) {
 	if namespace == "" {
 		return nil, errors.New("updater namespace is required")
 	}
+	if flags.watchPeriod <= 0 {
+		return nil, fmt.Errorf("watch period %s must be positive", flags.watchPeriod)
+	}
 	holder, err := resolveHolder(flags.holder, os.Hostname)
 	if err != nil {
 		return nil, err
@@ -176,6 +182,7 @@ func buildApplier(flags cliFlags) (*Applier, error) {
 		Holder:                holder,
 		Interval:              flags.interval,
 		ReleaseMaxAge:         flags.releaseMaxAge,
+		WatchPeriod:           flags.watchPeriod,
 		AllowUnenforcedSigsum: flags.allowUnenforcedSigsum,
 		ResetFloorForRoot:     flags.resetFloorForRoot,
 		CosignPublicKeys:      cosignKeys,

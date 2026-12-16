@@ -21,17 +21,17 @@ type session struct {
 
 func (a *Applier) openSession(ctx context.Context) (*session, bool, error) {
 	state, found, err := a.deps.State.Get(ctx)
+	s := &session{Applier: a, state: state}
 	if err != nil {
-		return nil, false, err
+		return s, false, err
 	}
 	if !found {
-		if state, err = a.deps.State.Create(ctx); err != nil {
-			return nil, false, err
+		if s.state, err = a.deps.State.Create(ctx); err != nil {
+			return s, false, err
 		}
 	}
-	s := &session{Applier: a, state: state}
 	now := a.cfg.Now()
-	if lockHeldByOther(state.Status.Lock, a.cfg.Holder, now) {
+	if lockHeldByOther(s.state.Status.Lock, a.cfg.Holder, now) {
 		return s, false, nil
 	}
 	if s.state.Status.Phase == "" {
@@ -39,7 +39,7 @@ func (a *Applier) openSession(ctx context.Context) (*session, bool, error) {
 	}
 	s.state.Status.LastCheckedAt = formatTime(now)
 	if err := s.persist(ctx); err != nil {
-		return nil, false, err
+		return s, false, err
 	}
 	return s, true, nil
 }
@@ -62,6 +62,7 @@ func (s *session) persist(ctx context.Context) error {
 	s.state = next
 	s.saved = next.Status
 	s.renewedAt = now
+	s.metrics.observePhase(next.Status.Phase)
 	return nil
 }
 
