@@ -255,7 +255,9 @@ the tenant's release verifier reports it verified and available. Terraform
 still installs the charts, from the same archives the release signs, so the
 install is exactly what the signed release renders. The verifier checks only
 releases newer than the one it is told runs, so on channel `dev` the Terraform
-module tells it `0.0.0-base`, which is older than every dev release.
+module tells it `0.0.0-base.<unix seconds>`, which is older than every dev
+release. The seconds are those of the installed chart: the verifier records the
+running images as its baseline again only when that version changes.
 `make dev-release TENANT=<name>` publishes without deploying.
 `scripts/dev-release.sh` does the work.
 
