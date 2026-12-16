@@ -221,7 +221,14 @@ func TestRefusalKeepsWhatWasAcceptedBeforeIt(t *testing.T) {
 			if reason, _ := ReasonOf(err); err == nil || reason != tc.reason {
 				t.Fatalf("Verify = %v, want refusal %q", err, tc.reason)
 			}
-			if want := tc.accepted.expected(f, prev, &list); !reflect.DeepEqual(res, want) {
+			want := tc.accepted.expected(f, prev, &list)
+			if name == "held" {
+				if len(res.Refusals) != 1 || res.Refusals[0].Target.Custom.Version != "1.4.1" {
+					t.Fatalf("refusals = %+v, want [1.4.1]", res.Refusals)
+				}
+				want.Refusals = res.Refusals
+			}
+			if !reflect.DeepEqual(res, want) {
 				t.Errorf("result after %v:\nversions %+v\nwant     %+v\nserved %+v\nwant   %+v\nstate equal: %v", err, res.Versions, want.Versions, res.Served, want.Served, reflect.DeepEqual(res.State, want.State))
 			}
 		})

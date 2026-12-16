@@ -87,7 +87,7 @@ func checkRevocationsUpdate(list release.RevocationList, prev *release.Revocatio
 }
 
 func classifyRevocationFetchError(err error) error {
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errResponseTooLarge) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrResponseTooLarge) {
 		return refuse(ReasonInvalidRevocationList, "revocation list missing or oversized", err)
 	}
 	return refuse(ReasonRepositoryUnavailable, "fetch revocation list", err)

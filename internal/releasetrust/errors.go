@@ -24,6 +24,8 @@ const (
 	ReasonUpdaterTooOld          Reason = "updater_too_old"
 	ReasonInvalidManifest        Reason = "invalid_manifest"
 	ReasonUnmappedNamespace      Reason = "unmapped_namespace"
+	ReasonMissingChart           Reason = "missing_chart"
+	ReasonInvalidChart           Reason = "invalid_chart"
 	ReasonNoRelease              Reason = "no_release"
 	ReasonRepositoryUnavailable  Reason = "repository_unavailable"
 )
@@ -81,6 +83,19 @@ func refuseBySignedData(reason Reason, detail string, cause error) error {
 func PassedOverBySignedData(err error) bool {
 	var r *RefusalError
 	return errors.As(err, &r) && r.StatedBySignedData
+}
+
+func FeedUnreachable(err error) bool {
+	reason, refused := ReasonOf(err)
+	return err != nil && (!refused || reason == ReasonRepositoryUnavailable)
+}
+
+func isFileFault(err error) bool {
+	if err == nil || FeedUnreachable(err) || PassedOverBySignedData(err) {
+		return false
+	}
+	reason, _ := ReasonOf(err)
+	return reason != ReasonHeld
 }
 
 func ReasonOf(err error) (Reason, bool) {

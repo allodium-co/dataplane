@@ -30,7 +30,7 @@ const (
 )
 
 var (
-	errResponseTooLarge = errors.New("repository response exceeds size limit")
+	ErrResponseTooLarge = errors.New("repository response exceeds size limit")
 	errRepositoryFetch  = errors.New("repository fetch failed")
 )
 
@@ -124,7 +124,7 @@ func readBounded(r io.Reader, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %w", errRepositoryFetch, err)
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%w: limit %d bytes", errResponseTooLarge, maxBytes)
+		return nil, fmt.Errorf("%w: limit %d bytes", ErrResponseTooLarge, maxBytes)
 	}
 	return data, nil
 }
@@ -294,7 +294,7 @@ func translateFetchError(urlPath string, err error) error {
 			URL:        urlPath,
 		}
 	}
-	if errors.Is(err, errResponseTooLarge) {
+	if errors.Is(err, ErrResponseTooLarge) {
 		return &metadata.ErrDownloadLengthMismatch{Msg: err.Error()}
 	}
 	return err

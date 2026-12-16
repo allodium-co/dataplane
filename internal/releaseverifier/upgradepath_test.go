@@ -309,8 +309,8 @@ func TestPollOffersOnlyWhatMayLeadToANeededRelease(t *testing.T) {
 		"nothing installed":             {},
 		"applied sequence unknown":      {installed: at100(0), phase: PhaseAvailable, hint: "release 1.0.1 is offered first"},
 		"already replaced":              {installed: at100(0), stored: replaced, phase: PhaseReplaced, hint: "no release on this feed"},
-		"in a namespace not mapped":     {installed: at100(1), change: func(m *release.Manifest) { m.Components[0].Namespace = "kube-system" }, feed: releasetrust.ReasonUnmappedNamespace},
-		"with a chart not on the feed":  {installed: at100(1), change: withMissingChart, feed: releasetrust.ReasonRepositoryUnavailable},
+		"in a namespace not mapped":     {installed: at100(1), change: func(m *release.Manifest) { m.Components[0].Namespace = "kube-system" }, phase: PhaseRefused, hint: "no release on this feed"},
+		"with a chart not on the feed":  {installed: at100(1), change: withMissingChart, phase: PhaseRefused, hint: "no release on this feed"},
 		"Kubernetes version unreadable": {installed: at100(1), change: func(m *release.Manifest) { m.Requires.Kubernetes = "1.30" }, kube: unreadableKubeVersion{}, fails: true},
 	}
 	for name, tc := range cases {

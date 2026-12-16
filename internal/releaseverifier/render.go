@@ -33,6 +33,9 @@ const (
 var (
 	ErrChartDigestMismatch = errors.New("chart archive digest does not match manifest")
 	ErrChartFetch          = errors.New("fetch chart archive")
+
+	errInvalidChartPath    = errors.New("invalid chart path")
+	errChartDirUnavailable = errors.New("chart directory unavailable")
 )
 
 type ChartSource interface {
@@ -88,7 +91,7 @@ func (s *DirChartSource) FetchChart(ctx context.Context, chart release.Chart) ([
 	}
 	root, err := os.OpenRoot(s.dir)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrChartFetch, err)
+		return nil, fmt.Errorf("%w: %w: %w", ErrChartFetch, errChartDirUnavailable, err)
 	}
 	defer func() { _ = root.Close() }()
 	return readRootBounded(root, filename, maxChartBytes)
@@ -105,7 +108,7 @@ func readRootBounded(root *os.Root, filename string, limit int64) ([]byte, error
 		return nil, fmt.Errorf("%w: %s: %w", ErrChartFetch, filename, err)
 	}
 	if int64(len(raw)) > limit {
-		return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrChartFetch, filename, limit)
+		return nil, fmt.Errorf("%w: %w: %s exceeds %d bytes", ErrChartFetch, releasetrust.ErrResponseTooLarge, filename, limit)
 	}
 	return raw, nil
 }
@@ -120,17 +123,17 @@ func ChartArchivePath(prefix string, chart release.Chart) (string, error) {
 		cleanPrefix = defaultChartPrefix
 	}
 	if !validChartPrefix(cleanPrefix) {
-		return "", fmt.Errorf("invalid chart prefix %q", prefix)
+		return "", fmt.Errorf("%w: invalid chart prefix %q", errInvalidChartPath, prefix)
 	}
 	return cleanPrefix + "/" + filename, nil
 }
 
 func chartArchiveFilename(chart release.Chart) (string, error) {
 	if !validChartPathSegment(chart.Name) {
-		return "", fmt.Errorf("invalid chart name %q", chart.Name)
+		return "", fmt.Errorf("%w: invalid chart name %q", errInvalidChartPath, chart.Name)
 	}
 	if !validChartPathSegment(chart.Version) {
-		return "", fmt.Errorf("invalid chart version %q", chart.Version)
+		return "", fmt.Errorf("%w: invalid chart version %q", errInvalidChartPath, chart.Version)
 	}
 	return chart.Name + "-" + chart.Version + ".tgz", nil
 }

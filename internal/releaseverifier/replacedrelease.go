@@ -158,3 +158,66 @@ func replacedRefusal(rel Release) error {
 	return fmt.Errorf("release %s cannot be approved, replaced by %s: %s",
 		rel.Metadata.Name, cmp.Or(rel.Status.ReplacedBy, "no later release yet"), rel.Status.Message)
 }
+
+func offeredDigests(candidates []releasetrust.Candidate) []release.Digest {
+	digests := make([]release.Digest, 0, len(candidates))
+	for _, cand := range candidates {
+		digests = append(digests, cand.Digest)
+	}
+	return digests
+}
+
+func (v *Verifier) withdrawStalePromotions(ctx context.Context, offered []release.Digest) error {
+	if v.store == nil {
+		return nil
+	}
+	items, err := v.store.List(ctx)
+	if err != nil {
+		return fmt.Errorf("list releases to withdraw stale promotions: %w", err)
+	}
+	for _, item := range items {
+		if !v.isStalePromotion(item, offered) {
+			continue
+		}
+		if _, err := v.store.Upsert(ctx, withdrawPromotion(item)); err != nil {
+			return fmt.Errorf("withdraw stale promotion on release %s: %w", item.Metadata.Name, err)
+		}
+	}
+	return nil
+}
+
+func (v *Verifier) isStalePromotion(item Release, offered []release.Digest) bool {
+	if item.Status.Gate == nil || !item.Status.Gate.Promoted {
+		return false
+	}
+	if cmp.Or(item.Spec.Channel, item.Status.Channel) != string(v.cfg.Channel) {
+		return false
+	}
+	if verifiedUnderAnotherPinnedRoot(item.Status, pinnedRootFingerprint(v.cfg.PinnedRoot)) {
+		return false
+	}
+	if slices.Contains(offered, release.Digest(item.Status.Digest)) {
+		return false
+	}
+	return !v.isInstalledRelease(item)
+}
+
+func (v *Verifier) isInstalledRelease(item Release) bool {
+	installed, known := v.install.Known()
+	if !known {
+		return false
+	}
+	if installed.Digest != "" {
+		return release.Digest(item.Status.Digest) == installed.Digest
+	}
+	return installed.Version != "" && item.Status.Version == installed.Version
+}
+
+func withdrawPromotion(item Release) Release {
+	gate := *item.Status.Gate
+	gate.Promoted = false
+	gate.WaitingFor = nil
+	item.Status.Gate = &gate
+	item.Status.Message = fmt.Sprintf("release %s is no longer offered by the latest check of the feed", item.Status.Version)
+	return item
+}

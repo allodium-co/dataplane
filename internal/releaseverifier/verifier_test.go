@@ -783,7 +783,7 @@ func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rel.Status.Phase != PhaseRefused || rel.Status.Reason != string(releasetrust.ReasonTampered) {
+		if rel.Status.Phase != PhaseRefused || rel.Status.Reason != string(releasetrust.ReasonInvalidChart) {
 			t.Errorf("tampered chart = %+v", rel.Status)
 		}
 
@@ -794,7 +794,7 @@ func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rel2.Status.Reason != string(releasetrust.ReasonRepositoryUnavailable) {
+		if rel2.Status.Reason != string(releasetrust.ReasonMissingChart) {
 			t.Errorf("missing chart = %+v", rel2.Status)
 		}
 	})
@@ -1444,39 +1444,86 @@ func TestVerifier_TwoSupportedMinorsCandidateRefusalIsolation(t *testing.T) {
 func TestVerifier_TwoSupportedMinorsChartRenderFailureDoesNotAdvanceState(t *testing.T) {
 	t.Parallel()
 
-	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	feed := newTestFeedRepo(t, now)
-	_, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.5.1", standardChartFiles("allodium-agent", "1.5.1"))
-	m142 := twoMinorTestManifest("1.4.2", 8, 0, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, 0, "b")
-	m151.Components[0].Chart = &chartMeta
-	m143 := twoMinorTestManifest("1.4.3", 11, 0, "c")
-	feed.publish(m142, true, feed.targetKeys[:2])
-	feed.publish(m151, true, feed.targetKeys[:2])
-	feed.publish(m143, true, feed.targetKeys[:2])
+	t.Run("missing chart on next minor still offers newest patch", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		feed := newTestFeedRepo(t, now)
+		_, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.5.1", standardChartFiles("allodium-agent", "1.5.1"))
+		m142 := twoMinorTestManifest("1.4.2", 8, 0, "a")
+		m151 := twoMinorTestManifest("1.5.1", 10, 0, "b")
+		m151.Components[0].Chart = &chartMeta
+		m143 := twoMinorTestManifest("1.4.3", 11, 0, "c")
+		feed.publish(m142, true, feed.targetKeys[:2])
+		feed.publish(m151, true, feed.targetKeys[:2])
+		feed.publish(m143, true, feed.targetKeys[:2])
 
-	v, err := NewVerifier(Config{
-		PinnedRoot:        feed.pinnedRoot,
-		Channel:           release.ChannelStable,
-		RunningVersion:    "1.4.2",
-		InstalledManifest: &m142,
-		Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
-		Now:               func() time.Time { return now },
-	}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
-	if err != nil {
-		t.Fatalf("NewVerifier: %v", err)
-	}
+		store := newMemReleaseStore()
+		v, err := NewVerifier(Config{
+			PinnedRoot:        feed.pinnedRoot,
+			Channel:           release.ChannelStable,
+			RunningVersion:    "1.4.2",
+			InstalledManifest: &m142,
+			Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
+			Now:               func() time.Time { return now },
+		}, feed.fsRepo(), nil, store, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
 
-	got, err := v.PollOnce(context.Background())
-	if err != nil {
-		t.Fatalf("PollOnce: %v", err)
-	}
-	if got.Metadata.Name != "feed-stable" || got.Status.Reason != string(releasetrust.ReasonRepositoryUnavailable) {
-		t.Fatalf("got = %+v, want feed-stable repository_unavailable", got)
-	}
-	if v.state.LastSeenSequence != 0 {
-		t.Errorf("state.LastSeenSequence = %d, want 0 after chart render refusal", v.state.LastSeenSequence)
-	}
+		got, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+		if got.Metadata.Name != "release-1.4.3" || got.Status.Phase != PhaseAvailable {
+			t.Fatalf("got = %+v, want Available release-1.4.3", got)
+		}
+		refused, ok, _ := store.Get(context.Background(), "release-1.5.1")
+		if !ok || refused.Status.Phase != PhaseRefused || refused.Status.Reason != string(releasetrust.ReasonMissingChart) {
+			t.Fatalf("release-1.5.1 = (%+v, %v), want Refused/missing_chart", refused.Status, ok)
+		}
+	})
+
+	t.Run("missing chart on newest patch refuses poll and does not advance state", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		feed := newTestFeedRepo(t, now)
+		_, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.4.3", standardChartFiles("allodium-agent", "1.4.3"))
+		m142 := twoMinorTestManifest("1.4.2", 8, 0, "a")
+		m151 := twoMinorTestManifest("1.5.1", 10, 0, "b")
+		m143 := twoMinorTestManifest("1.4.3", 11, 0, "c")
+		m143.Components[0].Chart = &chartMeta
+		feed.publish(m142, true, feed.targetKeys[:2])
+		feed.publish(m151, true, feed.targetKeys[:2])
+		feed.publish(m143, true, feed.targetKeys[:2])
+
+		store := newMemReleaseStore()
+		v, err := NewVerifier(Config{
+			PinnedRoot:        feed.pinnedRoot,
+			Channel:           release.ChannelStable,
+			RunningVersion:    "1.4.2",
+			InstalledManifest: &m142,
+			Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
+			Now:               func() time.Time { return now },
+		}, feed.fsRepo(), nil, store, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+
+		got, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+		if got.Metadata.Name != "feed-stable" || got.Status.Reason != string(releasetrust.ReasonMissingChart) {
+			t.Fatalf("got = %+v, want feed-stable missing_chart", got)
+		}
+		if v.state.LastSeenSequence != 0 {
+			t.Errorf("state.LastSeenSequence = %d, want 0 after newest-patch chart refusal", v.state.LastSeenSequence)
+		}
+		refused, ok, _ := store.Get(context.Background(), "release-1.4.3")
+		if !ok || refused.Status.Phase != PhaseRefused || refused.Status.Reason != string(releasetrust.ReasonMissingChart) {
+			t.Fatalf("release-1.4.3 = (%+v, %v), want Refused/missing_chart", refused.Status, ok)
+		}
+	})
 }
 
 func TestVerifier_UnmappedNamespaceRefusedBeforeChartFetchOrPromotion(t *testing.T) {
@@ -1557,8 +1604,9 @@ func TestVerifier_UnmappedNamespaceRefusedBeforeChartFetchOrPromotion(t *testing
 	if v.state.LastSeenSequence != 0 {
 		t.Errorf("v.state.LastSeenSequence = %d, want 0 (state must not advance)", v.state.LastSeenSequence)
 	}
-	if _, exists, _ := store.Get(context.Background(), "release-1.0.0"); exists {
-		t.Error("release-1.0.0 must not be saved when namespace validation fails")
+	refused, exists, _ := store.Get(context.Background(), "release-1.0.0")
+	if !exists || refused.Status.Phase != PhaseRefused || refused.Status.Verified || refused.Status.Reason != string(releasetrust.ReasonUnmappedNamespace) {
+		t.Errorf("release-1.0.0 = (%+v, %v), want Refused/unmapped_namespace", refused.Status, exists)
 	}
 	for k, digests := range allowStore.spec.Components {
 		if slices.Contains(digests, dEvil) {

@@ -286,7 +286,10 @@ func TestReleaseVerifierRefusesUnmappedComponentNamespacesBeforeRenderOrPromotio
 			t.Errorf("target %q: checks = %+v, want failed namespaces check with reason %s", tc.target, got.Status.Checks, reasonUnmappedNamespace)
 		}
 
-		assertReleaseNotFound(t, updaterNS, "release-"+tc.version)
+		relGot := getReleaseFromEnvtest(t, updaterNS, "release-"+tc.version)
+		if relGot.Status.Phase != releaseverifier.PhaseRefused || relGot.Status.Verified || relGot.Status.Reason != reasonUnmappedNamespace {
+			t.Errorf("target %q: release-%s = %+v, want Refused/%s and not verified", tc.target, tc.version, relGot.Status, reasonUnmappedNamespace)
+		}
 
 		if fetched := rfs.chartRequests(); len(fetched) != 0 {
 			t.Errorf("target %q: chart archives fetched for refused release: %v", tc.target, fetched)

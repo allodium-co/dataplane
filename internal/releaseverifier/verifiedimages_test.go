@@ -221,6 +221,7 @@ func TestRevocationIsAppliedWhileTheOnlyCandidateIsHeld(t *testing.T) {
 	newer := f.offer("1.4.3", 9, "b")
 	f.poll()
 	f.wantListed("both promoted", older, newer)
+	f.writeHold(older, "halt")
 	f.writeHold(newer, "halt")
 	if rel := f.poll(); rel.Status.Reason != string(releasetrust.ReasonHeld) {
 		t.Fatalf("poll = %+v, want it refused as held", rel.Status)

@@ -88,7 +88,7 @@ func holdsIndexMeta(snapshot *metadata.Metadata[metadata.SnapshotType]) (*metada
 }
 
 func classifyHoldsIndexFetchError(err error) error {
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errResponseTooLarge) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrResponseTooLarge) {
 		return refuse(ReasonInvalidHoldsIndex, "holds index listed in snapshot is missing or oversized", err)
 	}
 	return refuse(ReasonRepositoryUnavailable, "fetch holds index", err)
