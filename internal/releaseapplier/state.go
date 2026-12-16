@@ -51,6 +51,7 @@ type PlatformStatus struct {
 	LastCheckedAt   string           `json:"lastCheckedAt,omitempty"`
 	Lock            *Lock            `json:"lock,omitempty"`
 	Floors          []Floor          `json:"floors,omitempty"`
+	FeedRecords     []FeedRecord     `json:"feedRecords,omitempty"`
 	Applied         *AppliedRelease  `json:"applied,omitempty"`
 	PreviousApplied *AppliedRelease  `json:"previousApplied,omitempty"`
 	Operation       *Operation       `json:"operation,omitempty"`
@@ -74,6 +75,18 @@ type Floor struct {
 	ActiveRootFingerprint string `json:"activeRootFingerprint"`
 	Sequence              int64  `json:"sequence"`
 	Digest                string `json:"digest"`
+}
+
+type FeedRecord struct {
+	RootFingerprint       string `json:"rootFingerprint"`
+	ActiveRootFingerprint string `json:"activeRootFingerprint"`
+	RootVersion           int64  `json:"rootVersion"`
+	TimestampVersion      int64  `json:"timestampVersion"`
+	TimestampKeys         string `json:"timestampKeys,omitempty"`
+	SnapshotVersion       int64  `json:"snapshotVersion"`
+	SnapshotKeys          string `json:"snapshotKeys,omitempty"`
+	TargetsVersion        int64  `json:"targetsVersion"`
+	RevocationsVersion    int64  `json:"revocationsVersion"`
 }
 
 type AppliedRelease struct {

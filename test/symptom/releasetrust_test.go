@@ -387,7 +387,11 @@ func (r *testReleaseRepo) signTargetsSnapshotTimestamp(
 		r.t.Fatalf("marshal targets: %v", err)
 	}
 	r.files[fmt.Sprintf("metadata/%d.targets.json", r.tgtVersion)] = tgtRaw
+	r.signSnapshotTimestamp(snapExp, tsExp)
+}
 
+func (r *testReleaseRepo) signSnapshotTimestamp(snapExp, tsExp time.Time) {
+	r.t.Helper()
 	r.snapVersion++
 	snap := metadata.Snapshot(snapExp)
 	snap.Signed.Version = r.snapVersion
@@ -446,7 +450,58 @@ func (r *testReleaseRepo) placeListedHold(d release.Digest, raw []byte) {
 	}
 	r.files[holdPath] = raw
 	r.listedHolds[d] = release.DigestBytes(raw)
-	r.signTargetsSnapshotTimestamp(r.targetKeys[:2], r.now.Add(180*24*time.Hour), r.now.Add(30*24*time.Hour), r.now.Add(7*24*time.Hour))
+	r.signSnapshotTimestamp(r.now.Add(30*24*time.Hour), r.now.Add(7*24*time.Hour))
+}
+
+func (r *testReleaseRepo) hold(d release.Digest) {
+	r.t.Helper()
+	raw, err := releasetrust.SignHold(releasetrust.Hold{
+		Schema:   release.CurrentSchemaVersion,
+		Digest:   d,
+		Reason:   "halt rollout",
+		IssuedAt: r.now.Add(-time.Minute).Format(time.RFC3339),
+		Expires:  r.now.Add(24 * time.Hour).Format(time.RFC3339),
+	}, r.targetKeys[0].signer)
+	if err != nil {
+		r.t.Fatalf("sign hold: %v", err)
+	}
+	r.placeListedHold(d, raw)
+}
+
+func (r *testReleaseRepo) revoke(digests ...release.Digest) {
+	r.t.Helper()
+	revoked := make([]release.Revocation, 0, len(digests))
+	for _, digest := range digests {
+		revoked = append(revoked, release.Revocation{
+			Digest:                 digest,
+			MinReplacementSequence: 1,
+			Reason:                 "compromised build",
+			RevokedAt:              r.now.Format(time.RFC3339),
+		})
+	}
+	r.writeRevocations(release.RevocationList{
+		Schema:  release.CurrentSchemaVersion,
+		Version: r.revocations.Version + 1,
+		Expires: r.revocations.Expires,
+		Revoked: revoked,
+	}, r.rootKeys[:2])
+}
+
+func (r *testReleaseRepo) rotateRoot() []byte {
+	r.t.Helper()
+	r.writeRoot(r.rootVersion+1, r.now.Add(365*24*time.Hour), r.rootKeys[:2])
+	return r.files[fmt.Sprintf("metadata/%d.root.json", r.rootVersion)]
+}
+
+func (r *testReleaseRepo) liftHold(d release.Digest) {
+	r.t.Helper()
+	holdPath, err := releasetrust.HoldPath(d)
+	if err != nil {
+		r.t.Fatalf("hold path: %v", err)
+	}
+	delete(r.files, holdPath)
+	delete(r.listedHolds, d)
+	r.signSnapshotTimestamp(r.now.Add(30*24*time.Hour), r.now.Add(7*24*time.Hour))
 }
 
 func (r *testReleaseRepo) httpRepo() releasetrust.Repository {

@@ -264,13 +264,17 @@ func fullPlatformStatus() releaseapplier.PlatformStatus {
 		return &releaseapplier.AppliedRelease{Version: version, Sequence: sequence, Digest: digest, Channel: "stable", RootFingerprint: digest, ConfigHash: digest, AppliedAt: at}
 	}
 	return releaseapplier.PlatformStatus{
-		Phase:           releaseapplier.PhaseFailed,
-		Reason:          "job_failed",
-		Message:         "message",
-		Target:          &releaseapplier.Target{Version: "1.0.2", Digest: digest},
-		LastCheckedAt:   at,
-		Lock:            &releaseapplier.Lock{Holder: "a", RenewedAt: at},
-		Floors:          []releaseapplier.Floor{{RootFingerprint: digest, ActiveRootFingerprint: digest, Sequence: 2, Digest: digest}},
+		Phase:         releaseapplier.PhaseFailed,
+		Reason:        "job_failed",
+		Message:       "message",
+		Target:        &releaseapplier.Target{Version: "1.0.2", Digest: digest},
+		LastCheckedAt: at,
+		Lock:          &releaseapplier.Lock{Holder: "a", RenewedAt: at},
+		Floors:        []releaseapplier.Floor{{RootFingerprint: digest, ActiveRootFingerprint: digest, Sequence: 2, Digest: digest}},
+		FeedRecords: []releaseapplier.FeedRecord{{
+			RootFingerprint: digest, ActiveRootFingerprint: digest, RootVersion: 1, TimestampVersion: 4, TimestampKeys: digest,
+			SnapshotVersion: 3, SnapshotKeys: digest, TargetsVersion: 2, RevocationsVersion: 1,
+		}},
 		Applied:         applied("1.0.1", 2),
 		PreviousApplied: applied("1.0.0", 1),
 		Operation: &releaseapplier.Operation{
@@ -340,6 +344,12 @@ func TestPlatformStateSchemaKeepsTheWholeStatus(t *testing.T) {
 	stored, _, err := store.Get(timeout(t, 15*time.Second))
 	if err != nil || !reflect.DeepEqual(stored.Status, state.Status) {
 		t.Errorf("stored status = %+v (%v), want %+v", stored.Status, err, state.Status)
+	}
+
+	unseen := stored
+	unseen.Status.FeedRecords = []releaseapplier.FeedRecord{{RootFingerprint: state.Status.Applied.Digest, ActiveRootFingerprint: state.Status.Applied.Digest, RootVersion: 1}}
+	if stored, err = store.ReplaceStatus(timeout(t, 15*time.Second), unseen); err != nil || !reflect.DeepEqual(stored.Status.FeedRecords, unseen.Status.FeedRecords) {
+		t.Errorf("a record of a root whose feed was never read = %+v (%v), want %+v", stored.Status.FeedRecords, err, unseen.Status.FeedRecords)
 	}
 
 	stored.Status.Applied.Digest = "sha256:short"
@@ -419,6 +429,9 @@ func TestUpdaterIdentitiesHoldOnlyTheirOwnRights(t *testing.T) {
 		ask(h.applierClient, h.updaterNS, group, resource, "status", false, write...)
 	}
 	ask(h.applierClient, h.updaterNS, "", "configmaps", "", false, write...)
+	ask(h.applierClient, h.updaterNS, "", "events", "", true, "create")
+	ask(h.applierClient, h.updaterNS, "", "events", "", false, "get", "list", "watch", "update", "patch", "delete")
+	ask(h.applierClient, h.computeNS, "", "events", "", false, write...)
 	ask(h.applierClient, h.computeNS, "apps", "deployments", "", true, "get", "create", "patch", "delete")
 	ask(h.verifierClient, h.updaterNS, group, releaseapplier.PlatformStateResource, "", false, write...)
 	ask(h.verifierClient, h.updaterNS, group, releaseapplier.PlatformStateResource, "status", false, write...)
