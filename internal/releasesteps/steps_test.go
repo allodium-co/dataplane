@@ -618,7 +618,6 @@ func buildManifest(version string, charts map[string]*release.Chart, steps []rel
 		Version:    version,
 		Sequence:   1,
 		Channel:    release.ChannelStable,
-		Kind:       release.KindFeature,
 		Disruption: release.DisruptionNone,
 		Source:     release.Source{Repo: "allodium-co/dataplane", Tag: "v" + version, Commit: strings.Repeat("a", 40)},
 		Requires:   release.Requirements{Updater: 1},

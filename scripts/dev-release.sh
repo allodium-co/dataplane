@@ -215,15 +215,15 @@ images_json() {
 }
 
 # PREVIOUS_TAG=none: the rules about the release before this one (a Polaris
-# schema change ships alone, what may be labelled a security release) protect
-# customers upgrading from one published release to the next. No customer runs
-# a dev release's predecessor, so there is nothing to compare with.
+# schema change ships alone) protect customers upgrading from one published
+# release to the next. No customer runs a dev release's predecessor, so there
+# is nothing to compare with.
 build_release() {
   log "packaging the charts as $VERSION"
   VERSION="$VERSION" AGENT_IMAGE="$AGENT_IMAGE" SPARK_IMAGE="$SPARK_IMAGE" MARIMO_IMAGE="$MARIMO_IMAGE" \
     QUERY_LOG_IMAGE="$QUERY_LOG_IMAGE" ISSUER_IMAGE="$ISSUER_IMAGE" \
     bash "$REPO_ROOT/scripts/publish-charts.sh" --package-only "$WORK/charts" >&2
-  VERSION="$VERSION" KIND=feature CHANNEL="$CHANNEL" SEQUENCE="$SEQUENCE" \
+  VERSION="$VERSION" CHANNEL="$CHANNEL" SEQUENCE="$SEQUENCE" \
     SOURCE_TAG="$SOURCE_TAG" SOURCE_COMMIT="$SOURCE_COMMIT" PREVIOUS_TAG=none \
     FIRST_PARTY_REGISTRY="$IMAGE_REGISTRY" \
     bash "$REPO_ROOT/scripts/release-manifest.sh" "$WORK/charts" "$WORK/release" >&2

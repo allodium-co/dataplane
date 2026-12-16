@@ -293,12 +293,27 @@ run_helm() {
     --set "polaris.catalog.image.digest=sha256:4444444444444444444444444444444444444444444444444444444444444444"
     --set "gateway.envoy.image=envoyproxy/envoy@sha256:5555555555555555555555555555555555555555555555555555555555555555"
   )
+  # The optional values that add an environment variable or a mount to the
+  # issuer's pod. One missing here is never checked against the fence.
+  local issuer_idp=(
+    --set "idp.caBundle=-----BEGIN CERTIFICATE-----"
+    --set "idp.hostedDomain=example.com"
+    --set "idp.egressProxy.url=http://proxy.example.com:3128"
+    --set "idp.subjectClaim=oid"
+    --set "idp.usernameClaim=email"
+    --set "idp.groupsClaim=groups"
+  )
   step "vapcheck updater-pod-fence admits all issuer chart pods"
-  { helm template allodium-dataplane-issuer deployments/common/allodium-dataplane-issuer \
+  { { helm template allodium-dataplane-issuer deployments/common/allodium-dataplane-issuer \
       -n tenant-a-issuer \
       -f deployments/common/allodium-dataplane-issuer/ci/render-values.yaml \
       --set image=issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
-      >"$vap/pods-issuer.yaml" \
+      && printf '\n---\n' \
+      && helm template allodium-dataplane-issuer deployments/common/allodium-dataplane-issuer \
+          -n tenant-a-issuer \
+          -f deployments/common/allodium-dataplane-issuer/ci/idp-values.yaml \
+          --set image=issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
+          "${issuer_idp[@]}"; } >"$vap/pods-issuer.yaml" \
     && go run ./scripts/vapcheck \
       -policy "$vap/pod-fence.yaml" \
       -lib "$vap/pod-spec-fence-cel.yaml" \

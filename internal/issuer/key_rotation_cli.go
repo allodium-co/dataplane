@@ -26,6 +26,10 @@ type rotateKeyFlags struct {
 }
 
 func InitSigningKeyMain(ctx context.Context, args []string, getenv func(string) string) int {
+	return runInitSigningKeyWithBuilder(ctx, args, getenv, newInClusterSecretsClient)
+}
+
+func runInitSigningKeyWithBuilder(ctx context.Context, args []string, getenv func(string) string, buildStore secretStoreBuilder) int {
 	fs := flag.NewFlagSet("init-signing-key", flag.ContinueOnError)
 	ns := fs.String("namespace", envOrDefault(getenv, "ISSUER_NAMESPACE", ""), "namespace for the issuer signing key Secret")
 	secretName := fs.String("secret", envOrDefault(getenv, "ISSUER_SIGNING_KEY_SECRET", DefaultSigningKeySecretName), "Secret name holding the issuer signing key ring")
@@ -37,7 +41,11 @@ func InitSigningKeyMain(ctx context.Context, args []string, getenv func(string) 
 		slog.Error("issuer: init-signing-key: invalid flags", "err", err)
 		return 2
 	}
-	client, err := newInClusterSecretsClient(getenv, *caFile, *tokenFile)
+	if *secretName != DefaultSigningKeySecretName {
+		slog.Error("issuer: init-signing-key: refusing to write the signing key to any other Secret", "secret", *secretName, "only_accepted", DefaultSigningKeySecretName)
+		return 2
+	}
+	client, err := buildStore(getenv, *caFile, *tokenFile)
 	if err != nil {
 		slog.Error("issuer: init-signing-key: kube client", "err", err)
 		return 1

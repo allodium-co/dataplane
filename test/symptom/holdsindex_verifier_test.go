@@ -28,7 +28,7 @@ func newHeldFeedFixture(t *testing.T) heldFeedFixture {
 	t.Helper()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	repo := newTestReleaseRepo(t, now)
-	target := repo.publishRelease(sampleManifest("1.4.2", 10, release.KindFeature, 1), repo.targetKeys[:2], true)
+	target := repo.publishRelease(sampleManifest("1.4.2", 10, 1), repo.targetKeys[:2], true)
 	holdPath, err := releasetrust.HoldPath(target.Digest())
 	if err != nil {
 		t.Fatalf("hold path: %v", err)

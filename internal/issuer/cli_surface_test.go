@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"log/slog"
+	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -176,4 +178,72 @@ func TestSigningKeyCommandsNeverOutputPrivateKeyMaterial(t *testing.T) {
 		t.Error("init-signing-key with a damaged key = 0, want failure")
 	}
 	watch.assertAbsent(t, "failing init-signing-key", output.String())
+}
+
+func TestInitSigningKeyWritesNoOtherSecret(t *testing.T) {
+	chartArgs := []string{"--namespace", cliSurfaceNamespace, "--secret", "issuer-signing-keys", "--active-key-file", "active.pem", "--adopt-secret", "issuer-signing-key"}
+	namespaceArgs := []string{"--namespace", cliSurfaceNamespace}
+	withSecretFlag := func(name string) []string { return append(slices.Clone(namespaceArgs), "--secret", name) }
+	withSecretEnv := func(name string) func(string) string {
+		return func(key string) string {
+			if key == "ISSUER_SIGNING_KEY_SECRET" {
+				return name
+			}
+			return ""
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		getenv  func(string) string
+		refused bool
+	}{
+		{name: "default name", args: namespaceArgs, getenv: noEnv},
+		{name: "chart arguments", args: chartArgs, getenv: noEnv},
+		{name: "default name from the environment", args: namespaceArgs, getenv: withSecretEnv(DefaultSigningKeySecretName)},
+		{name: "another name by flag", args: withSecretFlag("readable-by-others"), getenv: noEnv, refused: true},
+		{name: "another name by environment", args: namespaceArgs, getenv: withSecretEnv("readable-by-others"), refused: true},
+		{name: "legacy name by flag", args: withSecretFlag(LegacySigningKeySecretName), getenv: noEnv, refused: true},
+		{name: "empty name by flag", args: withSecretFlag(""), getenv: noEnv, refused: true},
+		{name: "padded name by flag", args: withSecretFlag(" " + DefaultSigningKeySecretName), getenv: noEnv, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log bytes.Buffer
+			previousLogger := slog.Default()
+			t.Cleanup(func() { slog.SetDefault(previousLogger) })
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
+
+			store := newMemSecretStore()
+			built := 0
+			buildStore := func(func(string) string, string, string) (SecretStore, error) {
+				built++
+				return store, nil
+			}
+			if code := runInitSigningKeyWithBuilder(t.Context(), namespaceArgs, noEnv, buildStore); code != 0 {
+				t.Fatalf("first init-signing-key = %d, log=%s", code, log.String())
+			}
+			before := maps.Clone(store.secrets)
+			if _, found := before[memSecretKey(cliSurfaceNamespace, DefaultSigningKeySecretName)]; !found || len(before) != 1 {
+				t.Fatalf("the store holds %d Secrets after the first run, want only %s", len(before), DefaultSigningKeySecretName)
+			}
+			built = 0
+			log.Reset()
+
+			code := runInitSigningKeyWithBuilder(t.Context(), tc.args, tc.getenv, buildStore)
+
+			wantCode, wantBuilt := 0, 1
+			if tc.refused {
+				wantCode, wantBuilt = 2, 0
+			}
+			if code != wantCode || built != wantBuilt {
+				t.Errorf("exit = %d with %d clients built, want %d with %d, log=%s", code, built, wantCode, wantBuilt, log.String())
+			}
+			if tc.refused && !strings.Contains(log.String(), `"`+DefaultSigningKeySecretName+`"`) {
+				t.Errorf("log = %s, want it to name %s", log.String(), DefaultSigningKeySecretName)
+			}
+			if !reflect.DeepEqual(store.secrets, before) {
+				t.Errorf("the store holds %d Secrets or a changed one, want exactly what it held before", len(store.secrets))
+			}
+		})
+	}
 }

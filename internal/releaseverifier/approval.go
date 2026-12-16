@@ -16,8 +16,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 )
 
-const DefaultApprovalSoak = 72 * time.Hour
-
 var ErrApprovalAlreadyExists = errors.New("release approval already exists")
 
 type ReleaseApprovalStore interface {
@@ -216,7 +214,7 @@ func normalizeApproveOptions(opts ApproveOptions) (ApproveOptions, error) {
 		return ApproveOptions{}, errors.New("soak duration must be non-negative")
 	}
 	if !opts.SoakSet && opts.Soak == 0 {
-		opts.Soak = DefaultApprovalSoak
+		opts.Soak = DefaultSoak
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -240,6 +238,9 @@ func loadVerifiedRelease(ctx context.Context, releases ReleaseStore, version str
 }
 
 func validateVerifiedRelease(rel Release, version string) error {
+	if rel.Status.Phase == PhaseReplaced {
+		return replacedRefusal(rel)
+	}
 	if !rel.Status.Verified {
 		return fmt.Errorf("release %s is not verified (phase=%s reason=%s)", rel.Metadata.Name, rel.Status.Phase, rel.Status.Reason)
 	}

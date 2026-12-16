@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/alicebob/miniredis/v2 v2.40.0
-	github.com/allodium-co/contract v0.12.0
+	github.com/allodium-co/contract v0.13.0
 	github.com/envoyproxy/go-control-plane v0.14.0
 	github.com/envoyproxy/go-control-plane/envoy v1.40.0
 	github.com/fergusstrange/embedded-postgres v1.34.0

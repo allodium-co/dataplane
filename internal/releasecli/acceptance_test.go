@@ -63,7 +63,7 @@ func TestCLIStagingRepoAcceptedByReleaseTrust(t *testing.T) {
 		t.Fatalf("read pinned root: %v", err)
 	}
 
-	rawV1 := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
+	rawV1 := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
 	v1Path := filepath.Join(tmp, "1.4.0.json")
 	if err := os.WriteFile(v1Path, rawV1, 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
@@ -81,11 +81,10 @@ func TestCLIStagingRepoAcceptedByReleaseTrust(t *testing.T) {
 
 	repo := releasetrust.NewFSRepository(os.DirFS(f.repoDir))
 	baseReq := releasetrust.Request{
-		PinnedRoot:     pinnedRoot,
-		MinSequence:    1,
-		Channel:        release.ChannelStable,
-		RunningUpdater: 1,
-		Now:            func() time.Time { return f.now },
+		PinnedRoot:  pinnedRoot,
+		MinSequence: 1,
+		Channel:     release.ChannelStable,
+		Now:         func() time.Time { return f.now },
 	}
 
 	_, err = releasetrust.Verify(context.Background(), repo, baseReq)
@@ -170,7 +169,7 @@ func TestCLIStagingRepoAcceptedByReleaseTrust(t *testing.T) {
 	_, err = releasetrust.Verify(context.Background(), repo, baseReq)
 	assertRefusalReason(t, err, releasetrust.ReasonRevoked)
 
-	rawV2 := sampleManifestBytes(t, "1.4.1", 11, release.KindSecurity, "2222222222222222222222222222222222222222222222222222222222222222")
+	rawV2 := sampleManifestBytes(t, "1.4.1", 11, "2222222222222222222222222222222222222222222222222222222222222222")
 	v2Path := filepath.Join(tmp, "1.4.1.json")
 	if err := os.WriteFile(v2Path, rawV2, 0o600); err != nil {
 		t.Fatalf("write v2 manifest: %v", err)
@@ -281,7 +280,7 @@ func TestCLISigsumModesRoundTripThroughReleaseTrust(t *testing.T) {
 			t.Fatalf("ExtractRootSigsumConfig v1 = (%+v, %v, %v); want mode=warn", cfgV1, found, err)
 		}
 
-		rawV1 := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
+		rawV1 := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
 		v1Path := filepath.Join(tmp, "1.4.0.json")
 		if err := os.WriteFile(v1Path, rawV1, 0o600); err != nil {
 			t.Fatalf("write manifest: %v", err)
@@ -301,11 +300,10 @@ func TestCLISigsumModesRoundTripThroughReleaseTrust(t *testing.T) {
 
 		repo := releasetrust.NewFSRepository(os.DirFS(f.repoDir))
 		req := releasetrust.Request{
-			PinnedRoot:     pinnedRoot,
-			MinSequence:    1,
-			Channel:        release.ChannelStable,
-			RunningUpdater: 1,
-			Now:            func() time.Time { return f.now },
+			PinnedRoot:  pinnedRoot,
+			MinSequence: 1,
+			Channel:     release.ChannelStable,
+			Now:         func() time.Time { return f.now },
 		}
 		warnRes, err := releasetrust.Verify(context.Background(), repo, req)
 		if err != nil {

@@ -23,7 +23,7 @@ const (
 )
 
 const usage = `usage:
-  release-manifest generate --charts-dir DIR --version V --sequence N --channel C --kind K
+  release-manifest generate --charts-dir DIR --version V --sequence N --channel C
                             --source-repo R --source-tag T --source-commit SHA
                             [--values COMPONENT=FILE]... [--first-party-registry REG]
                             [--out FILE]
@@ -118,7 +118,6 @@ type generateFlags struct {
 	inputFlags
 	sequence int64
 	channel  string
-	kind     string
 	source   release.Source
 	out      string
 }
@@ -130,7 +129,6 @@ func parseGenerateFlags(args []string, stderr io.Writer) (generateFlags, Generat
 	f.bind(fs)
 	fs.Int64Var(&f.sequence, "sequence", 0, "release sequence")
 	fs.StringVar(&f.channel, "channel", "", "release channel")
-	fs.StringVar(&f.kind, "kind", string(release.KindFeature), "release kind (feature|security)")
 	fs.StringVar(&f.source.Repo, "source-repo", "", "source repository, owner/name")
 	fs.StringVar(&f.source.Tag, "source-tag", "", "source tag")
 	fs.StringVar(&f.source.Commit, "source-commit", "", "source commit SHA")
@@ -146,7 +144,6 @@ func parseGenerateFlags(args []string, stderr io.Writer) (generateFlags, Generat
 		Inputs:   in,
 		Sequence: f.sequence,
 		Channel:  release.Channel(f.channel),
-		Kind:     release.Kind(f.kind),
 		Source:   f.source,
 	}, nil
 }

@@ -234,7 +234,7 @@ func buildRealUmbrellaManifest(
 	storageRaw, storageChart := packageRepoUmbrellaTGZ(t, "deployments/common/allodium-dataplane-storage", []string{"charts/allodium-dataplane-postgres"}, version)
 	computeRaw, computeChart := packageRepoUmbrellaTGZ(t, "deployments/common/allodium-dataplane-compute", []string{"charts/polaris", "charts/allodium-agent"}, version)
 
-	m := sampleManifest(version, seq, release.KindFeature, 1)
+	m := sampleManifest(version, seq, 1)
 	m.Disruption = release.DisruptionNone
 	m.Requires.ConfigSchema = configSchema
 	m.Components = []release.Component{

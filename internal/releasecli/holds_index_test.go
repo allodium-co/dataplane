@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -31,7 +30,7 @@ func addSampleReleaseForHoldsTest(t *testing.T, f *stagingFixture, version strin
 	}
 	defer func() { _ = t2.Close() }()
 
-	raw := sampleManifestBytes(t, version, seq, release.KindFeature, imgHex)
+	raw := sampleManifestBytes(t, version, seq, imgHex)
 	res, err := AddRelease(context.Background(), AddReleaseOptions{
 		RepoDir:      f.repoDir,
 		RawManifest:  raw,
@@ -524,20 +523,12 @@ func TestHoldsIndexGoTUFClientCompatibilityAndLegacyUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read pinned root: %v", err)
 	}
-	installedRaw := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
-	var installed release.Manifest
-	if err := json.Unmarshal(installedRaw, &installed); err != nil {
-		t.Fatalf("unmarshal installed: %v", err)
-	}
-
 	verifyWithClientErr := func(state releasetrust.State) (releasetrust.Result, error) {
 		t.Helper()
-		state.InstalledManifest = &installed
 		return releasetrust.Verify(context.Background(), releasetrust.NewFSRepository(os.DirFS(f.repoDir)), releasetrust.Request{
 			PinnedRoot:     pinnedRoot,
 			MinSequence:    1,
 			Channel:        release.ChannelStable,
-			RunningUpdater: 1,
 			RunningVersion: "1.4.0",
 			State:          state,
 			Now:            func() time.Time { return f.now },

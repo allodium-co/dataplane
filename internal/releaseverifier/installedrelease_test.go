@@ -31,11 +31,13 @@ func TestK8sInstalledReleaseReader(t *testing.T) {
 		want    InstalledRelease
 		found   bool
 		wantErr bool
+
+		forbidden bool
 	}{
 		"applied":         {status: http.StatusOK, body: `{"status":{"applied":{"version":"1.4.2","sequence":8,"digest":"` + testDigest("a") + `"}}}`, want: applied, found: true},
 		"nothing applied": {status: http.StatusOK, body: `{"status":{"phase":"Idle"}}`},
 		"no state":        {status: http.StatusNotFound},
-		"not readable":    {status: http.StatusForbidden},
+		"not readable":    {status: http.StatusForbidden, wantErr: true, forbidden: true},
 		"server error":    {status: http.StatusInternalServerError, wantErr: true},
 		"garbage":         {status: http.StatusOK, body: "{", wantErr: true},
 	}
@@ -54,6 +56,9 @@ func TestK8sInstalledReleaseReader(t *testing.T) {
 			if got != tc.want || found != tc.found || (err != nil) != tc.wantErr {
 				t.Errorf("InstalledRelease = (%+v, %v, %v), want (%+v, %v, error %v)", got, found, err, tc.want, tc.found, tc.wantErr)
 			}
+			if errors.Is(err, ErrInstalledReleaseForbidden) != tc.forbidden {
+				t.Errorf("err = %v, want forbidden: %v", err, tc.forbidden)
+			}
 		})
 	}
 	srv := httptest.NewServer(http.NotFoundHandler())
@@ -67,7 +72,7 @@ func TestK8sInstalledReleaseReader(t *testing.T) {
 func TestInstalledReleaseStaysInTheAllowList(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	installed := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+	installed := twoMinorTestManifest("1.4.2", 8, 1, "a")
 	type setup struct {
 		feed   *testFeedRepo
 		cfg    *Config
@@ -96,7 +101,7 @@ func TestInstalledReleaseStaysInTheAllowList(t *testing.T) {
 			t.Parallel()
 			feed := newTestFeedRepo(t, now)
 			digest := feed.publish(installed, true, feed.targetKeys[:2]).Digest()
-			feed.publish(twoMinorTestManifest("1.5.0", 9, release.KindFeature, 1, "d"), true, feed.targetKeys[:2])
+			feed.publish(twoMinorTestManifest("1.5.0", 9, 1, "d"), true, feed.targetKeys[:2])
 			reader := &stubInstalledRelease{installed: InstalledRelease{Version: "1.4.2", Sequence: 8, Digest: digest}, found: true}
 			allowList := newMemAllowListStore(ImageAllowListSpec{})
 			cfg := Config{

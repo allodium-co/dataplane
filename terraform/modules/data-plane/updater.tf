@@ -637,18 +637,13 @@ resource "kubernetes_deployment" "updater" {
           }
 
           env {
-            name  = "VERIFIER_SECURITY_SOAK"
-            value = var.updater_security_soak
+            name  = "VERIFIER_SOAK"
+            value = var.updater_soak
           }
 
           env {
-            name  = "VERIFIER_FEATURE_SOAK"
-            value = var.updater_feature_soak
-          }
-
-          env {
-            name  = "VERIFIER_APPROVAL_SOAK"
-            value = var.updater_approval_soak
+            name  = "VERIFIER_MINOR_SOAK"
+            value = var.updater_minor_soak
           }
 
           dynamic "env" {

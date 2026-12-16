@@ -288,13 +288,12 @@ func (r *testReleaseRepo) writeRevocations(rl release.RevocationList, signers []
 	r.files[releasetrust.RevocationsPath] = raw
 }
 
-func sampleManifest(version string, seq int64, kind release.Kind, updaterVer int) release.Manifest {
+func sampleManifest(version string, seq int64, updaterVer int) release.Manifest {
 	return release.Manifest{
 		Schema:   release.CurrentSchemaVersion,
 		Version:  version,
 		Sequence: seq,
 		Channel:  release.ChannelStable,
-		Kind:     kind,
 		Source: release.Source{
 			Repo:   "allodium-co/dataplane",
 			Tag:    "v" + version,
@@ -587,7 +586,7 @@ func assertRefusal(t *testing.T, err error, want releasetrust.Reason) releasetru
 func TestReleaseTrustAcceptsValidRepositoryAndRefusesEachViolationWithDistinctReason(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	base := newTestReleaseRepo(t, now)
-	target := base.publishRelease(sampleManifest("1.4.2", 10, release.KindFeature, 1), base.targetKeys[:2], true)
+	target := base.publishRelease(sampleManifest("1.4.2", 10, 1), base.targetKeys[:2], true)
 
 	req := releasetrust.Request{
 		PinnedRoot:     base.pinnedRoot,
@@ -618,7 +617,7 @@ func TestReleaseTrustAcceptsValidRepositoryAndRefusesEachViolationWithDistinctRe
 
 	t.Run("one signature on targets", func(t *testing.T) {
 		bad := newTestReleaseRepo(t, now)
-		bad.publishRelease(sampleManifest("1.4.2", 10, release.KindFeature, 1), bad.targetKeys[:1], true)
+		bad.publishRelease(sampleManifest("1.4.2", 10, 1), bad.targetKeys[:1], true)
 		oneSigReq := req
 		oneSigReq.PinnedRoot = bad.pinnedRoot
 		ref := assertRefusal(t, mustVerifyErr(bad.httpRepo(), oneSigReq), releasetrust.ReasonInsufficientSignatures)
@@ -754,7 +753,7 @@ func TestReleaseTrustAcceptsValidRepositoryAndRefusesEachViolationWithDistinctRe
 func TestReleaseTrustAcceptsRootRotationAndPreservesRotatedTrust(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	repo := newTestReleaseRepo(t, now)
-	repo.publishRelease(sampleManifest("1.4.2", 10, release.KindFeature, 1), repo.targetKeys[:2], true)
+	repo.publishRelease(sampleManifest("1.4.2", 10, 1), repo.targetKeys[:2], true)
 
 	req := releasetrust.Request{
 		PinnedRoot:     repo.pinnedRoot,
@@ -786,11 +785,10 @@ func TestReleaseTrustAcceptsRootRotationAndPreservesRotatedTrust(t *testing.T) {
 		Expires: now.Add(30 * 24 * time.Hour).Format(time.RFC3339),
 		Revoked: []release.Revocation{},
 	}, newRootKeys[:2])
-	repo.publishRelease(sampleManifest("1.4.3", 11, release.KindSecurity, 1), newTargetKeys[1:], true)
+	repo.publishRelease(sampleManifest("1.4.3", 11, 1), newTargetKeys[1:], true)
 
 	nextReq := req
 	nextReq.State = first.State
-	nextReq.State.InstalledManifest = &first.Manifest
 	second, err := releasetrust.Verify(context.Background(), repo.httpRepo(), nextReq)
 	if err != nil {
 		t.Fatalf("verify after root rotation failed: %v", err)
@@ -809,7 +807,7 @@ func TestReleaseTrustAcceptsRootRotationAndPreservesRotatedTrust(t *testing.T) {
 func TestReleaseTrustRecoversFromRevokedReleaseWithReplacementFloor(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	repo := newTestReleaseRepo(t, now)
-	poisonedTarget := repo.publishRelease(sampleManifest("9.9.9", 999, release.KindFeature, 1), repo.targetKeys[:2], true)
+	poisonedTarget := repo.publishRelease(sampleManifest("9.9.9", 999, 1), repo.targetKeys[:2], true)
 
 	req := releasetrust.Request{
 		PinnedRoot:     repo.pinnedRoot,
@@ -849,12 +847,12 @@ func TestReleaseTrustRecoversFromRevokedReleaseWithReplacementFloor(t *testing.T
 
 	tooOldRepo := repo.clone()
 	tooOldRepo.targets = make(map[string]*metadata.TargetFiles)
-	tooOldRepo.publishRelease(sampleManifest("1.4.2", 10, release.KindFeature, 1), tooOldRepo.targetKeys[:2], true)
+	tooOldRepo.publishRelease(sampleManifest("1.4.2", 10, 1), tooOldRepo.targetKeys[:2], true)
 	assertRefusal(t, mustVerifyErr(tooOldRepo.httpRepo(), revokedOnlyReq), releasetrust.ReasonRollback)
 
 	recoveryRepo := repo.clone()
 	recoveryRepo.targets = make(map[string]*metadata.TargetFiles)
-	recoveryTarget := recoveryRepo.publishRelease(sampleManifest("1.4.3", 11, release.KindFeature, 1), recoveryRepo.targetKeys[:2], true)
+	recoveryTarget := recoveryRepo.publishRelease(sampleManifest("1.4.3", 11, 1), recoveryRepo.targetKeys[:2], true)
 	recovered, err := releasetrust.Verify(context.Background(), recoveryRepo.httpRepo(), revokedOnlyReq)
 	if err != nil {
 		t.Fatalf("recovery from revoked release failed: %v", err)
@@ -864,10 +862,10 @@ func TestReleaseTrustRecoversFromRevokedReleaseWithReplacementFloor(t *testing.T
 	}
 }
 
-func TestReleaseTrustEnforcesUpdaterVersionSecurityRulesAndRevocationFreshness(t *testing.T) {
+func TestReleaseTrustEnforcesUpdaterVersionAndRevocationFreshness(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	repo := newTestReleaseRepo(t, now)
-	repo.publishRelease(sampleManifest("1.4.2", 10, release.KindFeature, 1), repo.targetKeys[:2], true)
+	repo.publishRelease(sampleManifest("1.4.2", 10, 1), repo.targetKeys[:2], true)
 
 	req := releasetrust.Request{
 		PinnedRoot:     repo.pinnedRoot,
@@ -883,26 +881,11 @@ func TestReleaseTrustEnforcesUpdaterVersionSecurityRulesAndRevocationFreshness(t
 
 	t.Run("updater too old", func(t *testing.T) {
 		future := repo.clone()
-		future.publishRelease(sampleManifest("2.0.0", 11, release.KindFeature, 2), future.targetKeys[:2], true)
+		future.publishRelease(sampleManifest("2.0.0", 11, 2), future.targetKeys[:2], true)
 		err := mustVerifyErr(future.httpRepo(), req)
 		assertRefusal(t, err, releasetrust.ReasonUpdaterTooOld)
 		if !errors.Is(err, release.ErrUpdaterTooOld) {
 			t.Fatalf("expected wrapped release.ErrUpdaterTooOld, got %v", err)
-		}
-	})
-
-	t.Run("invalid security release transition refused", func(t *testing.T) {
-		badSec := repo.clone()
-		m := sampleManifest("1.4.3", 11, release.KindSecurity, 1)
-		m.Requires.CRDRevision = 1
-		badSec.publishRelease(m, badSec.targetKeys[:2], true)
-		secReq := req
-		secReq.State = installed.State
-		secReq.State.InstalledManifest = &installed.Manifest
-		err := mustVerifyErr(badSec.httpRepo(), secReq)
-		assertRefusal(t, err, releasetrust.ReasonInvalidManifest)
-		if !errors.Is(err, release.ErrInvalidSecurityRelease) {
-			t.Fatalf("expected wrapped release.ErrInvalidSecurityRelease, got %v", err)
 		}
 	})
 
@@ -962,7 +945,7 @@ func TestReleaseTrustHonoursRootConfiguredThresholdAndLogProofPolicy(t *testing.
 			Expires: now.Add(30 * 24 * time.Hour).Format(time.RFC3339),
 			Revoked: []release.Revocation{},
 		}, repo.rootKeys)
-		repo.publishRelease(sampleManifest("1.4.2", 10, release.KindFeature, 1), repo.targetKeys, true)
+		repo.publishRelease(sampleManifest("1.4.2", 10, 1), repo.targetKeys, true)
 
 		req := releasetrust.Request{
 			PinnedRoot:     repo.pinnedRoot,
@@ -991,7 +974,7 @@ func TestReleaseTrustHonoursRootConfiguredThresholdAndLogProofPolicy(t *testing.
 		repo.logMode = releasetrust.LogProofWarn
 		repo.writeRoot(1, now.Add(365*24*time.Hour), repo.rootKeys[:2])
 		repo.pinnedRoot = append([]byte(nil), repo.files["metadata/1.root.json"]...)
-		target := repo.publishRelease(sampleManifest("1.4.2", 10, release.KindFeature, 1), repo.targetKeys[:2], false)
+		target := repo.publishRelease(sampleManifest("1.4.2", 10, 1), repo.targetKeys[:2], false)
 
 		req := releasetrust.Request{
 			PinnedRoot:     repo.pinnedRoot,
@@ -1020,7 +1003,7 @@ func TestReleaseTrustHonoursRootConfiguredThresholdAndLogProofPolicy(t *testing.
 		}
 
 		validProofRepo := repo.clone()
-		validProofRepo.publishRelease(sampleManifest("1.4.2", 10, release.KindFeature, 1), validProofRepo.targetKeys[:2], true)
+		validProofRepo.publishRelease(sampleManifest("1.4.2", 10, 1), validProofRepo.targetKeys[:2], true)
 		cleanRes, err := releasetrust.Verify(context.Background(), validProofRepo.httpRepo(), req)
 		if err != nil || len(cleanRes.Warnings) != 0 {
 			t.Fatalf("valid proof in warn mode should yield zero warnings, got (warnings=%+v, err=%v)", cleanRes.Warnings, err)
@@ -1035,7 +1018,7 @@ func TestReleaseTrustHonoursRootConfiguredThresholdAndLogProofPolicy(t *testing.
 
 	t.Run("non-root signer cannot change log proof policy", func(t *testing.T) {
 		repo := newTestReleaseRepo(t, now)
-		target := repo.publishRelease(sampleManifest("1.4.2", 10, release.KindFeature, 1), repo.targetKeys[:2], false)
+		target := repo.publishRelease(sampleManifest("1.4.2", 10, 1), repo.targetKeys[:2], false)
 
 		req := releasetrust.Request{
 			PinnedRoot:     repo.pinnedRoot,
@@ -1336,13 +1319,12 @@ func (h *cliFeedHarness) fsRepo() releasetrust.Repository {
 	return releasetrust.NewFSRepository(os.DirFS(h.repoDir))
 }
 
-func (h *cliFeedHarness) requestFor(runningVersion string, installed *release.Manifest, state releasetrust.State) releasetrust.Request {
-	state.InstalledManifest = installed
+func (h *cliFeedHarness) requestFor(runningVersion string, state releasetrust.State) releasetrust.Request {
 	return releasetrust.Request{
 		PinnedRoot:     h.pinnedRoot,
 		MinSequence:    1,
 		Channel:        release.ChannelStable,
-		RunningUpdater: 1,
+		RunningUpdater: releasetrust.UpdaterVersion,
 		RunningVersion: runningVersion,
 		State:          state,
 		Now:            func() time.Time { return h.now },
@@ -1381,13 +1363,13 @@ func TestReleaseTrustTwoSupportedMinorsBackportAndRecovery(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	h := newCLIFeedHarness(t, now)
 
-	m142 := sampleManifest("1.4.2", 8, release.KindFeature, 1)
+	m142 := sampleManifest("1.4.2", 8, releasetrust.UpdaterVersion)
 	m142.Requires.CRDRevision = 1
-	m151 := sampleManifest("1.5.1", 10, release.KindFeature, 1)
+	m151 := sampleManifest("1.5.1", 10, releasetrust.UpdaterVersion)
 	m151.Requires.CRDRevision = 2
-	m143 := sampleManifest("1.4.3", 11, release.KindSecurity, 1)
+	m143 := sampleManifest("1.4.3", 11, releasetrust.UpdaterVersion)
 	m143.Requires.CRDRevision = 1
-	m152 := sampleManifest("1.5.2", 12, release.KindSecurity, 1)
+	m152 := sampleManifest("1.5.2", 12, releasetrust.UpdaterVersion)
 	m152.Requires.CRDRevision = 2
 
 	d142 := h.publish(m142)
@@ -1395,55 +1377,55 @@ func TestReleaseTrustTwoSupportedMinorsBackportAndRecovery(t *testing.T) {
 	h.publish(m143)
 	h.verifyRepo()
 
-	assertNoCandidates(t, "1.5.1 before 1.5.2", h.verifyOK(h.requestFor("1.5.1", &m151, releasetrust.State{})))
+	assertNoCandidates(t, "1.5.1 before 1.5.2", h.verifyOK(h.requestFor("1.5.1", releasetrust.State{})))
 
-	poll142 := h.verifyOK(h.requestFor("1.4.2", &m142, releasetrust.State{}))
+	poll142 := h.verifyOK(h.requestFor("1.4.2", releasetrust.State{}))
 	if len(poll142.Candidates) != 2 {
 		t.Fatalf("1.4.2 first poll: got %d candidates, want 2", len(poll142.Candidates))
 	}
 	assertCandidateSlot(t, "1.4.2 first poll same-minor", poll142.SameMinor, "1.4.3", 11)
 	assertCandidateSlot(t, "1.4.2 first poll next-minor", poll142.NextMinor, "1.5.1", 10)
 
-	poll142Again := h.verifyOK(h.requestFor("1.4.2", &m142, poll142.State))
+	poll142Again := h.verifyOK(h.requestFor("1.4.2", poll142.State))
 	if len(poll142Again.Candidates) != 2 {
 		t.Fatalf("1.4.2 second poll: got %d candidates, want 2", len(poll142Again.Candidates))
 	}
 	assertCandidateSlot(t, "1.4.2 second poll same-minor", poll142Again.SameMinor, "1.4.3", 11)
 	assertCandidateSlot(t, "1.4.2 second poll next-minor", poll142Again.NextMinor, "1.5.1", 10)
 
-	assertNoCandidates(t, "1.4.3 before 1.5.2", h.verifyOK(h.requestFor("1.4.3", &m143, releasetrust.State{})))
+	assertNoCandidates(t, "1.4.3 before 1.5.2", h.verifyOK(h.requestFor("1.4.3", releasetrust.State{})))
 
 	h.publish(m152)
 	h.verifyRepo()
 
-	poll143After152 := h.verifyOK(h.requestFor("1.4.3", &m143, releasetrust.State{}))
+	poll143After152 := h.verifyOK(h.requestFor("1.4.3", releasetrust.State{}))
 	if len(poll143After152.Candidates) != 1 || poll143After152.SameMinor != nil {
 		t.Fatalf("1.4.3 after 1.5.2: expected 1 next-minor candidate, got len=%d same=%v", len(poll143After152.Candidates), poll143After152.SameMinor)
 	}
 	assertCandidateSlot(t, "1.4.3 after 1.5.2 next-minor", poll143After152.NextMinor, "1.5.2", 12)
 
-	poll151After152 := h.verifyOK(h.requestFor("1.5.1", &m151, releasetrust.State{}))
+	poll151After152 := h.verifyOK(h.requestFor("1.5.1", releasetrust.State{}))
 	if len(poll151After152.Candidates) != 1 || poll151After152.NextMinor != nil {
 		t.Fatalf("1.5.1 after 1.5.2: expected 1 same-minor candidate, got len=%d next=%v", len(poll151After152.Candidates), poll151After152.NextMinor)
 	}
 	assertCandidateSlot(t, "1.5.1 after 1.5.2 same-minor", poll151After152.SameMinor, "1.5.2", 12)
 
-	h.revoke(d142, "1.4.2", 8, 11, "critical security defect in 1.4.2")
+	h.revoke(d142, "1.4.2", 8, 11, "critical defect in 1.4.2")
 	revoked142State := releasetrust.State{LastSeenDigest: d142, LastSeenSequence: 8}
-	rec142 := h.verifyOK(h.requestFor("1.4.2", &m142, revoked142State))
+	rec142 := h.verifyOK(h.requestFor("1.4.2", revoked142State))
 	if len(rec142.Candidates) != 2 {
 		t.Fatalf("revoked 1.4.2 recovery: got %d candidates, want 2", len(rec142.Candidates))
 	}
 	assertCandidateSlot(t, "revoked 1.4.2 same-minor", rec142.SameMinor, "1.4.3", 11)
 	assertCandidateSlot(t, "revoked 1.4.2 next-minor", rec142.NextMinor, "1.5.2", 12)
 
-	explicit151 := h.requestFor("1.4.2", &m142, revoked142State)
+	explicit151 := h.requestFor("1.4.2", revoked142State)
 	explicit151.TargetPath = "releases/stable/1.5.1.json"
 	assertRefusal(t, mustVerifyErr(h.fsRepo(), explicit151), releasetrust.ReasonRollback)
 
-	h.revoke(d151, "1.5.1", 10, 12, "critical security defect in 1.5.1")
+	h.revoke(d151, "1.5.1", 10, 12, "critical defect in 1.5.1")
 	revoked151State := releasetrust.State{LastSeenDigest: d151, LastSeenSequence: 10}
-	rec151 := h.verifyOK(h.requestFor("1.5.1", &m151, revoked151State))
+	rec151 := h.verifyOK(h.requestFor("1.5.1", revoked151State))
 	if len(rec151.Candidates) != 1 || rec151.NextMinor != nil {
 		t.Fatalf("revoked 1.5.1 recovery: expected 1 same-minor candidate, got len=%d next=%v", len(rec151.Candidates), rec151.NextMinor)
 	}

@@ -39,6 +39,7 @@ object:
       app.kubernetes.io/component: valkey
   spec:
     serviceAccountName: allodium-issuer-key-rotator
+    enableServiceLinks: false
     automountServiceAccountToken: true
     containers:
       - name: valkey

@@ -5,9 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
@@ -24,7 +22,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/k8stest"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
-	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
 
 type policyGateHarness struct {
@@ -36,6 +33,7 @@ type policyGateHarness struct {
 	saClient  *k8sclient.Client
 	allowKey  string
 	now       time.Time
+	httpRepo  releasetrust.Repository
 	verifier  *releaseverifier.Verifier
 }
 
@@ -66,15 +64,25 @@ func newPolicyGateHarness(
 		now:       initialNow.UTC().Truncate(time.Second),
 
 		pinnedRoot: repo.pinnedRoot,
+		httpRepo:   httpRepo,
 	}
+	h.startVerifier(cfg)
+	return h
+}
 
-	cfg.PinnedRoot = repo.pinnedRoot
+func (h *policyGateHarness) startVerifier(cfg releaseverifier.Config) {
+	h.t.Helper()
+	saClient, updaterNS, computeNS, httpRepo := h.saClient, h.updaterNS, h.computeNS, h.httpRepo
+	cfg.PinnedRoot = h.pinnedRoot
 	cfg.Channel = release.ChannelStable
 	cfg.PlatformNamespaces = []string{computeNS}
 	cfg.Render = releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)}
 	cfg.AllowList = releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListObjectName)
 	cfg.Pods = releaseverifier.NewK8sPodReader(saClient)
 	cfg.Approvals = releaseverifier.NewK8sReleaseApprovalStore(saClient, updaterNS)
+	if cfg.Installed == nil {
+		cfg.Installed = releaseverifier.NewK8sInstalledReleaseReader(saClient, updaterNS)
+	}
 	cfg.PolicyGate = nil
 	cfg.Now = func() time.Time { return h.now }
 
@@ -88,10 +96,9 @@ func newPolicyGateHarness(
 		releaseverifier.NewMetrics(),
 	)
 	if err != nil {
-		t.Fatalf("NewVerifier: %v", err)
+		h.t.Fatalf("NewVerifier: %v", err)
 	}
 	h.verifier = v
-	return h
 }
 
 func (h *policyGateHarness) pollAt(at time.Time) releaseverifier.Release {
@@ -204,49 +211,6 @@ func writeHoldToLiveFeed(t *testing.T, lfs *liveFeedServer, hold releasetrust.Ho
 	lfs.mu.Unlock()
 }
 
-func publishUnvalidatedManifest(t *testing.T, repo *testReleaseRepo, m release.Manifest, expiryUntil time.Time) release.Digest {
-	t.Helper()
-	rawManifest, err := json.Marshal(m)
-	if err != nil {
-		t.Fatalf("marshal raw manifest: %v", err)
-	}
-	targetPath, err := release.TargetPath(m.Channel, m.Version)
-	if err != nil {
-		t.Fatalf("TargetPath: %v", err)
-	}
-	proofPath, err := release.SigsumProofPath(m.Channel, m.Version)
-	if err != nil {
-		t.Fatalf("SigsumProofPath: %v", err)
-	}
-	sum := sha256.Sum256(rawManifest)
-	hexSum := hex.EncodeToString(sum[:])
-	custom := release.TargetCustom{
-		Schema:          m.Schema,
-		Version:         m.Version,
-		Sequence:        m.Sequence,
-		Channel:         m.Channel,
-		Kind:            m.Kind,
-		RequiresUpdater: m.Requires.Updater,
-		SigsumProof:     proofPath,
-	}
-	customBytes, err := json.Marshal(custom)
-	if err != nil {
-		t.Fatalf("marshal custom: %v", err)
-	}
-	rawCustom := json.RawMessage(customBytes)
-	repo.targets[targetPath] = &metadata.TargetFiles{
-		Length: int64(len(rawManifest)),
-		Hashes: metadata.Hashes{release.HashSHA256: sum[:]},
-		Custom: &rawCustom,
-	}
-	idx := strings.LastIndex(targetPath, "/")
-	hashedPath := targetPath[:idx+1] + hexSum + "." + targetPath[idx+1:]
-	repo.files["targets/"+hashedPath] = rawManifest
-	repo.files["targets/"+proofPath] = repo.sigsum.prove(t, rawManifest)
-	extendPolicyRepoExpiry(repo, expiryUntil)
-	return release.Digest("sha256:" + hexSum)
-}
-
 func generateECDSAP256CosignKey(t *testing.T) (*ecdsa.PrivateKey, string) {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -261,7 +225,7 @@ func generateECDSAP256CosignKey(t *testing.T) (*ecdsa.PrivateKey, string) {
 	return priv, string(pemBytes)
 }
 
-func TestPolicyGateModesSecurityAutoAutoApproveAndManual(t *testing.T) {
+func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 
 	img141 := "sha256:" + strings.Repeat("1", 64)
@@ -269,10 +233,10 @@ func TestPolicyGateModesSecurityAutoAutoApproveAndManual(t *testing.T) {
 	img143 := "sha256:" + strings.Repeat("3", 64)
 	img151 := "sha256:" + strings.Repeat("4", 64)
 
-	m141 := twoMinorVerifierManifest("1.4.1", 7, release.KindFeature, 1, img141)
-	m142 := twoMinorVerifierManifest("1.4.2", 8, release.KindFeature, 1, img142)
-	m151 := twoMinorVerifierManifest("1.5.1", 10, release.KindFeature, 1, img151)
-	m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
+	m141 := twoMinorVerifierManifest("1.4.1", 7, 1, img141)
+	m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
+	m151 := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
+	m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
 
 	repo := newTestReleaseRepo(t, t0)
 	repo.publishRelease(m141, repo.targetKeys[:2], true)
@@ -283,9 +247,9 @@ func TestPolicyGateModesSecurityAutoAutoApproveAndManual(t *testing.T) {
 
 	_, httpRepo := newLiveFeedServer(t, repo)
 
-	t.Run("security-auto", func(t *testing.T) {
+	t.Run("patch-auto", func(t *testing.T) {
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
 			RunningVersion:    "1.4.2",
 			InstalledManifest: &m142,
 		})
@@ -424,7 +388,7 @@ func TestPolicyGateModesSecurityAutoAutoApproveAndManual(t *testing.T) {
 	})
 }
 
-func TestPolicyGateBackdatedReleaseAndSecurityWithMigrationWaitFullSoak(t *testing.T) {
+func TestPolicyGateBackdatedReleaseAndExpandMigrationWaitFullSoak(t *testing.T) {
 	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 
 	img142 := "sha256:" + strings.Repeat("a", 64)
@@ -434,8 +398,8 @@ func TestPolicyGateBackdatedReleaseAndSecurityWithMigrationWaitFullSoak(t *testi
 	t.Run("backdated-release-counts-from-first-verified", func(t *testing.T) {
 		signedAt := t0.Add(-10 * 24 * time.Hour)
 		repo := newTestReleaseRepo(t, signedAt)
-		m142 := twoMinorVerifierManifest("1.4.2", 8, release.KindFeature, 1, img142)
-		m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
+		m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
+		m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
 		repo.publishRelease(m143, repo.targetKeys[:2], true)
 		repo.signTargetsSnapshotTimestamp(
@@ -447,7 +411,7 @@ func TestPolicyGateBackdatedReleaseAndSecurityWithMigrationWaitFullSoak(t *testi
 
 		_, httpRepo := newLiveFeedServer(t, repo)
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
 			RunningVersion:    "1.4.2",
 			InstalledManifest: &m142,
 		})
@@ -469,42 +433,10 @@ func TestPolicyGateBackdatedReleaseAndSecurityWithMigrationWaitFullSoak(t *testi
 		h.assertAllowList(img142, img143)
 	})
 
-	t.Run("security-labelled-manifest-with-expand-migration-refused-by-trust-and-downgraded-by-gate", func(t *testing.T) {
+	t.Run("patch-with-expand-migration-waits-for-the-patch-soak-and-minor-for-its-own", func(t *testing.T) {
 		repo := newTestReleaseRepo(t, t0)
-		m142 := twoMinorVerifierManifest("1.4.2", 8, release.KindFeature, 1, img142)
-		m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
-		m143.Migrations = []release.Migration{{
-			ID:        "expand-001",
-			Component: "agent",
-			Database:  "polaris",
-			Job:       "polaris-expand",
-			Class:     release.MigrationExpand,
-		}}
-		repo.publishRelease(m142, repo.targetKeys[:2], true)
-		publishUnvalidatedManifest(t, repo, m143, t0.Add(30*24*time.Hour))
-
-		_, httpRepo := newLiveFeedServer(t, repo)
-		for _, policy := range []releaseverifier.UpdatePolicy{
-			releaseverifier.UpdatePolicySecurityAuto,
-			releaseverifier.UpdatePolicyAuto,
-		} {
-			h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-				UpdatePolicy:      policy,
-				RunningVersion:    "1.4.2",
-				InstalledManifest: &m142,
-			})
-			refused := h.pollAt(t0.Add(168 * time.Hour))
-			if refused.Status.Phase != releaseverifier.PhaseRefused || refused.Status.Reason != string(releasetrust.ReasonInvalidManifest) {
-				t.Fatalf("policy=%s security+migration status = %+v, want Refused/invalid_manifest", policy, refused.Status)
-			}
-			h.assertAllowList(img142)
-		}
-	})
-
-	t.Run("cross-minor-security-release-and-feature-migration-wait-full-soak", func(t *testing.T) {
-		repo := newTestReleaseRepo(t, t0)
-		m142 := twoMinorVerifierManifest("1.4.2", 8, release.KindFeature, 1, img142)
-		m143Mig := twoMinorVerifierManifest("1.4.3", 11, release.KindFeature, 1, img143)
+		m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
+		m143Mig := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
 		m143Mig.Migrations = []release.Migration{{
 			ID:        "expand-001",
 			Component: "agent",
@@ -512,28 +444,25 @@ func TestPolicyGateBackdatedReleaseAndSecurityWithMigrationWaitFullSoak(t *testi
 			Job:       "polaris-expand",
 			Class:     release.MigrationExpand,
 		}}
-		m152Sec := twoMinorVerifierManifest("1.5.2", 12, release.KindSecurity, 1, img152)
+		m152 := twoMinorVerifierManifest("1.5.2", 12, 1, img152)
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
 		repo.publishRelease(m143Mig, repo.targetKeys[:2], true)
-		repo.publishRelease(m152Sec, repo.targetKeys[:2], true)
+		repo.publishRelease(m152, repo.targetKeys[:2], true)
 		extendPolicyRepoExpiry(repo, t0.Add(30*24*time.Hour))
 
 		_, httpRepo := newLiveFeedServer(t, repo)
 
-		hSecAuto := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+		hPatchAuto := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
+			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
 			RunningVersion:    "1.4.2",
 			InstalledManifest: &m142,
 		})
-		hSecAuto.pollAt(t0)
-		hSecAuto.pollAt(t0.Add(72 * time.Hour))
-		hSecAuto.assertAllowList(img142)
-		rel152SecAuto := hSecAuto.release("release-1.5.2")
-		if rel152SecAuto.Status.Kind != string(release.KindFeature) || rel152SecAuto.Status.DeclaredKind != string(release.KindSecurity) {
-			t.Fatalf("release-1.5.2 kind=%q declaredKind=%q, want feature/security", rel152SecAuto.Status.Kind, rel152SecAuto.Status.DeclaredKind)
-		}
-		assertGate(t, rel152SecAuto, false, releaseverifier.WaitReasonApproval)
-		assertGate(t, hSecAuto.release("release-1.4.3"), false, releaseverifier.WaitReasonApproval)
+		hPatchAuto.pollAt(t0)
+		hPatchAuto.pollAt(t0.Add(72 * time.Hour))
+		hPatchAuto.assertAllowList(img142, img143)
+		rel152PatchAuto := hPatchAuto.release("release-1.5.2")
+		assertGate(t, rel152PatchAuto, false, releaseverifier.WaitReasonApproval)
+		assertGate(t, hPatchAuto.release("release-1.4.3"), true)
 
 		hAuto := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
 			UpdatePolicy:      releaseverifier.UpdatePolicyAuto,
@@ -542,13 +471,10 @@ func TestPolicyGateBackdatedReleaseAndSecurityWithMigrationWaitFullSoak(t *testi
 		})
 		hAuto.pollAt(t0)
 		hAuto.pollAt(t0.Add(72 * time.Hour))
-		hAuto.assertAllowList(img142)
+		hAuto.assertAllowList(img142, img143)
 		rel152Auto := hAuto.release("release-1.5.2")
-		if rel152Auto.Status.Kind != string(release.KindFeature) || rel152Auto.Status.DeclaredKind != string(release.KindSecurity) {
-			t.Fatalf("auto release-1.5.2 kind=%q declaredKind=%q, want feature/security", rel152Auto.Status.Kind, rel152Auto.Status.DeclaredKind)
-		}
 		assertGate(t, rel152Auto, false, releaseverifier.WaitReasonSoak)
-		assertGate(t, hAuto.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
+		assertGate(t, hAuto.release("release-1.4.3"), true)
 
 		hAuto.pollAt(t0.Add(168 * time.Hour))
 		hAuto.assertAllowList(img142, img143, img152)
@@ -561,8 +487,8 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	img142 := "sha256:" + strings.Repeat("5", 64)
 	img143 := "sha256:" + strings.Repeat("6", 64)
-	m142 := twoMinorVerifierManifest("1.4.2", 8, release.KindFeature, 1, img142)
-	m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
+	m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
+	m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
 
 	newPairRepo := func(t *testing.T) (*testReleaseRepo, *liveFeedServer, releasetrust.Repository, release.Digest) {
 		t.Helper()
@@ -673,7 +599,7 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 	t.Run("hold-after-promotion-preserves-allowlist", func(t *testing.T) {
 		repo, lfs, httpRepo, d143 := newPairRepo(t)
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
 			RunningVersion:    "1.4.2",
 			InstalledManifest: &m142,
 		})
@@ -706,7 +632,7 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 			Expires:  t0.Add(8 * 24 * time.Hour).Format(time.RFC3339),
 		}, false)
 		hCap := newPolicyGateHarness(t, repoCap, httpRepoCap, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
 			RunningVersion:    "1.4.2",
 			InstalledManifest: &m142,
 		})
@@ -725,7 +651,7 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 			Expires:  t0.Add(72*time.Hour + 24*time.Hour).Format(time.RFC3339),
 		}, true)
 		hSkew := newPolicyGateHarness(t, repoSkew, httpRepoSkew, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
 			RunningVersion:    "1.4.2",
 			InstalledManifest: &m142,
 		})
@@ -745,11 +671,11 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	img143 := "sha256:" + strings.Repeat("3", 64)
 	img151 := "sha256:" + strings.Repeat("4", 64)
 
-	m141 := twoMinorVerifierManifest("1.4.1", 7, release.KindFeature, 1, img141)
-	m142 := twoMinorVerifierManifest("1.4.2", 8, release.KindFeature, 1, img142)
+	m141 := twoMinorVerifierManifest("1.4.1", 7, 1, img141)
+	m142 := twoMinorVerifierManifest("1.4.2", 8, 1, img142)
 
 	t.Run("ring-delay-48h-and-0h", func(t *testing.T) {
-		mDelay48 := twoMinorVerifierManifest("1.5.1", 10, release.KindFeature, 1, img151)
+		mDelay48 := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
 		mDelay48.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
 		repo48 := newTestReleaseRepo(t, t0)
 		repo48.publishRelease(m142, repo48.targetKeys[:2], true)
@@ -780,7 +706,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		assertGate(t, h48.release("release-1.5.1"), true)
 		h48.assertAllowList(img142, img151)
 
-		mDelay0 := twoMinorVerifierManifest("1.5.1", 10, release.KindFeature, 1, img151)
+		mDelay0 := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
 		mDelay0.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 0}}
 		repo0 := newTestReleaseRepo(t, t0)
 		repo0.publishRelease(m142, repo0.targetKeys[:2], true)
@@ -803,31 +729,31 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		assertGate(t, h0.release("release-1.5.1"), true)
 		h0.assertAllowList(img142, img151)
 
-		mSecDelay48 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
-		mSecDelay48.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
-		repoSec := newTestReleaseRepo(t, t0)
-		repoSec.publishRelease(m142, repoSec.targetKeys[:2], true)
-		repoSec.publishRelease(mSecDelay48, repoSec.targetKeys[:2], true)
-		extendPolicyRepoExpiry(repoSec, t0.Add(30*24*time.Hour))
-		_, httpRepoSec := newLiveFeedServer(t, repoSec)
+		mPatchDelay48 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
+		mPatchDelay48.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
+		repoPatch := newTestReleaseRepo(t, t0)
+		repoPatch.publishRelease(m142, repoPatch.targetKeys[:2], true)
+		repoPatch.publishRelease(mPatchDelay48, repoPatch.targetKeys[:2], true)
+		extendPolicyRepoExpiry(repoPatch, t0.Add(30*24*time.Hour))
+		_, httpRepoPatch := newLiveFeedServer(t, repoPatch)
 
-		hSec := newPolicyGateHarness(t, repoSec, httpRepoSec, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+		hPatch := newPolicyGateHarness(t, repoPatch, httpRepoPatch, t0, img142, releaseverifier.Config{
+			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
 			Ring:              release.RingStandard,
 			RunningVersion:    "1.4.2",
 			InstalledManifest: &m142,
 		})
-		hSec.pollAt(t0)
-		relSec0 := hSec.release("release-1.4.3")
-		if relSec0.Status.Gate.RingDelayHours != 0 {
-			t.Fatalf("security ringDelayHours = %d, want 0", relSec0.Status.Gate.RingDelayHours)
+		hPatch.pollAt(t0)
+		relPatch0 := hPatch.release("release-1.4.3")
+		if relPatch0.Status.Gate.RingDelayHours != 0 {
+			t.Fatalf("patch ringDelayHours = %d, want 0", relPatch0.Status.Gate.RingDelayHours)
 		}
-		assertGate(t, relSec0, false, releaseverifier.WaitReasonSoak)
-		hSec.pollAt(t0.Add(72 * time.Hour))
-		assertGate(t, hSec.release("release-1.4.3"), true)
-		hSec.assertAllowList(img142, img143)
+		assertGate(t, relPatch0, false, releaseverifier.WaitReasonSoak)
+		hPatch.pollAt(t0.Add(72 * time.Hour))
+		assertGate(t, hPatch.release("release-1.4.3"), true)
+		hPatch.assertAllowList(img142, img143)
 
-		mOverflow := twoMinorVerifierManifest("1.5.1", 10, release.KindFeature, 1, img151)
+		mOverflow := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
 		mOverflow.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 2562048}}
 		repoOv := newTestReleaseRepo(t, t0)
 		repoOv.publishRelease(m142, repoOv.targetKeys[:2], true)
@@ -850,7 +776,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	})
 
 	t.Run("irreversible-migration-under-auto", func(t *testing.T) {
-		mIrrev := twoMinorVerifierManifest("1.5.1", 10, release.KindFeature, 1, img151)
+		mIrrev := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
 		mIrrev.Migrations = []release.Migration{{
 			ID:        "drop-legacy-cols",
 			Component: "agent",
@@ -884,7 +810,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	})
 
 	t.Run("fresh-install-zero-soak-and-hold", func(t *testing.T) {
-		mFresh := twoMinorVerifierManifest("1.5.1", 10, release.KindFeature, 1, img151)
+		mFresh := twoMinorVerifierManifest("1.5.1", 10, 1, img151)
 		mFresh.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
 		repo := newTestReleaseRepo(t, t0)
 		tgtFresh := repo.publishRelease(mFresh, repo.targetKeys[:2], true)
@@ -892,7 +818,8 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		lfs, httpRepo := newLiveFeedServer(t, repo)
 
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, "", releaseverifier.Config{
-			UpdatePolicy: releaseverifier.UpdatePolicyAuto,
+			UpdatePolicy:   releaseverifier.UpdatePolicyAuto,
+			ReleaseVersion: "1.5.1",
 		})
 		h.pollAt(t0)
 		assertGate(t, h.release("release-1.5.1"), true)
@@ -906,7 +833,8 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			Expires:  t0.Add(48 * time.Hour).Format(time.RFC3339),
 		}, true)
 		hHeld := newPolicyGateHarness(t, repo, httpRepo, t0, "", releaseverifier.Config{
-			UpdatePolicy: releaseverifier.UpdatePolicyAuto,
+			UpdatePolicy:   releaseverifier.UpdatePolicyAuto,
+			ReleaseVersion: "1.5.1",
 		})
 		refused := hHeld.pollAt(t0)
 		if refused.Status.Phase != releaseverifier.PhaseRefused || refused.Status.Reason != string(releasetrust.ReasonHeld) {
@@ -920,7 +848,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		priv2, pem2 := generateECDSAP256CosignKey(t)
 		unknownPriv, _ := generateECDSAP256CosignKey(t)
 
-		m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
+		m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
 		repo := newTestReleaseRepo(t, t0)
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
 		tgt143 := repo.publishRelease(m143, repo.targetKeys[:2], true)
@@ -995,7 +923,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 
 	t.Run("clock-skew-against-envtest-date-header", func(t *testing.T) {
 		realBase := time.Now().UTC().Truncate(time.Second)
-		m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
+		m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
 		repo := newTestReleaseRepo(t, realBase.Add(-80*time.Hour))
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
 		repo.publishRelease(m143, repo.targetKeys[:2], true)
@@ -1014,7 +942,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			releaseverifier.Config{
 				PinnedRoot:         repo.pinnedRoot,
 				Channel:            release.ChannelStable,
-				UpdatePolicy:       releaseverifier.UpdatePolicySecurityAuto,
+				UpdatePolicy:       releaseverifier.UpdatePolicyPatchAuto,
 				RunningVersion:     "1.4.2",
 				InstalledManifest:  &m142,
 				PlatformNamespaces: []string{computeNS},
@@ -1096,7 +1024,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	})
 
 	t.Run("clock-skew-full-soak-after-alignment", func(t *testing.T) {
-		m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
+		m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
 		repo := newTestReleaseRepo(t, t0.Add(-10*24*time.Hour))
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
 		repo.publishRelease(m143, repo.targetKeys[:2], true)
@@ -1106,7 +1034,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		serverNow := t0
 		srvClock := symptomServerClockFunc(func() time.Time { return serverNow })
 		h := newPolicyGateHarness(t, repo, httpRepo, t0.Add(-7*24*time.Hour), img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
 			RunningVersion:    "1.4.2",
 			InstalledManifest: &m142,
 			ServerClock:       srvClock,
@@ -1141,7 +1069,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	})
 
 	t.Run("allowlist-retains-current-and-previous-and-never-shrinks", func(t *testing.T) {
-		m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
+		m143 := twoMinorVerifierManifest("1.4.3", 11, 1, img143)
 		repo := newTestReleaseRepo(t, t0)
 		repo.publishRelease(m141, repo.targetKeys[:2], true)
 		repo.publishRelease(m142, repo.targetKeys[:2], true)
@@ -1150,7 +1078,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		_, httpRepo := newLiveFeedServer(t, repo)
 
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
 			RunningVersion:    "1.4.2",
 			InstalledManifest: &m142,
 			PreviousManifest:  &m141,
@@ -1186,9 +1114,8 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		for _, varName := range []string{
 			"release_version",
 			"updater_ring",
-			"updater_security_soak",
-			"updater_feature_soak",
-			"updater_approval_soak",
+			"updater_soak",
+			"updater_minor_soak",
 			"updater_cosign_public_keys",
 		} {
 			extractHCLBlock(t, varsTF, `variable "`+varName+`"`)
@@ -1199,9 +1126,8 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			"VERIFIER_UPDATE_POLICY":   "var.update_policy",
 			"VERIFIER_RELEASE_VERSION": "var.release_version",
 			"VERIFIER_RING":            "var.updater_ring",
-			"VERIFIER_SECURITY_SOAK":   "var.updater_security_soak",
-			"VERIFIER_FEATURE_SOAK":    "var.updater_feature_soak",
-			"VERIFIER_APPROVAL_SOAK":   "var.updater_approval_soak",
+			"VERIFIER_SOAK":            "var.updater_soak",
+			"VERIFIER_MINOR_SOAK":      "var.updater_minor_soak",
 		}
 		for envName, expr := range envBindings {
 			pat := regexp.MustCompile(`(?s)env\s*\{\s*name\s*=\s*"` + regexp.QuoteMeta(envName) + `"\s*value\s*=\s*` + regexp.QuoteMeta(expr) + `\s*\}`)

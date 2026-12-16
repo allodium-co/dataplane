@@ -399,6 +399,7 @@ func newApplierHarnessOnRoot(t *testing.T, mode releasetrust.LogProofMode, confi
 		PinnedRoot:       h.repo.pinnedRoot,
 		Channel:          release.ChannelStable,
 		Policy:           releaseverifier.UpdatePolicyAuto,
+		ReleaseVersion:   "1.0.0",
 		Namespace:        h.updaterNS,
 		Render:           releaseverifier.RenderOptions{NamespaceMap: h.namespaceMap()},
 		Holder:           applierHolder,
@@ -473,6 +474,10 @@ func (h *applierHarness) newApplier(cfg releaseapplier.Config) *releaseapplier.A
 		h.t.Fatalf("NewApplier: %v", err)
 	}
 	return applier
+}
+
+func installing(version string) func(*releaseapplier.Config) {
+	return func(cfg *releaseapplier.Config) { cfg.ReleaseVersion = version }
 }
 
 func (h *applierHarness) restart(configure ...func(*releaseapplier.Config)) {
@@ -594,7 +599,7 @@ func packTestChart(t *testing.T, version string, templates map[string]string) ([
 func (h *applierHarness) publish(version string, sequence int64, changes ...func(*testRelease)) release.Digest {
 	h.t.Helper()
 	r := &testRelease{
-		manifest: sampleManifest(version, sequence, release.KindFeature, 1),
+		manifest: sampleManifest(version, sequence, 1),
 		templates: map[string]string{
 			"settings": settingsYAML,
 			"claim":    claimYAML,
