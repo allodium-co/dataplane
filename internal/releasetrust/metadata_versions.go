@@ -111,8 +111,7 @@ func (o onlineRoleVersion) check(role string, floor onlineRoleVersion) error {
 }
 
 func (o onlineRoleVersion) combinedWith(older onlineRoleVersion) onlineRoleVersion {
-	unseen := o.version == 0
-	if unseen || (o.keys == older.keys && o.version < older.version) {
+	if o.keys == "" || (o.keys == older.keys && o.version < older.version) {
 		return older
 	}
 	return o
@@ -134,14 +133,17 @@ func observedVersions(trusted trustedmetadata.TrustedMetadata, storedRoot []byte
 	if err != nil {
 		return MetadataVersions{}
 	}
-	observed := MetadataVersions{Root: root.Signed.Version, RootDigest: release.DigestBytes(storedRoot)}
+	observed := MetadataVersions{
+		Root:          root.Signed.Version,
+		RootDigest:    release.DigestBytes(storedRoot),
+		TimestampKeys: roleKeysDigest(root, metadata.TIMESTAMP),
+		SnapshotKeys:  roleKeysDigest(root, metadata.SNAPSHOT),
+	}
 	if trusted.Timestamp != nil {
 		observed.Timestamp = trusted.Timestamp.Signed.Version
-		observed.TimestampKeys = roleKeysDigest(trusted.Root, metadata.TIMESTAMP)
 	}
 	if trusted.Snapshot != nil {
 		observed.Snapshot = trusted.Snapshot.Signed.Version
-		observed.SnapshotKeys = roleKeysDigest(trusted.Root, metadata.SNAPSHOT)
 	}
 	if targets := trusted.Targets[metadata.TARGETS]; targets != nil {
 		observed.Targets = targets.Signed.Version

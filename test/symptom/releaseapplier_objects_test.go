@@ -429,8 +429,8 @@ func TestUpdaterIdentitiesHoldOnlyTheirOwnRights(t *testing.T) {
 		ask(h.applierClient, h.updaterNS, group, resource, "status", false, write...)
 	}
 	ask(h.applierClient, h.updaterNS, "", "configmaps", "", false, write...)
-	ask(h.applierClient, h.updaterNS, "", "events", "", true, "create", "patch")
-	ask(h.applierClient, h.updaterNS, "", "events", "", false, "get", "list", "watch", "update", "delete")
+	ask(h.applierClient, h.updaterNS, "", "events", "", true, "create")
+	ask(h.applierClient, h.updaterNS, "", "events", "", false, "get", "list", "watch", "update", "patch", "delete")
 	ask(h.applierClient, h.computeNS, "", "events", "", false, write...)
 	ask(h.applierClient, h.computeNS, "apps", "deployments", "", true, "get", "create", "patch", "delete")
 	ask(h.verifierClient, h.updaterNS, group, releaseapplier.PlatformStateResource, "", false, write...)

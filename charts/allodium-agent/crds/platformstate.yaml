@@ -151,20 +151,20 @@ spec:
                         type: integer
                         format: int64
                         minimum: 0
-                        description: Highest accepted timestamp version, 0 until one was accepted. It may start over when the timestamp keys change.
+                        description: Highest timestamp version accepted under the keys in timestampKeys, 0 until one was accepted under them.
                       timestampKeys:
                         type: string
                         pattern: "^sha256:[0-9a-f]{64}$"
-                        description: SHA-256 digest identifying the keys that signed that timestamp.
+                        description: SHA-256 digest identifying the keys the highest accepted root trusts for the timestamp.
                       snapshotVersion:
                         type: integer
                         format: int64
                         minimum: 0
-                        description: Highest accepted snapshot version, 0 until one was accepted. It may start over when the snapshot keys change.
+                        description: Highest snapshot version accepted under the keys in snapshotKeys, 0 until one was accepted under them.
                       snapshotKeys:
                         type: string
                         pattern: "^sha256:[0-9a-f]{64}$"
-                        description: SHA-256 digest identifying the keys that signed that snapshot.
+                        description: SHA-256 digest identifying the keys the highest accepted root trusts for the snapshot.
                       targetsVersion:
                         type: integer
                         format: int64

@@ -59,7 +59,7 @@ func TestVersionsOfAnotherLineage(t *testing.T) {
 	t.Parallel()
 	applied, other := feedRecord("applied", "applied", 4, 5), feedRecord("other", "other", 8, 9)
 	want := applied.versions()
-	want.Root, want.RootDigest, want.Targets, want.Revocations = 0, "", 9, 9
+	want.Targets, want.Revocations = 9, 9
 	if got := versionsOfAnotherLineage([]FeedRecord{other, applied}, &AppliedRelease{RootFingerprint: fingerprint("applied")}); got != want {
 		t.Errorf("carried = %+v, want %+v", got, want)
 	}
@@ -231,13 +231,14 @@ func TestTrustRecordMustBeWhole(t *testing.T) {
 		"timestamp never seen": {func(s *PlatformStatus) {
 			s.FeedRecords[0].TimestampVersion, s.FeedRecords[0].TimestampKeys = 0, ""
 		}, "incomplete"},
-		"no timestamp keys":     {func(s *PlatformStatus) { s.FeedRecords[0].TimestampKeys = "" }, "without valid timestampKeys"},
-		"no snapshot version":   {func(s *PlatformStatus) { s.FeedRecords[0].SnapshotVersion = 0 }, "snapshotKeys without"},
-		"no root version":       {func(s *PlatformStatus) { s.FeedRecords[0].RootVersion = 0 }, "no rootVersion"},
-		"negative version":      {func(s *PlatformStatus) { s.FeedRecords[0].TargetsVersion = -1 }, "negative"},
-		"malformed root":        {func(s *PlatformStatus) { s.FeedRecords[0].RootFingerprint = "x" }, "rootFingerprint"},
-		"malformed active root": {func(s *PlatformStatus) { s.FeedRecords[0].ActiveRootFingerprint = "x" }, "activeRootFingerprint"},
-		"root twice":            {func(s *PlatformStatus) { s.FeedRecords = append(s.FeedRecords, s.FeedRecords[0]) }, "twice"},
+		"no timestamp keys":                        {func(s *PlatformStatus) { s.FeedRecords[0].TimestampKeys = "" }, "without valid timestampKeys"},
+		"new snapshot keys without a snapshot yet": {func(s *PlatformStatus) { s.FeedRecords[0].SnapshotVersion = 0 }, ""},
+		"negative snapshot":                        {func(s *PlatformStatus) { s.FeedRecords[0].SnapshotVersion = -1 }, "negative snapshotVersion"},
+		"no root version":                          {func(s *PlatformStatus) { s.FeedRecords[0].RootVersion = 0 }, "no rootVersion"},
+		"negative version":                         {func(s *PlatformStatus) { s.FeedRecords[0].TargetsVersion = -1 }, "negative"},
+		"malformed root":                           {func(s *PlatformStatus) { s.FeedRecords[0].RootFingerprint = "x" }, "rootFingerprint"},
+		"malformed active root":                    {func(s *PlatformStatus) { s.FeedRecords[0].ActiveRootFingerprint = "x" }, "activeRootFingerprint"},
+		"root twice":                               {func(s *PlatformStatus) { s.FeedRecords = append(s.FeedRecords, s.FeedRecords[0]) }, "twice"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

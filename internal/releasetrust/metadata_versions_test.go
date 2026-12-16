@@ -315,8 +315,9 @@ func TestNewTimestampKeyStartsItsVersionsOver(t *testing.T) {
 	rotated := f.served()
 	want := before.Versions
 	want.Root, want.RootDigest = rotated.Root, rotated.RootDigest
+	want.Timestamp, want.TimestampKeys = 0, rotated.TimestampKeys
 	if failed.Versions != want {
-		t.Fatalf("versions = %+v, want the new root beside the old timestamp and its keys %+v", failed.Versions, want)
+		t.Fatalf("versions = %+v, want the new root and no timestamp seen under its keys %+v", failed.Versions, want)
 	}
 
 	f.files["metadata/timestamp.json"] = withheld
@@ -367,10 +368,15 @@ func TestMergeVersions(t *testing.T) {
 		},
 		"keys of an older root": {func(v *MetadataVersions) { v.Root, v.RootDigest, v.Snapshot, v.SnapshotKeys = 1, "r1", 9, "sb" }, func(*MetadataVersions) {}},
 		"a tie":                 {func(v *MetadataVersions) { v.RootDigest, v.Snapshot, v.SnapshotKeys = "other", 9, "sb" }, func(*MetadataVersions) {}},
-		"a newer root that saw no timestamp yet": {
-			func(v *MetadataVersions) { v.Root, v.RootDigest, v.Timestamp, v.TimestampKeys = 3, "r3", 0, "" },
+		"a newer root with the same keys that saw no timestamp yet": {
+			func(v *MetadataVersions) { v.Root, v.RootDigest, v.Timestamp = 3, "r3", 0 },
 			func(v *MetadataVersions) { v.Root, v.RootDigest = 3, "r3" },
 		},
+		"a newer root with new keys that saw no timestamp yet": {
+			func(v *MetadataVersions) { v.Root, v.RootDigest, v.Timestamp, v.TimestampKeys = 3, "r3", 0, "tb" },
+			func(v *MetadataVersions) { v.Root, v.RootDigest, v.Timestamp, v.TimestampKeys = 3, "r3", 0, "tb" },
+		},
+		"the same root that saw no timestamp yet": {func(v *MetadataVersions) { v.Timestamp, v.Snapshot = 0, 0 }, func(*MetadataVersions) {}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

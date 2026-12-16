@@ -35,7 +35,7 @@ func UpdaterNamespaceRBACRules() []releaseverifier.PolicyRule {
 		{
 			APIGroups: []string{""},
 			Resources: []string{"events"},
-			Verbs:     []string{"create", "patch"},
+			Verbs:     []string{"create"},
 		},
 	}
 }

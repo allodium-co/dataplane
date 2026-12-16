@@ -179,6 +179,64 @@ func TestApplierKeepsItsFloorWhenThePinMoves(t *testing.T) {
 	})
 }
 
+func (r *testReleaseRepo) rotateOnlineKeys() {
+	r.tsKey, r.snapKey = newTestEd25519Key(r.t), newTestEd25519Key(r.t)
+	r.rotateRoot()
+}
+
+func TestMovingThePinAcrossAKeyChangeDoesNotUndoAHold(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		change  func(h *applierHarness) (pinNext []byte, older *testReleaseRepo, held release.Digest)
+		message string
+	}{
+		"forward to a root behind the one it saw": {func(h *applierHarness) ([]byte, *testReleaseRepo, release.Digest) {
+			var next []byte
+			h.changeFeed(func(repo *testReleaseRepo) { next = repo.rotateRoot() })
+			held := h.offer("1.1.0", 2)
+			older := h.repo.clone()
+			h.changeFeed((*testReleaseRepo).rotateOnlineKeys)
+			return next, older, held
+		}, "root version 2 is below recorded version 3"},
+		"back to the root it applied under": {func(h *applierHarness) ([]byte, *testReleaseRepo, release.Digest) {
+			first := h.repo.pinnedRoot
+			h.changeFeed(func(repo *testReleaseRepo) { h.pin(repo.rotateRoot()) })
+			h.changeFeed((*testReleaseRepo).rotateOnlineKeys)
+			held := h.offer("1.1.0", 2)
+			return first, h.repo.clone(), held
+		}, "timestamp version 2 is below recorded version 3"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newApplierHarness(t)
+			h.offer("1.0.0", 1)
+			h.wantApplied("1.0.0")
+			before := h.platform()
+			next, older, held := tc.change(h)
+			h.hold(held)
+			h.wantRefused(string(releasetrust.ReasonHeld))
+
+			h.pin(next)
+			h.forgePromotion("1.1.0", 2, held)
+			withoutTimestamp := older.clone()
+			delete(withoutTimestamp.files, "metadata/timestamp.json")
+			h.serve(withoutTimestamp)
+			h.wantRefused(string(releasetrust.ReasonTampered))
+			h.serve(older)
+			if status := h.wantRefused(string(releasetrust.ReasonRollback)); !strings.Contains(status.Message, tc.message) {
+				t.Errorf("message = %q, want %q", status.Message, tc.message)
+			}
+			h.wantPlatform(before)
+
+			h.liftHold(held)
+			h.serve(h.repo)
+			h.verifierPoll()
+			h.wantApplied("1.1.0")
+		})
+	}
+}
+
 func (h *applierHarness) floorResetEvents() []string {
 	h.t.Helper()
 	raw, st, err := h.admin.Get(timeout(h.t, 15*time.Second), "/api/v1/namespaces/"+h.updaterNS+"/events")

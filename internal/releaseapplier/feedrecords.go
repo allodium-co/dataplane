@@ -57,8 +57,6 @@ func versionsOfAnotherLineage(records []FeedRecord, applied *AppliedRelease) rel
 	if applied != nil {
 		carried = versionsKnownTo(records, applied.RootFingerprint)
 	}
-	carried.Root = 0
-	carried.RootDigest = ""
 	for _, record := range records {
 		carried.Targets = max(carried.Targets, record.TargetsVersion)
 		carried.Revocations = max(carried.Revocations, record.RevocationsVersion)
@@ -165,8 +163,8 @@ func malformedOnlineRole(role string, version int64, keys string) string {
 	if version == 0 && keys == "" {
 		return ""
 	}
-	if version < 1 {
-		return role + "Keys without a " + role + "Version"
+	if version < 0 {
+		return "a negative " + role + "Version"
 	}
 	if !release.Digest(keys).Valid() {
 		return "a " + role + "Version without valid " + role + "Keys"
@@ -204,5 +202,5 @@ func floorsWithoutRecord(status PlatformStatus) string {
 }
 
 func (r FeedRecord) complete() bool {
-	return min(r.TimestampVersion, r.SnapshotVersion, r.TargetsVersion, r.RevocationsVersion) > 0
+	return r.TimestampKeys != "" && r.SnapshotKeys != "" && min(r.TargetsVersion, r.RevocationsVersion) > 0
 }

@@ -387,7 +387,11 @@ func (r *testReleaseRepo) signTargetsSnapshotTimestamp(
 		r.t.Fatalf("marshal targets: %v", err)
 	}
 	r.files[fmt.Sprintf("metadata/%d.targets.json", r.tgtVersion)] = tgtRaw
+	r.signSnapshotTimestamp(snapExp, tsExp)
+}
 
+func (r *testReleaseRepo) signSnapshotTimestamp(snapExp, tsExp time.Time) {
+	r.t.Helper()
 	r.snapVersion++
 	snap := metadata.Snapshot(snapExp)
 	snap.Signed.Version = r.snapVersion
@@ -446,7 +450,7 @@ func (r *testReleaseRepo) placeListedHold(d release.Digest, raw []byte) {
 	}
 	r.files[holdPath] = raw
 	r.listedHolds[d] = release.DigestBytes(raw)
-	r.signTargetsSnapshotTimestamp(r.targetKeys[:2], r.now.Add(180*24*time.Hour), r.now.Add(30*24*time.Hour), r.now.Add(7*24*time.Hour))
+	r.signSnapshotTimestamp(r.now.Add(30*24*time.Hour), r.now.Add(7*24*time.Hour))
 }
 
 func (r *testReleaseRepo) hold(d release.Digest) {
@@ -497,7 +501,7 @@ func (r *testReleaseRepo) liftHold(d release.Digest) {
 	}
 	delete(r.files, holdPath)
 	delete(r.listedHolds, d)
-	r.signTargetsSnapshotTimestamp(r.targetKeys[:2], r.now.Add(180*24*time.Hour), r.now.Add(30*24*time.Hour), r.now.Add(7*24*time.Hour))
+	r.signSnapshotTimestamp(r.now.Add(30*24*time.Hour), r.now.Add(7*24*time.Hour))
 }
 
 func (r *testReleaseRepo) httpRepo() releasetrust.Repository {
