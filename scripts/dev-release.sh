@@ -266,7 +266,7 @@ check_release() {
   named_version "$snapshot.snapshot.json" holds-index.json >/dev/null \
     || die "snapshot $snapshot in $FEED_DIR lists no holds-index.json, so the verifier would refuse the feed"
   named_version "$snapshot.snapshot.json" revocations.json >/dev/null \
-    || die "snapshot $snapshot in $FEED_DIR lists no revocations.json, so an old list could be served with the feed"
+    || die "snapshot $snapshot in $FEED_DIR lists no revocations.json, so the verifier would refuse the feed"
   summary="$(verify_feed)" || die "the feed in $FEED_DIR does not verify under $PINNED_ROOT"
   grep -qF "  $VERSION seq=$SEQUENCE " <<<"$summary" || die "the feed in $FEED_DIR verifies but does not offer $VERSION"
   echo "$summary" >&2

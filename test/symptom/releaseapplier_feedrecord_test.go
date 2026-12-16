@@ -35,7 +35,7 @@ func TestRestartedApplierRefusesAnOlderFeed(t *testing.T) {
 				h.changeFeed(func(repo *testReleaseRepo) { repo.revoke() })
 			},
 			stopped: releasetrust.ReasonRevoked,
-			replay:  releasetrust.ReasonInvalidRevocationList,
+			replay:  releasetrust.ReasonRollback,
 		},
 	}
 	for name, tc := range cases {

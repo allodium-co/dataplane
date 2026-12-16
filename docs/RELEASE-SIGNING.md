@@ -342,11 +342,26 @@ The in-cluster verifier enforces this:
 - A valid, active, signed hold file for a release the index does not list
   still refuses that release as `held`, and an oversized hold file refuses it
   too.
+- A feed whose snapshot does not list `revocations.json` is refused with reason
+  `invalid_revocation_list`. So is a feed whose copy of the list is missing,
+  oversized, malformed or not signed by the root threshold, or does not match
+  the version, length or hash in the snapshot. This also protects an install
+  that has never polled: a mirror cannot serve it an old list beside a current
+  feed. A list that matches the snapshot but has expired is refused as `stale`.
 
 `sign snapshot` copies `revocations.json` to `metadata/<v>.revocations.json`,
 byte for byte. `<v>` is the version of the list, not of the snapshot, so several
 snapshots can list the same copy. The snapshot lists it under `revocations.json`
 with that version, its length, and its SHA-256. The file at the top of the
-repository stays. It is the one the root keys sign, and the one the in-cluster
-verifier reads. Keep each copy published for as long as a published snapshot
-lists it.
+repository stays. It is the one the root keys sign.
+
+The in-cluster verifier reads the copy that the snapshot lists. Earlier versions
+of the verifier read the file at the top instead, and do not compare it with the
+snapshot. So publish both. Keep each copy published for as long as a published
+snapshot lists it. A feed must list `revocations.json` before an install runs a
+verifier that reads the copy: sign a new snapshot and timestamp first.
+
+To change a published list, use `root revoke`, with `--refresh` when there is
+nothing to revoke: adding a signature with `sign revocations` keeps the version,
+so the next snapshot replaces the published copy and older snapshots no longer
+match it.

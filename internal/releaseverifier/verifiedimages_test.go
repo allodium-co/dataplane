@@ -258,7 +258,7 @@ func TestUnverifiedRevocationListChangesNothing(t *testing.T) {
 	f := newVerifiedFeed(t)
 	only := f.offer("1.4.2", 8, "a")
 	f.poll()
-	f.files[releasetrust.RevocationsPath] = []byte("{}")
+	f.files[releasetrust.RevocationListPath(1)] = []byte("{}")
 	if rel := f.poll(); rel.Status.Verified {
 		t.Fatalf("poll = %+v, want the broken revocation list refused", rel.Status)
 	}

@@ -63,8 +63,10 @@ type signedFeed struct {
 	files       map[string][]byte
 	targets     map[string]*metadata.TargetFiles
 	listedHolds map[release.Digest]release.Digest
-	revocations int64
-	unreachable bool
+
+	listedRevocations *metadata.MetaFiles
+	revocations       int64
+	unreachable       bool
 }
 
 func makeTestECDSAKey(t *testing.T) testKey {
@@ -239,7 +241,22 @@ func (r *signedFeed) revoke(revoked ...release.Revocation) {
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	r.listedRevocations = snapshotEntryFor(rl.Version, raw)
 	r.files[releasetrust.RevocationsPath] = raw
+	r.files[releasetrust.RevocationListPath(rl.Version)] = raw
+	if r.snapVersion > 0 {
+		r.writeSnapshot()
+		r.writeTimestamp()
+	}
+}
+
+func snapshotEntryFor(version int64, raw []byte) *metadata.MetaFiles {
+	sum := sha256.Sum256(raw)
+	return &metadata.MetaFiles{
+		Version: version,
+		Length:  int64(len(raw)),
+		Hashes:  metadata.Hashes{release.HashSHA256: sum[:]},
+	}
 }
 
 func (r *signedFeed) writeHold(d release.Digest) {
@@ -334,12 +351,8 @@ func (r *signedFeed) writeSnapshot() {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	indexSum := sha256.Sum256(indexRaw)
-	snap.Signed.Meta[releasetrust.HoldsIndexMetaKey] = &metadata.MetaFiles{
-		Version: r.snapVersion,
-		Length:  int64(len(indexRaw)),
-		Hashes:  metadata.Hashes{release.HashSHA256: indexSum[:]},
-	}
+	snap.Signed.Meta[releasetrust.HoldsIndexMetaKey] = snapshotEntryFor(r.snapVersion, indexRaw)
+	snap.Signed.Meta[releasetrust.RevocationsPath] = r.listedRevocations
 	r.files[releasetrust.HoldsIndexPath(r.snapVersion)] = indexRaw
 	if _, err := snap.Sign(r.snapKey.signer); err != nil {
 		r.t.Fatal(err)
