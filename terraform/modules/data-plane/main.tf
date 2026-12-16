@@ -3,6 +3,25 @@ locals {
     "allodium.io/data-plane" = "true"
     "allodium.io/updater"    = var.updater_namespace
   }
+
+  # Pod Security Admission level of each platform namespace. The issuer runs
+  # entirely under restricted. Compute needs baseline because the Spark, Trino
+  # and Polaris images don't meet restricted, and storage because the Postgres
+  # image starts as root to take ownership of its data directory. The version
+  # is pinned to the oldest supported Kubernetes, so a cluster upgrade can't
+  # start refusing platform pods by tightening a level.
+  pod_security_levels = {
+    issuer  = "restricted"
+    storage = "baseline"
+    compute = "baseline"
+  }
+  pod_security_labels = {
+    for ns, level in local.pod_security_levels : ns => {
+      "pod-security.kubernetes.io/enforce"         = level
+      "pod-security.kubernetes.io/enforce-version" = "v1.30"
+    }
+  }
+
   # Single-agent-per-workspace is the common case; agent_id only needs to
   # diverge from workspace_id when running multiple agent instances against
   # one workspace.
@@ -117,7 +136,7 @@ locals {
 resource "kubernetes_namespace" "pl_issuer" {
   metadata {
     name   = var.issuer_namespace
-    labels = local.namespace_labels
+    labels = merge(local.namespace_labels, local.pod_security_labels["issuer"])
   }
 
   lifecycle {
@@ -141,14 +160,14 @@ resource "kubernetes_namespace" "pl_issuer" {
 resource "kubernetes_namespace" "pl_storage" {
   metadata {
     name   = var.storage_namespace
-    labels = local.namespace_labels
+    labels = merge(local.namespace_labels, local.pod_security_labels["storage"])
   }
 }
 
 resource "kubernetes_namespace" "pl_compute" {
   metadata {
     name   = var.compute_namespace
-    labels = local.namespace_labels
+    labels = merge(local.namespace_labels, local.pod_security_labels["compute"])
   }
 
   lifecycle {

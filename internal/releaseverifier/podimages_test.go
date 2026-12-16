@@ -89,14 +89,14 @@ func TestPromotionListsRenderedPodDigests(t *testing.T) {
 		renderedWorkload("v1", "Service", "tenant-compute", map[string]any{}),
 	}
 	satisfied := PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}
-	manifestKey, podKey := "tenant-compute__agent", "tenant-compute__gateway"
+	podKey := "tenant-compute__gateway"
 
 	for name, tc := range map[string]struct {
 		decision PolicyGateDecision
 		reqsMet  bool
 		wantKeys []string
 	}{
-		"promoted":           {satisfied, true, []string{manifestKey, podKey}},
+		"promoted":           {satisfied, true, []string{podKey}},
 		"not promoted":       {PolicyGateDecision{}, true, nil},
 		"requirements unmet": {satisfied, false, nil},
 	} {

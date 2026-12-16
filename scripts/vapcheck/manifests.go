@@ -21,28 +21,78 @@ type manifestMeta struct {
 	namespace  string
 }
 
-func runAdmitManifests(policyPath, libPath, manifestsPath, username string, out io.Writer) int {
-	if username == "" {
-		fmt.Fprintf(out, "vapcheck: -username is required with -admit-manifests\n")
-		return 2
-	}
-	policy, err := loadPolicyWithLib(policyPath, libPath)
-	if err != nil {
-		fmt.Fprintf(out, "vapcheck: %v\n", err)
-		return 2
-	}
-	docs, err := loadManifestDocs(manifestsPath)
-	if err != nil {
-		fmt.Fprintf(out, "vapcheck: %v\n", err)
-		return 2
-	}
-	return evalManifestDocs(policy, docs, username, out)
+type admitOptions struct {
+	policyPath       string
+	libPath          string
+	manifestsPath    string
+	paramsPath       string
+	accountsPath     string
+	username         string
+	releaseNamespace string
+	asPods           bool
 }
 
-func evalManifestDocs(p *policy, docs []map[string]any, username string, out io.Writer) int {
+type admitRun struct {
+	policy           *policy
+	docs             []map[string]any
+	params           any
+	requiredAccounts []string
+	username         string
+	operations       []string
+}
+
+func runAdmitManifests(o admitOptions, out io.Writer) int {
+	r, err := loadAdmitRun(o)
+	if err != nil {
+		fmt.Fprintf(out, "vapcheck: %v\n", err)
+		return 2
+	}
+	return r.evaluate(out)
+}
+
+func loadAdmitRun(o admitOptions) (*admitRun, error) {
+	if o.username == "" {
+		return nil, errors.New("-username is required with -admit-manifests")
+	}
+	r := &admitRun{username: o.username, operations: []string{"CREATE", "UPDATE", "DELETE"}}
+	var err error
+	if r.policy, err = loadPolicyWithLib(o.policyPath, o.libPath); err != nil {
+		return nil, err
+	}
+	if r.params, err = loadParams(o.paramsPath); err != nil {
+		return nil, err
+	}
+	if r.requiredAccounts, err = loadRequiredAccounts(o.accountsPath, o.releaseNamespace); err != nil {
+		return nil, err
+	}
+	if r.docs, err = loadManifestDocs(o.manifestsPath); err != nil {
+		return nil, err
+	}
+	if o.asPods {
+		r.operations = []string{"CREATE", "UPDATE"}
+		r.docs, err = podsFromWorkloads(r.docs, o.releaseNamespace)
+	}
+	return r, err
+}
+
+func loadParams(path string) (any, error) {
+	if path == "" {
+		return nil, nil
+	}
+	docs, err := loadManifestDocs(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(docs) != 1 {
+		return nil, fmt.Errorf("%s: want one parameter object, got %d", path, len(docs))
+	}
+	return docs[0], nil
+}
+
+func (r *admitRun) evaluate(out io.Writer) int {
 	matched, failed := 0, 0
-	for _, doc := range docs {
-		ok, fails := evalManifestDoc(p, doc, username, out)
+	for _, doc := range r.docs {
+		ok, fails := r.evaluateDoc(doc, out)
 		if !ok {
 			continue
 		}
@@ -50,52 +100,53 @@ func evalManifestDocs(p *policy, docs []map[string]any, username string, out io.
 		failed += fails
 	}
 	if matched == 0 {
-		fmt.Fprintf(out, "vapcheck %s: no matching manifests found\n", p.name)
+		fmt.Fprintf(out, "vapcheck %s: no matching manifests found\n", r.policy.name)
 		return 1
 	}
-	fmt.Fprintf(out, "vapcheck %s: %d manifests, %d operations failed\n", p.name, matched, failed)
-	if failed > 0 {
+	unused := reportUnusedAccounts(r.requiredAccounts, r.docs, out)
+	fmt.Fprintf(out, "vapcheck %s: %d manifests, %d operations failed\n", r.policy.name, matched, failed)
+	if failed+unused > 0 {
 		return 1
 	}
 	return 0
 }
 
-func evalManifestDoc(p *policy, doc map[string]any, username string, out io.Writer) (bool, int) {
+func (r *admitRun) evaluateDoc(doc map[string]any, out io.Writer) (bool, int) {
 	meta := parseManifestMeta(doc)
-	probe := manifestCase(meta, "CREATE", username, doc, nil)
-	if !p.coversRequest(probe) {
+	if !r.policy.coversRequest(r.request(meta, "CREATE", doc)) {
 		return false, 0
 	}
-	ops := []*testCase{
-		probe,
-		manifestCase(meta, "UPDATE", username, doc, doc),
-		manifestCase(meta, "DELETE", username, nil, doc),
-	}
 	failed := 0
-	for _, c := range ops {
-		got := p.evaluate(c)
+	for _, op := range r.operations {
+		got := r.policy.evaluate(r.request(meta, op, doc))
+		verdict := "PASS"
 		if !got.covered || len(got.denials) > 0 {
 			failed++
-			fmt.Fprintf(out, "FAIL  %s/%s (%s): %s\n", meta.kind, meta.name, c.Operation, got)
-			continue
+			verdict = "FAIL"
 		}
-		fmt.Fprintf(out, "PASS  %s/%s (%s): %s\n", meta.kind, meta.name, c.Operation, got)
+		fmt.Fprintf(out, "%s  %s/%s (%s): %s\n", verdict, meta.kind, meta.name, op, got)
 	}
 	return true, failed
 }
 
-func manifestCase(meta manifestMeta, op, username string, obj, oldObj any) *testCase {
-	return &testCase{
+func (r *admitRun) request(meta manifestMeta, op string, doc map[string]any) *testCase {
+	c := &testCase{
 		APIGroup:   meta.apiGroup,
 		APIVersion: meta.apiVersion,
 		Resource:   meta.resource,
 		Kind:       meta.kind,
 		Operation:  op,
 		Namespace:  meta.namespace,
-		Username:   username,
-		Object:     obj,
-		OldObject:  oldObj,
+		Username:   r.username,
+		Params:     r.params,
 	}
+	if op != "DELETE" {
+		c.Object = doc
+	}
+	if op != "CREATE" {
+		c.OldObject = doc
+	}
+	return c
 }
 
 func loadManifestDocs(path string) ([]map[string]any, error) {

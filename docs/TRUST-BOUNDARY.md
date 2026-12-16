@@ -747,6 +747,49 @@ the token it captured until it expires. That the agent never receives or
 reads a query event is held by its code, which does none of this, not by
 RBAC.
 
+RBAC can't say which pod may take which Secret or ServiceAccount, so the
+Terraform module also installs a ValidatingAdmissionPolicy on pods. It looks
+at every pod created in the issuer, storage and compute namespaces, and
+every change to a pod's spec, debug containers included, whoever asks: a
+controller, the agent or a cluster administrator. It checks that:
+
+- a pod that takes the issuer's token-signing key, through a volume, an
+  environment variable or an image pull Secret, runs only the issuer's
+  verified image digests in every container;
+- a pod that runs under a platform ServiceAccount, such as the key
+  rotator's, the agent's, the warehouses' or the Spark driver's, runs only
+  the image digests verified for that component;
+- a pod that takes the signing key, or runs under a platform ServiceAccount
+  in the issuer namespace, doesn't override a container's command or use
+  exec hooks or exec probes. The key rotator's ServiceAccount, for one, can
+  read the key through the Kubernetes API without mounting it;
+- a projected ServiceAccount token is for the Kubernetes API or one of the
+  two audiences the platform uses.
+
+The verified digests are the ones signed releases list for a component, kept
+in the `ImageAllowList` resource under `spec.verified`. Digests captured from
+running pods, or added by an operator, are in the same resource but don't
+count here, and a component with no verified digest is allowed none. A
+release's digests leave the list when the release is revoked, when a newer one
+is verified as installed, or when the install is pinned to another trusted
+root. The policy never reads a pod label, because whoever creates a pod chooses its
+labels.
+
+The policy doesn't check a container's arguments or environment variables, so
+a verified issuer image can still be run with others. Those decide, for one,
+which API server the issuer's key commands send their ServiceAccount token
+to, and that token can read the key. So the policy narrows how someone who
+can create pods in the issuer namespace gets the key, but doesn't rule it
+out: keep that permission to the administrators you would trust with the key.
+
+Today the policy only warns the requester and adds an audit annotation: it
+doesn't refuse a pod, so it shows a misuse rather than preventing it.
+
+Separately, Kubernetes' Pod Security Admission does refuse pods: the issuer
+namespace enforces the `restricted` level, and the storage and compute
+namespaces enforce `baseline`, which among other things rules out privileged
+containers, host namespaces and `hostPath` volumes.
+
 ### Machine clients
 
 dbt, JDBC drivers and BI tools can't hold a key in a browser, so they reach

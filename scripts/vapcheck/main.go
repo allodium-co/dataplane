@@ -43,9 +43,22 @@ func main() {
 	casesDir := flag.String("cases", "", "directory of *.yaml case files")
 	admitManifests := flag.String("admit-manifests", "", "rendered multi-document YAML stream whose matching resources must be admitted for CREATE, UPDATE, and DELETE")
 	username := flag.String("username", "", "request username for -admit-manifests")
+	params := flag.String("params", "", "YAML file holding the policy's parameter object for -admit-manifests")
+	asPods := flag.Bool("as-pods", false, "with -admit-manifests, evaluate the Pod each workload's controller would create, for CREATE and UPDATE")
+	namespace := flag.String("namespace", "", "release namespace for -as-pods workloads that name none")
+	accounts := flag.String("require-accounts", "", "YAML or JSON map keyed <namespace>/<ServiceAccount>; every account in -namespace must run at least one -as-pods Pod")
 	flag.Parse()
 	if *admitManifests != "" {
-		os.Exit(runAdmitManifests(*policyPath, *libPath, *admitManifests, *username, os.Stdout))
+		os.Exit(runAdmitManifests(admitOptions{
+			policyPath:       *policyPath,
+			libPath:          *libPath,
+			manifestsPath:    *admitManifests,
+			paramsPath:       *params,
+			accountsPath:     *accounts,
+			username:         *username,
+			releaseNamespace: *namespace,
+			asPods:           *asPods,
+		}, os.Stdout))
 	}
 	os.Exit(run(*policyPath, *libPath, *casesDir, os.Stdout))
 }

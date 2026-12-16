@@ -1,0 +1,42 @@
+# The ImageAllowList the chart-pods check evaluates the umbrella renders
+# against. Each digest stands for one image, and the gate and CI override that
+# image in the render with it, so bumping a pinned image needs no change here:
+#   1111 issuer       2222 query-log   3333 allodium-agent
+#   4444 alpine/curl  5555 envoy
+# Only components whose ServiceAccount is privileged are listed, because the
+# policy compares no other pod's digests, and only under verified, the one map
+# it reads.
+apiVersion: lakehouse.allodium.dev/v1alpha1
+kind: ImageAllowList
+spec:
+  verified:
+    tenant-a-issuer__issuer:
+      - sha256:1111111111111111111111111111111111111111111111111111111111111111
+    tenant-a-issuer__jwks-tls-init:
+      - sha256:1111111111111111111111111111111111111111111111111111111111111111
+    tenant-a-issuer__service-accounts-init:
+      - sha256:1111111111111111111111111111111111111111111111111111111111111111
+    tenant-a-issuer__valkey-init:
+      - sha256:1111111111111111111111111111111111111111111111111111111111111111
+    tenant-a-issuer__signing-key-rotate:
+      - sha256:1111111111111111111111111111111111111111111111111111111111111111
+    tenant-a-issuer__signing-key-init:
+      - sha256:1111111111111111111111111111111111111111111111111111111111111111
+    tenant-a-storage__role-secrets:
+      - sha256:2222222222222222222222222222222222222222222222222222222222222222
+    tenant-a-compute__allodium-agent:
+      - sha256:3333333333333333333333333333333333333333333333333333333333333333
+      - sha256:4444444444444444444444444444444444444444444444444444444444444444
+    tenant-a-compute__gateway:
+      - sha256:3333333333333333333333333333333333333333333333333333333333333333
+      - sha256:5555555555555555555555555555555555555555555555555555555555555555
+    tenant-a-compute__bootstrap:
+      - sha256:4444444444444444444444444444444444444444444444444444444444444444
+    tenant-a-compute__polaris-catalog-credentials-init:
+      - sha256:4444444444444444444444444444444444444444444444444444444444444444
+    tenant-a-compute__trino-internal-secret-init:
+      - sha256:3333333333333333333333333333333333333333333333333333333333333333
+    tenant-a-compute__gateway-mask-salt-init:
+      - sha256:3333333333333333333333333333333333333333333333333333333333333333
+    tenant-a-compute__gateway-valkey-init:
+      - sha256:3333333333333333333333333333333333333333333333333333333333333333

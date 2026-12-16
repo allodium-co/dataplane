@@ -60,6 +60,8 @@ type Config struct {
 type Verifier struct {
 	installed []verifiedReleasePromotion
 
+	revocations release.RevocationList
+
 	cfg     Config
 	repo    releasetrust.Repository
 	charts  ChartSource
@@ -285,6 +287,9 @@ func (v *Verifier) poll(ctx context.Context) (Release, error) {
 		return currentRel, nil
 	}
 	res, err := releasetrust.Verify(ctx, v.repo, v.buildTrustRequest())
+	if syncErr := v.dropRevokedImages(ctx, res.Revocations); syncErr != nil {
+		return Release{}, syncErr
+	}
 	if err != nil {
 		return v.handleRefusal(ctx, err)
 	}

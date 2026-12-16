@@ -138,7 +138,7 @@ func Verify(ctx context.Context, repo Repository, req Request) (Result, error) {
 	}
 	plan, err := selectTargets(tc.targets, vreq, tc.revocations)
 	if err != nil {
-		return Result{}, err
+		return Result{Revocations: tc.revocations}, err
 	}
 	return verifyPlan(ctx, repo, tc, plan, vreq)
 }
@@ -184,7 +184,7 @@ func verifyPlan(
 ) (Result, error) {
 	verified, refusals, err := verifySelectedCandidates(ctx, repo, tc, plan, vreq)
 	if err != nil {
-		return Result{}, err
+		return Result{Revocations: tc.revocations}, err
 	}
 	res := buildResult(verified, refusals, tc.revocations, tc.root.Signed.Version, tc.store, vreq.state, plan.installedRevoked)
 	res.SigsumMode = tc.sigsum.rootMode
