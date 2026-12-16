@@ -271,6 +271,7 @@ func buildRealUmbrellaManifest(
 				{Name: "envoy", Digest: release.Digest("sha256:" + strings.Repeat("9", 64)), Origin: release.OriginThirdParty, Upstream: "envoyproxy/envoy:v1.31.10"},
 				{Name: "otel-collector", Digest: release.Digest("sha256:" + strings.Repeat("a", 64)), Origin: release.OriginThirdParty, Upstream: "otel/opentelemetry-collector-contrib:0.165.0"},
 				{Name: "trino", Digest: release.Digest("sha256:" + strings.Repeat("b", 64)), Origin: release.OriginThirdParty, Upstream: "trinodb/trino:484"},
+				{Name: "trino-opa", Digest: release.Digest("sha256:" + strings.Repeat("e", 64)), Origin: release.OriginThirdParty, Upstream: "openpolicyagent/opa:1.22.4-static"},
 				{Name: "alpine-curl", Digest: release.Digest("sha256:" + strings.Repeat("c", 64)), Origin: release.OriginThirdParty, Upstream: "alpine/curl:8.20.0"},
 				{Name: "busybox", Digest: release.Digest("sha256:" + strings.Repeat("d", 64)), Origin: release.OriginThirdParty, Upstream: "busybox:1.36"},
 			},

@@ -481,8 +481,18 @@ run_helm() {
     # Dry run of the tag build's release manifest on the same archives. Same
     # as ci.yml.
     step "release-manifest.sh dry run (generate + check)"
-    VERSION="0.0.0-ci" SOURCE_TAG="v0.0.0-ci" PREVIOUS_TAG=none \
-      scripts/release-manifest.sh "$pkg" "$rend/release" >/dev/null || fail "release-manifest.sh dry run"
+    if VERSION="0.0.0-ci" SOURCE_TAG="v0.0.0-ci" PREVIOUS_TAG=none \
+      scripts/release-manifest.sh "$pkg" "$rend/release" >/dev/null; then
+      # What Helm renders from the Terraform module's values must equal what
+      # the release verifier renders from that manifest, or the updater can
+      # never take the install over. Same as ci.yml.
+      step "check-install-render.sh"
+      export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$HOME/.terraform.d/plugin-cache}"
+      mkdir -p "$TF_PLUGIN_CACHE_DIR"
+      scripts/check-install-render.sh "$pkg" "$rend/release" || fail "check-install-render.sh"
+    else
+      fail "release-manifest.sh dry run"
+    fi
   else
     fail "publish-charts.sh --package-only"
   fi

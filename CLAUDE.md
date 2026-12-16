@@ -52,7 +52,10 @@ make scan                           # all scanners: gitleaks, govulncheck, trivy
   module sets, `agent-only` is what the release smoke test renders), each
   render passing `scripts/check-pullable-render.sh` (no `localhost/*` image,
   no `Never` pull policy, env-passed ones included), which must still refuse
-  a few known-unpullable overrides.
+  a few known-unpullable overrides. On the packaged release charts,
+  `scripts/check-install-render.sh` plans the Terraform module and fails when
+  Helm, with the module's values, renders any object differently from the
+  signed release.
 - **tf** — `scripts/check-crds.sh` (the chart's CRDs and the module's
   `modules/crds` copy are byte-identical, and a changed CRD bumps its
   `schema-revision`), `terraform fmt -check`, then `init -backend=false` + `validate` on
