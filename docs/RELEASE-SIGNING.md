@@ -247,6 +247,44 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
     --key "piv:serial=<T1_SERIAL>,slot=9c"
   ```
 
+## Changing the root an install pins
+
+The release applier remembers, for every root it was ever pinned to, the
+highest feed metadata versions it accepted, whether or not it installed
+anything. The record is in the `PlatformState` status, so it survives a restart.
+
+Until a release has been applied under the pinned root, the feed must be at
+least as new as **every** record, and a release may not be below the highest
+sequence applied under any root. This also holds before the first install: a
+release that was revoked or held stays refused after the pin moves.
+
+- **Rotating to a newer root of the same repository** needs nothing extra. Its
+  feed is newer than what was recorded.
+- **Moving to an unrelated root**, with its own releases and version numbers,
+  is refused with `rollback` or `invalid_revocation_list` when its versions are
+  lower. The status message then ends with the setting that allows it,
+  `APPLIER_RESET_FLOOR_FOR_ROOT=<fingerprint of the pinned root>`. Never set it
+  for a rotation: there, the refusal means the feed is serving older data.
+
+What the setting does:
+
+- **It lifts** the feed versions and the sequence floor recorded for other
+  roots. The applier records a `FloorReset` warning event.
+- **It does not lift** what was recorded for the pinned root itself, or for the
+  root the feed has rotated it to.
+- **It ends** when the first release is applied under the pinned root. From then
+  on the status says the setting is not needed and should be removed. It names
+  one root, so it never carries over to the next one.
+
+**Known limit:** moving the pin back to a root that a release was already
+applied under needs no setting, so that an install can move between two
+unrelated roots and back. Such a root is checked against its own record only.
+If later roots, holds or revocations were seen only while another root was
+pinned, and the feed then withholds them, the applier does not notice. After
+moving a pin back to an older root of the same repository, check that the
+status reports the latest root version in `feedRecords`, or pin the newest root
+instead.
+
 ## Dev releases
 
 `make up-tenant` publishes the charts and images it deploys as a signed release

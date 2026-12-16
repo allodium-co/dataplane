@@ -55,16 +55,42 @@ func TestRaisingMovesEveryRecordOfTheLineage(t *testing.T) {
 	}
 }
 
-func TestVersionsOfAnotherLineage(t *testing.T) {
+func TestOnlyARootWithoutAnAppliedReleaseAnswersForEveryRecord(t *testing.T) {
 	t.Parallel()
-	applied, other := feedRecord("applied", "applied", 4, 5), feedRecord("other", "other", 8, 9)
-	want := applied.versions()
-	want.Targets, want.Revocations = 9, 9
-	if got := versionsOfAnotherLineage([]FeedRecord{other, applied}, &AppliedRelease{RootFingerprint: fingerprint("applied")}); got != want {
-		t.Errorf("carried = %+v, want %+v", got, want)
+	seen, other := feedRecord("pinned", "pinned", 1, 2), feedRecord("other", "later", 4, 5)
+	ancestor := feedRecord("ancestor", "pinned", 1, 2)
+	floorOf := func(root string) []Floor {
+		return []Floor{{RootFingerprint: fingerprint(root), ActiveRootFingerprint: fingerprint(root), Sequence: 7}}
 	}
-	if got := versionsOfAnotherLineage([]FeedRecord{other}, nil); got != (releasetrust.MetadataVersions{Targets: 9, Revocations: 9}) {
-		t.Errorf("carried without an applied release = %+v", got)
+	cases := map[string]struct {
+		status  PlatformStatus
+		reset   bool
+		foreign bool
+		carried int
+		floor   int64
+	}{
+		"nothing recorded":                         {PlatformStatus{}, false, false, 0, 0},
+		"only its own record":                      {PlatformStatus{FeedRecords: []FeedRecord{seen}}, false, false, 0, 0},
+		"seen as the active root of its ancestor":  {PlatformStatus{FeedRecords: []FeedRecord{ancestor}}, false, false, 0, 0},
+		"another root recorded":                    {PlatformStatus{FeedRecords: []FeedRecord{other}}, false, true, 1, 0},
+		"both recorded":                            {PlatformStatus{FeedRecords: []FeedRecord{other, seen}}, false, true, 2, 0},
+		"both recorded and told to reset":          {PlatformStatus{FeedRecords: []FeedRecord{other, seen}}, true, true, 0, 0},
+		"applied under another root":               {PlatformStatus{FeedRecords: []FeedRecord{other, seen}, Floors: floorOf("other")}, false, true, 2, 7},
+		"applied under it":                         {PlatformStatus{FeedRecords: []FeedRecord{other, seen}, Floors: floorOf("pinned")}, false, false, 0, 7},
+		"applied under it and still told to reset": {PlatformStatus{FeedRecords: []FeedRecord{other, seen}, Floors: floorOf("pinned")}, true, false, 0, 7},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := &session{Applier: &Applier{pinned: fingerprint("pinned")}, state: PlatformState{Status: tc.status}}
+			if tc.reset {
+				s.cfg.ResetFloorForRoot = s.pinned
+			}
+			history := s.history()
+			if s.pinnedRootIsForeign() != tc.foreign || len(history.carried) != tc.carried || history.floor.Sequence != tc.floor {
+				t.Errorf("foreign %t history %+v, want foreign %t, %d records and floor %d", s.pinnedRootIsForeign(), history, tc.foreign, tc.carried, tc.floor)
+			}
+		})
 	}
 }
 

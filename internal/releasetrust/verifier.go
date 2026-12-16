@@ -1,7 +1,6 @@
 package releasetrust
 
 import (
-	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/hex"
@@ -45,7 +44,7 @@ type Request struct {
 	Sigsum          *SigsumConfig
 	State           State
 	Floor           MetadataVersions
-	Carried         MetadataVersions
+	Carried         []MetadataVersions
 	Now             func() time.Time
 }
 
@@ -91,8 +90,12 @@ type validatedRequest struct {
 	sigsum         *SigsumConfig
 	state          State
 	floor          MetadataVersions
-	carried        MetadataVersions
+	carried        []MetadataVersions
 	now            time.Time
+}
+
+func (r validatedRequest) recorded() []MetadataVersions {
+	return append([]MetadataVersions{r.floor}, r.carried...)
 }
 
 type candidateSlot int
@@ -191,7 +194,7 @@ func refreshMetadata(ctx context.Context, repo Repository, vreq validatedRequest
 		tc.state = store.stateAfter(vreq.state)
 		return tc, classifyTUFError(trusted, rf.getLastRole(), refreshErr)
 	}
-	if err := cmp.Or(served.checkMetadata(vreq.floor), served.checkMetadata(vreq.carried)); err != nil {
+	if err := served.checkMetadataAgainst(vreq.recorded()); err != nil {
 		return tc, err
 	}
 	tc.state = store.stateAfter(vreq.state)
@@ -532,7 +535,7 @@ func loadRevocationList(
 	if err := rl.CheckFresh(vreq.now); err != nil {
 		return release.RevocationList{}, refuse(ReasonStale, "revocation list is expired", err)
 	}
-	if err := checkRevocationsVersion(rl, max(vreq.floor.Revocations, vreq.carried.Revocations)); err != nil {
+	if err := checkRevocationsVersion(rl, highestRevocations(vreq.recorded())); err != nil {
 		return release.RevocationList{}, err
 	}
 	if err := checkRevocationsUpdate(rl, vreq.state.RevocationList); err != nil {

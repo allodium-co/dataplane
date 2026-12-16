@@ -19,7 +19,7 @@ const (
 type appliedHistory struct {
 	floor   Floor
 	applied *AppliedRelease
-	carried releasetrust.MetadataVersions
+	carried []releasetrust.MetadataVersions
 }
 
 func (s *session) history() appliedHistory {
@@ -37,11 +37,14 @@ func (s *session) history() appliedHistory {
 	return appliedHistory{
 		floor:   highestFloor(status.Floors),
 		applied: status.Applied,
-		carried: versionsOfAnotherLineage(status.FeedRecords, status.Applied),
+		carried: versionsOfEvery(status.FeedRecords),
 	}
 }
 
 func highestFloor(floors []Floor) Floor {
+	if len(floors) == 0 {
+		return Floor{}
+	}
 	return slices.MaxFunc(floors, func(a, b Floor) int { return cmp.Compare(a.Sequence, b.Sequence) })
 }
 
@@ -110,9 +113,13 @@ func appliedUnderRoot(status PlatformStatus, pinned string) bool {
 }
 
 func (s *session) pinnedRootIsForeign() bool {
-	floors := s.state.Status.Floors
-	_, known := floorFor(floors, s.pinned)
-	return len(floors) > 0 && !known
+	status := s.state.Status
+	if _, known := floorFor(status.Floors, s.pinned); known {
+		return false
+	}
+	return len(status.Floors) > 0 || slices.ContainsFunc(status.FeedRecords, func(record FeedRecord) bool {
+		return !record.knows(s.pinned)
+	})
 }
 
 func (s *session) resetInEffect() bool {
@@ -130,7 +137,15 @@ func (s *session) foreignRootHint() string {
 	if !s.pinnedRootIsForeign() || s.resetInEffect() {
 		return ""
 	}
-	return fmt.Sprintf("no release was applied under the pinned root yet. If it is a rotation of the earlier root, the feed is serving older data and the floor must stay. Only for an unrelated root with its own releases, set %s=%s", ResetFloorVariable, s.pinned)
+	return fmt.Sprintf("no release was applied under the pinned root yet. If it is a rotation of an earlier root, the feed is serving older data and what was recorded must stay. Only for an unrelated root with its own releases, set %s=%s", ResetFloorVariable, s.pinned)
+}
+
+func liftedByReset(floor Floor) string {
+	lifted := "the feed versions recorded for other roots"
+	if floor.RootFingerprint == "" {
+		return lifted
+	}
+	return fmt.Sprintf("%s and the floor at sequence %d recorded for root %s", lifted, floor.Sequence, floor.RootFingerprint)
 }
 
 func (s *session) announceReset(ctx context.Context) {
@@ -143,7 +158,7 @@ func (s *session) announceReset(ctx context.Context) {
 	if s.deps.Events == nil {
 		return
 	}
-	message := fmt.Sprintf("%s: the floor at sequence %d recorded for root %s does not hold for pinned root %s", ResetFloorVariable, floor.Sequence, floor.RootFingerprint, s.pinned)
+	message := fmt.Sprintf("%s: %s do not hold for pinned root %s", ResetFloorVariable, liftedByReset(floor), s.pinned)
 	if err := s.deps.Events.Record(ctx, "Warning", FloorResetEventReason, PlatformStateObjectName, message); err != nil {
 		slog.Warn("release applier could not record the floor reset event", "err", err)
 	}
