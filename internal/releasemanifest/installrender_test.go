@@ -72,7 +72,7 @@ func installPlanJSON(t *testing.T, releases []HelmRelease) []byte {
 func compareReleases(t *testing.T, edit func([]HelmRelease) []HelmRelease) (InstallComparison, error) {
 	t.Helper()
 	dir := writeCharts(t, defaultSpecs())
-	m, err := Generate(testOptions(dir, release.KindFeature))
+	m, err := Generate(testOptions(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestCompareInstallRefusesComponentWithoutChart(t *testing.T) {
 }
 
 func TestCompareInstallRefusesUnreadableArchives(t *testing.T) {
-	m, err := Generate(testOptions(writeCharts(t, defaultSpecs()), release.KindFeature))
+	m, err := Generate(testOptions(writeCharts(t, defaultSpecs())))
 	if err != nil {
 		t.Fatal(err)
 	}
