@@ -75,7 +75,11 @@ control-plane credential.
   (`spec.components`) or set in `updater_extra_allowed_digests` don't count.
   A pod that takes the signing key, or runs under one of those
   ServiceAccounts in the issuer namespace, may not override its containers'
-  command or use exec hooks or probes. The policy warns and writes audit
+  command or use exec hooks or probes, may set only `ISSUER_` environment
+  variables and no service links, and may mount only Secrets, ConfigMaps and
+  projected volumes, under `/etc/issuer/` or at the ServiceAccount token path.
+  A webhook that injects a sidecar or variables into these pods breaks those
+  rules; exclude the issuer namespace from it. The policy warns and writes audit
   annotations; it doesn't refuse pods yet. `spec.verified` is empty until a
   release is promoted or is verified as installed; the default `manual`
   policy promotes only the version you name in `release_version`. Until then the policy warns about

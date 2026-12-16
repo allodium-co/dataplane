@@ -38,6 +38,7 @@ object:
     labels:
       app.kubernetes.io/component: valkey
   spec:
+    enableServiceLinks: false
     volumes:
       - name: signing-keys
         secret:

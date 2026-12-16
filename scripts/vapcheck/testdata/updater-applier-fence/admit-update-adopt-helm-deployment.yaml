@@ -47,6 +47,7 @@ oldObject:
           app.kubernetes.io/component: issuer
       spec:
         serviceAccountName: allodium-issuer
+        enableServiceLinks: false
         containers:
           - name: issuer
             image: ghcr.io/allodium-co/dataplane/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111
@@ -68,6 +69,7 @@ object:
           app.kubernetes.io/component: issuer
       spec:
         serviceAccountName: allodium-issuer
+        enableServiceLinks: false
         containers:
           - name: issuer
             image: ghcr.io/allodium-co/dataplane/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111
