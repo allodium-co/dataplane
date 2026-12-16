@@ -120,28 +120,38 @@ func (r replacement) explain(version string) (string, string) {
 	return r.next, fmt.Sprintf("release %s was published before release %s, which is installed; install %s instead", version, r.installed, r.next)
 }
 
-func (v *Verifier) withoutSettledReplacements(ctx context.Context, res releasetrust.Result) (releasetrust.Result, error) {
-	if v.store == nil || v.install.Fresh() || res.RunningSequence > 0 {
-		return res, nil
+type settledReplacements map[release.Digest]bool
+
+func (v *Verifier) settledReplacements(ctx context.Context, runningSequence int64) (settledReplacements, error) {
+	if v.store == nil || v.install.Fresh() || runningSequence > 0 {
+		return nil, nil
 	}
-	var open []releasetrust.Candidate
-	for _, cand := range res.Candidates {
-		stored, found, err := v.store.Get(ctx, ReleaseObjectName(cand.Manifest.Version))
-		if err != nil {
-			return releasetrust.Result{}, err
+	items, err := v.store.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list replaced releases: %w", err)
+	}
+	settled := make(settledReplacements)
+	for _, item := range items {
+		if v.isSettledReplacement(item) {
+			settled[release.Digest(item.Status.Digest)] = true
 		}
-		if !found || !v.isSettledReplacement(stored, cand) {
+	}
+	return settled, nil
+}
+
+func (v *Verifier) isSettledReplacement(item Release) bool {
+	return item.Status.Phase == PhaseReplaced &&
+		!verifiedUnderAnotherPinnedRoot(item.Status, pinnedRootFingerprint(v.cfg.PinnedRoot))
+}
+
+func (s settledReplacements) without(candidates []releasetrust.Candidate) []releasetrust.Candidate {
+	var open []releasetrust.Candidate
+	for _, cand := range candidates {
+		if !s[cand.Digest] {
 			open = append(open, cand)
 		}
 	}
-	res.Candidates = open
-	return res, nil
-}
-
-func (v *Verifier) isSettledReplacement(stored Release, cand releasetrust.Candidate) bool {
-	return stored.Status.Phase == PhaseReplaced &&
-		stored.Status.Digest == string(cand.Digest) &&
-		!verifiedUnderAnotherPinnedRoot(stored.Status, pinnedRootFingerprint(v.cfg.PinnedRoot))
+	return open
 }
 
 func replacedRefusal(rel Release) error {

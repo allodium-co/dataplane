@@ -27,6 +27,8 @@ type selection struct {
 	fresh []work
 	stale []work
 	other []work
+
+	whyNamedIsBlocked string
 }
 
 type releaseFilter struct {
@@ -40,7 +42,7 @@ type releaseFilter struct {
 }
 
 func (f releaseFilter) choose(releases []releaseverifier.Release) selection {
-	var sel selection
+	sel := selection{whyNamedIsBlocked: f.whyNamedIsBlocked(releases)}
 	for _, rel := range releases {
 		if !f.matches(rel.Status) || !isPromoted(rel.Status) {
 			continue
@@ -64,6 +66,17 @@ func (f releaseFilter) choose(releases []releaseverifier.Release) selection {
 	slices.SortFunc(sel.stale, newestFirst)
 	slices.SortFunc(sel.other, newestFirst)
 	return sel
+}
+
+func (f releaseFilter) whyNamedIsBlocked(releases []releaseverifier.Release) string {
+	named := slices.IndexFunc(releases, func(rel releaseverifier.Release) bool {
+		return f.matches(rel.Status) && rel.Status.Version == f.releaseVersion &&
+			rel.Status.Phase == releaseverifier.PhaseBlocked && rel.Status.PinnedRootFingerprint == f.pinned
+	})
+	if named < 0 {
+		return ""
+	}
+	return releases[named].Status.Message
 }
 
 func (f releaseFilter) matches(status releaseverifier.ReleaseStatus) bool {
@@ -191,7 +204,7 @@ func (s *session) retryToken() string {
 	return s.state.Metadata.Annotations[RetryAnnotation]
 }
 
-func (f releaseFilter) idleMessage(applied *AppliedRelease) string {
+func (f releaseFilter) idleMessage(applied *AppliedRelease, whyBlocked string) string {
 	if f.freshInstall && f.releaseVersion == "" {
 		return "nothing is installed yet: set release_version to the release to install first"
 	}
@@ -201,5 +214,5 @@ func (f releaseFilter) idleMessage(applied *AppliedRelease) string {
 	if applied != nil && applied.Version == f.releaseVersion {
 		return ""
 	}
-	return fmt.Sprintf("waiting for release %s to be verified and promoted", f.releaseVersion)
+	return joinSentences(fmt.Sprintf("waiting for release %s to be verified and promoted", f.releaseVersion), whyBlocked)
 }

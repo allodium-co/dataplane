@@ -232,13 +232,11 @@ func TestApplierNamesTheVersionAMigrationStartsFrom(t *testing.T) {
 		r.addMigration(release.Migration{Class: release.MigrationExpand, RequiresFromVersion: "1.0.1"})
 	})
 	h.forgePromotion("1.0.2", 3, digest)
-	if status := h.wantRefused(releaseapplier.ReasonRequiresVersion); !strings.Contains(status.Message, "apply 1.0.1 first") || status.Target.Digest != string(digest) {
+	if status := h.wantRefused(releaseapplier.ReasonRequiresVersion); !strings.Contains(status.Message, "apply a release with version 1.0.1 or higher first") || status.Target.Digest != string(digest) {
 		t.Errorf("message = %q target = %+v", status.Message, status.Target)
 	}
 	h.wantPlatform(before)
 
-	clearVerifierFloorAbove := func(version string) { h.remove(h.releasePath(version)) }
-	clearVerifierFloorAbove("1.0.2")
 	h.restart(pin("1.0.1"))
 	h.verifierPoll()
 	h.wantApplied("1.0.1")

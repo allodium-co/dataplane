@@ -353,6 +353,7 @@ func runRootRevoke(args []string, deps CLIDeps) int {
 	sequence := fs.Int64("sequence", 0, "optional manifest sequence for the revocation entry")
 	minReplacement := fs.Int64("min-replacement-sequence", 0, "minimum replacement sequence allowed after revocation")
 	reason := fs.String("reason", "", "human-readable revocation reason")
+	allowStranded := fs.Bool("allow-stranded", false, "with --digest, revoke even when installs can then no longer reach a newer release")
 	refresh := fs.Bool("refresh", false, "bump revocations.json version and expiry without adding an entry")
 	role := fs.String("role", "", "role to revoke a key from (when revoking a key)")
 	keyID := fs.String("key-id", "", "TUF key ID to revoke from --role")
@@ -365,10 +366,13 @@ func runRootRevoke(args []string, deps CLIDeps) int {
 	if strings.TrimSpace(*repoDir) == "" {
 		return failUsage(deps.Stderr, "--repo is required")
 	}
-	return dispatchRootRevoke(deps, *repoDir, *digestStr, *version, *sequence, *minReplacement, *reason, *refresh, *role, *keyID, *expiresDays, signSpecs)
+	if *allowStranded && *digestStr == "" {
+		return failUsage(deps.Stderr, "--allow-stranded requires --digest")
+	}
+	return dispatchRootRevoke(deps, *repoDir, *digestStr, *version, *sequence, *minReplacement, *reason, *allowStranded, *refresh, *role, *keyID, *expiresDays, signSpecs)
 }
 
-func dispatchRootRevoke(deps CLIDeps, repoDir, digestStr, version string, sequence, minReplacement int64, reason string, refresh bool, role, keyID string, expiresDays int, signSpecs []string) int {
+func dispatchRootRevoke(deps CLIDeps, repoDir, digestStr, version string, sequence, minReplacement int64, reason string, allowStranded, refresh bool, role, keyID string, expiresDays int, signSpecs []string) int {
 	modes := countTrue(keyID != "", digestStr != "", refresh)
 	if modes != 1 {
 		return failUsage(deps.Stderr, "specify exactly one of --digest, --refresh, or --key-id with --role")
@@ -379,7 +383,7 @@ func dispatchRootRevoke(deps CLIDeps, repoDir, digestStr, version string, sequen
 	case refresh:
 		return refreshRevocationsCmd(deps, repoDir, expiresDays, signSpecs)
 	default:
-		return revokeManifestDigest(deps, repoDir, digestStr, version, sequence, minReplacement, reason, expiresDays, signSpecs)
+		return revokeManifestDigest(deps, repoDir, digestStr, version, sequence, minReplacement, reason, allowStranded, expiresDays, signSpecs)
 	}
 }
 
@@ -432,7 +436,7 @@ func revokeRoleKey(deps CLIDeps, repoDir, role, keyID string, expiresDays int, s
 	return exitOK
 }
 
-func revokeManifestDigest(deps CLIDeps, repoDir, digestStr, version string, sequence, minReplacement int64, reason string, expiresDays int, signSpecs []string) int {
+func revokeManifestDigest(deps CLIDeps, repoDir, digestStr, version string, sequence, minReplacement int64, reason string, allowStranded bool, expiresDays int, signSpecs []string) int {
 	digest, err := release.ParseDigest(digestStr)
 	if err != nil {
 		return failCommand(deps.Stderr, err)
@@ -449,6 +453,7 @@ func revokeManifestDigest(deps CLIDeps, repoDir, digestStr, version string, sequ
 		Sequence:               sequence,
 		MinReplacementSequence: minReplacement,
 		Reason:                 reason,
+		AllowStranded:          allowStranded,
 		ExpiresDays:            expiresDays,
 		Signers:                signers,
 		Now:                    deps.Now(),
@@ -457,6 +462,7 @@ func revokeManifestDigest(deps CLIDeps, repoDir, digestStr, version string, sequ
 		return failCommand(deps.Stderr, err)
 	}
 	_, _ = fmt.Fprintf(deps.Stdout, "Updated %s (v%d)\nSignatures: %d/%d\n", res.Path, res.Version, res.Signatures, res.Threshold)
+	res.Stranded.report(deps.Stdout, deps.Stderr)
 	_, _ = io.WriteString(deps.Stdout, revocationsPublishHint)
 	return exitOK
 }

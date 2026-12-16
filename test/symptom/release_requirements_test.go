@@ -136,7 +136,7 @@ func TestTheVerifierDoesNotPromoteAReleaseThatNeedsAnEarlierOne(t *testing.T) {
 		"version": {
 			func(r *testRelease) {
 				r.addMigration(release.Migration{Class: release.MigrationExpand, RequiresFromVersion: "1.0.1"})
-			}, "requires_from_version", releaseapplier.ReasonRequiresVersion, []string{"needs 1.0.1", "the install has 1.0.0", "apply 1.0.1 first"},
+			}, "requires_from_version", releaseapplier.ReasonRequiresVersion, []string{"needs 1.0.1", "the install has 1.0.0", "apply a release with version 1.0.1 or higher first"},
 		},
 		"sequence": {
 			func(r *testRelease) { r.manifest.Requires.UpgradeFromSequence = 2 },
