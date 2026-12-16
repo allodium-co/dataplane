@@ -69,6 +69,8 @@ type blockedError struct {
 	reason  string
 	message string
 	hint    string
+
+	statedBySignedData bool
 }
 
 func (e *blockedError) Error() string {
@@ -117,8 +119,13 @@ func blockedOutcome(err error, target *Target) (outcome, error) {
 	return outcome{}, err
 }
 
-func refusedBeforeBegin(err error, target *Target) (outcome, error) {
-	result, err := blockedOutcome(err, target)
-	result.refusesOneRelease = slices.Contains(reasonsAboutOneRelease, result.reason)
+func refusedBeforeBegin(cause error, target *Target) (outcome, error) {
+	result, err := blockedOutcome(cause, target)
+	result.refusesOneRelease = slices.Contains(reasonsAboutOneRelease, result.reason) || isStatedBySignedData(cause)
 	return result, err
+}
+
+func isStatedBySignedData(err error) bool {
+	var refusal *blockedError
+	return errors.As(err, &refusal) && refusal.statedBySignedData
 }

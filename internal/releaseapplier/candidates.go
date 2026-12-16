@@ -17,9 +17,6 @@ var reasonsAboutOneRelease = []string{
 	ReasonRequiresVersion,
 	ReasonOperationIncomplete,
 	ReasonPointOfNoReturn,
-	string(releasetrust.ReasonHeld),
-	string(releasetrust.ReasonRevoked),
-	string(releasetrust.ReasonUpdaterTooOld),
 }
 
 func newestFirst(a, b work) int {

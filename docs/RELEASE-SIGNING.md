@@ -773,6 +773,10 @@ The in-cluster verifier enforces this:
   An unlisted, missing, altered or unreadable hold refuses the release and ends
   that search so an untrusted feed server cannot steer an install to an older
   patch.
+- The release applier checks the hold again before it installs, and follows the
+  same rule: it goes on to the next promoted release only when signed data
+  proves the hold. Otherwise it is `Blocked` with the reason `held`, names the
+  release, and installs no older one.
 - A missing or invalid manifest, log proof or chart, a render error, or an
   unmapped namespace refuses only that release and ends its search, unless it
   is the newest non-revoked patch (or the single newest release when no running

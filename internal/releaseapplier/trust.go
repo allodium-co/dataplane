@@ -108,7 +108,7 @@ func (s *session) feedRefusal(err error) *blockedError {
 	if !ok {
 		return &blockedError{reason: ReasonVerificationFailed, message: err.Error()}
 	}
-	refusal := &blockedError{reason: string(reason), message: err.Error()}
+	refusal := &blockedError{reason: string(reason), message: err.Error(), statedBySignedData: releasetrust.PassedOverBySignedData(err)}
 	if reason == releasetrust.ReasonRollback || errors.Is(err, release.ErrRevocationReplay) {
 		refusal.hint = s.foreignRootHint()
 	}

@@ -193,7 +193,16 @@ func TestAnyOtherRefusalStopsTheSelection(t *testing.T) {
 			h.publish("1.1.0", 6)
 			h.allowImages(otherDigest)
 		},
-		string(releasetrust.ReasonNoRelease):             func(h *harness) { h.promote("1.1.0", 6, appImage) },
+		string(releasetrust.ReasonNoRelease): func(h *harness) { h.promote("1.1.0", 6, appImage) },
+		string(releasetrust.ReasonHeld): func(h *harness) {
+			digest := release.Digest(h.publish("1.1.0", 6))
+			h.feed.writeHold(digest)
+			path, err := releasetrust.HoldPath(digest)
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			h.feed.files[path] = []byte("not the hold the index lists")
+		},
 		string(releasetrust.ReasonRepositoryUnavailable): func(h *harness) { h.publish("1.1.0", 6); h.feed.unreachable = true },
 	}
 	for reason, offer := range cases {
