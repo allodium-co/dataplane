@@ -61,8 +61,8 @@ Each release is a `vX.Y.Z` tag. It publishes the `allodium-agent`,
 also publishes the Terraform module, as a signed archive on its GitHub Release;
 the module's [README](terraform/modules/data-plane/README.md#verifying-the-module-archive)
 says how to pin and verify it. Releases up to `v0.3.0` have no module archive.
-The module in this repository is not a release:
-it refuses to plan until you set `updater_image`.
+The module in this repository is not a release: it refuses to plan until you set
+`updater_image`.
 
 Every image a published chart renders — both Allodium's images and upstream images
 (Trino, Polaris, Postgres, Envoy, Valkey, OPA, OpenTelemetry Collector,
