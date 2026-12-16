@@ -193,7 +193,7 @@ func TestChangedFactsReachTheInstalledRelease(t *testing.T) {
 		migrate := h.get(jobResource, h.computeNS, "migrate").Metadata.UID
 		prepare := h.get(jobResource, h.computeNS, "prepare").Metadata.UID
 		h.remove(h.releasePath("1.0.0"))
-		h.remove(h.updaterPath(releaseverifier.ReleaseApprovalResource, releaseverifier.ReleaseApprovalObjectName("1.0.0")+"-"+strings.TrimPrefix(string(digest), "sha256:")[:8]))
+		h.withdrawApprovals()
 
 		h.changeDomain("moved.acme.internal")
 		if status := h.wantApplied("1.0.0"); status.Applied.ConfigHash == first.Applied.ConfigHash {

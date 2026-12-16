@@ -1,0 +1,37 @@
+apiGroup: lakehouse.allodium.dev
+apiVersion: v1alpha1
+resource: platformstates
+operation: UPDATE
+namespace: tenant-a-updater
+username: kubernetes-admin
+expect:
+  admitted: true
+namespaceObject:
+  metadata:
+    name: tenant-a-updater
+  status:
+    phase: Active
+object:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: PlatformState
+  metadata:
+    name: platform
+    namespace: tenant-a-updater
+    annotations:
+      lakehouse.allodium.dev/retry: "1"
+  status:
+    phase: Idle
+    applied:
+      version: 1.0.0
+      sequence: 1
+oldObject:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: PlatformState
+  metadata:
+    name: platform
+    namespace: tenant-a-updater
+  status:
+    phase: Idle
+    applied:
+      version: 1.0.0
+      sequence: 1

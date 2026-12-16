@@ -1268,7 +1268,7 @@ variable "updater_minor_soak" {
 }
 
 variable "updater_cosign_public_keys" {
-  description = "Optional list of PEM-encoded PKIX public keys (ECDSA P-256/P-384 or Ed25519) used to verify customer cosignatures on ReleaseApproval resources. When non-empty, every promoted release must carry a valid cosignature from one of these keys."
+  description = "Optional list of PEM-encoded PKIX public keys (ECDSA P-256/P-384 or Ed25519) used to verify customer cosignatures on ReleaseApproval resources. When non-empty, every promoted release must carry a valid cosignature from one of these keys. Keep the ReleaseApproval of the installed release: its cosignature is checked again whenever changed settings are applied."
   type        = list(string)
   default     = []
   nullable    = false

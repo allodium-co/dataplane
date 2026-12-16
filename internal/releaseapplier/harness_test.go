@@ -70,6 +70,7 @@ kind: Deployment
 metadata:
   name: web
   namespace: {{ .Release.Namespace }}
+  labels: {helm.sh/chart: "{{ .Chart.Name }}-{{ .Chart.Version }}"}
 spec:
   replicas: 2
   selector: {matchLabels: {app.kubernetes.io/component: web}}

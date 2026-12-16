@@ -131,7 +131,7 @@ func TestAnObjectWithoutItsOwnershipRecordIsNotAdopted(t *testing.T) {
 	}{
 		"a ConfigMap with a cleared record":  {configMapResource, "settings", `{}`, "its ownership record lacks 2 field(s), such as data.domain"},
 		"a ConfigMap with a partial record":  {configMapResource, "settings", partial, "its ownership record lacks 1 field(s), such as data.legacy"},
-		"a Deployment with a cleared record": {deploymentResource, "web", `{}`, "such as spec.replicas"},
+		"a Deployment with a cleared record": {deploymentResource, "web", `{}`, "such as metadata.labels.helm.sh/chart"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

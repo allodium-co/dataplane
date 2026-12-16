@@ -835,3 +835,40 @@ func TestRequestResourceAndKind(t *testing.T) {
 		})
 	}
 }
+
+func TestRunNamespaceObject(t *testing.T) {
+	policyPath := filepath.Join(t.TempDir(), "policy.yaml")
+	writeFile(t, policyPath, `kind: ValidatingAdmissionPolicy
+metadata:
+  name: namespace-object
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        resources: ["pods"]
+        operations: ["DELETE"]
+  validations:
+    - expression: has(namespaceObject.metadata.deletionTimestamp)
+      message: the namespace stays
+`)
+	const deletePod = "operation: DELETE\nusername: someone\noldObject: {}\n"
+	tests := []struct {
+		name            string
+		namespaceObject string
+		expect          string
+	}{
+		{"a namespace being deleted", "namespaceObject: {metadata: {name: a, deletionTimestamp: \"2026-01-01T00:00:00Z\"}}\n", "admitted: true"},
+		{"a live namespace", "namespaceObject: {metadata: {name: a}}\n", "denied: [the namespace stays]"},
+		{"no namespace is null and denies", "", "denied: [\"evaluation error: no such key: metadata\"]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			casesDir := t.TempDir()
+			writeFile(t, filepath.Join(casesDir, "a.yaml"), deletePod+tt.namespaceObject+"expect:\n  "+tt.expect+"\n")
+			var out bytes.Buffer
+			if got := run(policyPath, "", casesDir, &out); got != 0 {
+				t.Errorf("exit code = %d, want 0\n%s", got, out.String())
+			}
+		})
+	}
+}

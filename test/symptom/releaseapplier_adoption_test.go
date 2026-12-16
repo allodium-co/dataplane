@@ -679,7 +679,7 @@ func TestAnObjectOfAnotherHelmReleaseIsNotAdopted(t *testing.T) {
 }
 
 func steadyDeploymentYAML() string {
-	return strings.Replace(deploymentYAML("steady", appImage(appDigest)), "{{ .Chart.Version }}", "fixed", 1)
+	return strings.Replace(deploymentYAML("steady", appImage(appDigest)), `value: "{{ .Chart.Version }}"`, `value: "fixed"`, 1)
 }
 
 func TestTheReleaseAfterAnAdoptionRemovesWhatItDrops(t *testing.T) {

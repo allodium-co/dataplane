@@ -34,9 +34,13 @@ func packageRepoUmbrellaTGZ(t *testing.T, umbrellaRelPath string, depRelPaths []
 			if err != nil {
 				t.Fatalf("load dep chart %s: %v", depPath, err)
 			}
+			dep.Metadata.Version = version
 			deps = append(deps, dep)
 		}
 		ch.SetDependencies(deps...)
+		for _, pin := range ch.Metadata.Dependencies {
+			pin.Version = version
+		}
 	}
 	outPath, err := chartutil.Save(ch, t.TempDir())
 	if err != nil {
