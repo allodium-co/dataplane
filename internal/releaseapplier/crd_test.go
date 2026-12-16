@@ -57,8 +57,8 @@ func loadStatusSchema(t *testing.T) *schemaNode {
 	if err := yaml.Unmarshal(chart, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if revision := doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"]; revision != "3" {
-		t.Errorf("schema-revision = %q, want 3", revision)
+	if revision := doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"]; revision != "4" {
+		t.Errorf("schema-revision = %q, want 4", revision)
 	}
 	version := doc.Spec.Versions[0]
 	if doc.Spec.Group+"/"+version.Name != releaseverifier.APIVersion || doc.Spec.Scope != "Namespaced" ||

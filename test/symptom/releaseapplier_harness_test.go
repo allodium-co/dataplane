@@ -194,9 +194,12 @@ type fakeKubelet struct {
 	namespaces   []string
 	rolloutDelay time.Duration
 	firstSeen    map[string]time.Time
+	now          func() time.Time
+	played       map[string]string
 
 	mu          sync.Mutex
 	migrateFate string
+	podFates    map[string]podFate
 	timeline    []kubeletEvent
 }
 
@@ -278,6 +281,9 @@ func (k *fakeKubelet) sync(ctx context.Context, ns string) error {
 }
 
 func (k *fakeKubelet) finishJob(ctx context.Context, job kubeObject) error {
+	if fate, chosen := k.podFate(job); chosen {
+		return k.playJob(ctx, job, fate)
+	}
 	fate := k.fate(job.Metadata.Name)
 	if fate == "" || len(job.Status.Conditions) > 0 {
 		return nil
@@ -297,6 +303,9 @@ func (k *fakeKubelet) finishJob(ctx context.Context, job kubeObject) error {
 }
 
 func (k *fakeKubelet) rollOut(ctx context.Context, resource kubeResource, workload kubeObject) error {
+	if fate, chosen := k.podFate(workload); chosen && resource == deploymentResource {
+		return k.playDeployment(ctx, workload, fate)
+	}
 	replicas := workload.Spec.Replicas
 	if workload.Status.ObservedGeneration == workload.Metadata.Generation && workload.Status.AvailableReplicas == replicas {
 		return nil
@@ -393,7 +402,7 @@ func newApplierHarnessOnRoot(t *testing.T, mode releasetrust.LogProofMode, confi
 	upsertInstallConfigMap(t, h.updaterNS, h.facts, true)
 
 	h.serveNewRoot(mode)
-	h.kubelet = &fakeKubelet{cluster: h.cluster, namespaces: h.platformNamespaces(), firstSeen: map[string]time.Time{}, migrateFate: "Complete"}
+	h.kubelet = &fakeKubelet{cluster: h.cluster, namespaces: h.platformNamespaces(), firstSeen: map[string]time.Time{}, migrateFate: "Complete", now: h.clock.Now, played: map[string]string{}, podFates: map[string]podFate{}}
 
 	h.cfg = releaseapplier.Config{
 		PinnedRoot:       h.repo.pinnedRoot,
@@ -404,6 +413,7 @@ func newApplierHarnessOnRoot(t *testing.T, mode releasetrust.LogProofMode, confi
 		Render:           releaseverifier.RenderOptions{NamespaceMap: h.namespaceMap()},
 		Holder:           applierHolder,
 		StepPollInterval: 5 * time.Millisecond,
+		WatchPeriod:      time.Millisecond,
 		Now:              h.clock.Now,
 	}
 	h.restart(configure...)
@@ -443,6 +453,10 @@ func (h *applierHarness) grantApplierRBAC() {
 	h.applierClient = client
 	waitReleaseCRDReady(h.t, client, h.updaterNS)
 	waitApprovalCRDReady(h.t, client, h.updaterNS)
+	eventually(h.t, "a list of ClusterSpecs", func(ctx context.Context) bool {
+		_, st, err := client.Get(ctx, h.clusterSpecPath())
+		return err == nil && st == http.StatusOK
+	})
 }
 
 func (h *applierHarness) platformNamespaces() []string {

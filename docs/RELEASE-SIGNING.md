@@ -361,6 +361,76 @@ What the applier saw only while another root was pinned, such as a later root,
 a hold or a revocation, may then not stop a feed that serves older data. Do not
 move a pin back to an older root of the same repository; pin its newest root.
 
+## When an update does not go well
+
+The release applier checks the health of what it installs. It reads that from
+the Kubernetes API only: the status of the workloads and their pods, Events, and
+the status of the `ClusterSpec`. It opens no connection to the workloads and
+reads no logs. The result is in the status of the `PlatformState`:
+
+```bash
+kubectl -n <updater namespace> get platformstate platform -o yaml
+```
+
+**Failed** means the release is bad. `status.failure` says which step failed and
+why, and `status.applied` still names the release before it. The applier does not
+try this release again, and it does not put the old release back.
+
+| Reason | Meaning |
+|---|---|
+| `step_timeout` | A step took too long. The message names a container that keeps crashing, if there is one. |
+| `rollout_failed` | A Deployment did not make progress in time. |
+| `job_failed` | A Job of the release failed. |
+| `unhealthy` | Every step was done, but the platform did not stay healthy during the watch period. |
+
+**Blocked** can mean that your cluster does not let the release run. Nothing is
+recorded as failed. The applier tries again by itself on every reconcile, and
+time spent blocked does not count toward the time a step may take. A Job that
+passes its own deadline because it was blocked is created again.
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `unschedulable` | No node can take a pod. | Add capacity, or fix what the scheduler's message names. |
+| `image_pull_failed` | A node cannot pull an image. | Check the registry, the pull secret and the network. If the image itself is wrong, a newer release replaces this one. |
+| `pods_refused` | The API server refuses to create the pods. | Change the quota or the admission policy that the message names. |
+
+If the message names `an earlier Job`, a Job of a release that was replaced still
+waits. Delete that Job, and the update goes on.
+
+Blocked has other reasons too, such as a missing approval. The message always
+says what is needed.
+
+**The watch period.** After the last step the applier watches the platform for 5
+minutes before it records the release as applied. `APPLIER_WATCH_PERIOD` (or
+`--watch-period`) changes that. In this time:
+
+- a container that keeps crashing fails the release at once;
+- a pod that the cluster does not let run blocks the release, and the watch
+  starts over when that is solved;
+- the agent must report at least once, and every warehouse and Spark cluster
+  that ran before the update must not be in error. One that was already broken
+  before the update does not count.
+
+When the platform is still not healthy 10 minutes after the watch period, the
+release fails. An install taken over from Helm is not watched, since nothing is
+changed.
+
+**Trying a failed release again.** Fix the cause, then give the retry annotation
+a new value:
+
+```bash
+kubectl -n <updater namespace> annotate platformstate platform \
+  lakehouse.allodium.dev/retry="$(date +%s)" --overwrite
+```
+
+A newer release is installed without this.
+
+**Events and metrics.** Each new outcome creates one Event on the
+`PlatformState`: `ReleaseApplied`, `ReleaseFailed` or `ReleaseBlocked`. The
+metrics port serves `/metrics` with
+`allodium_release_applier_outcomes_total{outcome,reason}` and
+`allodium_release_applier_phase{phase}`.
+
 ## Repairing the applier's record
 
 The release applier keeps its record in the status of the `PlatformState`

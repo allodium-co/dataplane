@@ -67,17 +67,18 @@ func TestStartHealthServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := listener.Addr().String()
-	if _, err := StartHealthServer(t.Context(), addr, nil); err == nil {
+	if _, err := StartHealthServer(t.Context(), addr, nil, http.NotFoundHandler()); err == nil {
 		t.Error("an occupied address was accepted")
 	}
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	stop, err := StartHealthServer(t.Context(), addr, func() bool { return false })
+	metrics := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	stop, err := StartHealthServer(t.Context(), addr, func() bool { return false }, metrics)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[string]int{"/healthz": http.StatusOK, "/readyz": http.StatusServiceUnavailable, "/metrics": http.StatusNotFound} {
+	for path, want := range map[string]int{"/healthz": http.StatusOK, "/readyz": http.StatusServiceUnavailable, "/metrics": http.StatusNoContent} {
 		if got := probe(t.Context(), addr+path); got != want {
 			t.Errorf("%s = %d, want %d", path, got, want)
 		}

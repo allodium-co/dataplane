@@ -126,6 +126,7 @@ type testClock struct {
 func (c *testClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.now = c.now.Add(time.Nanosecond)
 	return c.now
 }
 
@@ -168,6 +169,7 @@ func newHarnessWithRoot(t *testing.T, mode releasetrust.LogProofMode, configure 
 		Namespace:        updaterNamespace,
 		Holder:           "applier-a",
 		StepPollInterval: time.Millisecond,
+		WatchPeriod:      time.Nanosecond,
 		Now:              clock.Now,
 		Render: releaseverifier.RenderOptions{
 			ImageRegistry: "ghcr.io/allodium-co",

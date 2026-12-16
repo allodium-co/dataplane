@@ -3,7 +3,7 @@
 # signed TUF release metadata, writes the verified ImageAllowList resource and
 # scans platform namespaces for image drift; it changes no workload. `apply`,
 # the applier, verifies a promoted release again and installs it. Both expose
-# /healthz and /readyz on :9090, and the verifier /metrics.
+# /healthz, /readyz and /metrics on :9090.
 #
 # Runs as uid/gid 65532 with a read-only root filesystem: the binary writes
 # nothing to disk. The runtime base has no shell or package manager, only CA
@@ -12,9 +12,9 @@
 # Build from the repository root:
 #   podman build -f images/release-verifier/Dockerfile -t allodium-release-verifier .
 #
-# Only the updater's own packages and the shared Kubernetes client helper are
-# copied in, so the build fails if it starts importing any agent, executor,
-# issuer, or query-log package.
+# Only the updater's own packages and the shared Kubernetes client and pod
+# health helpers are copied in, so the build fails if it starts importing any
+# agent, executor, issuer, or query-log package.
 #
 # Both bases are pinned by the digest of their multi-arch index, with the tag
 # kept for readability; move tag and digest together.
@@ -26,6 +26,7 @@ COPY go.mod go.sum ./
 COPY cmd/release-verifier ./cmd/release-verifier
 COPY internal/installconfig ./internal/installconfig
 COPY internal/k8sclient ./internal/k8sclient
+COPY internal/podhealth ./internal/podhealth
 COPY internal/releaseapplier ./internal/releaseapplier
 COPY internal/releasetrust ./internal/releasetrust
 COPY internal/releaseverifier ./internal/releaseverifier

@@ -261,15 +261,22 @@ func TestNotAdoptedNamesAFewObjects(t *testing.T) {
 	h.wantNoPlatformWrites()
 }
 
+func apiGroup(kind resourceType) string {
+	group, _, grouped := strings.Cut(kind.apiVersion, "/")
+	if !grouped {
+		return ""
+	}
+	return group
+}
+
 func TestRBACCoversOnlyWhatTheApplierWrites(t *testing.T) {
 	t.Parallel()
-	managed := map[string]bool{"/pods": true}
+	managed := map[string]bool{}
+	for kind, plural := range onlyListedPlurals {
+		managed[apiGroup(kind)+"/"+plural] = true
+	}
 	for kind, plural := range writablePlurals {
-		group, _, grouped := strings.Cut(kind.apiVersion, "/")
-		if !grouped {
-			group = ""
-		}
-		managed[group+"/"+plural] = true
+		managed[apiGroup(kind)+"/"+plural] = true
 	}
 	for _, rule := range PlatformNamespaceRBACRules() {
 		for _, resource := range rule.Resources {
@@ -279,7 +286,7 @@ func TestRBACCoversOnlyWhatTheApplierWrites(t *testing.T) {
 			}
 			delete(managed, id)
 			verbs := strings.Join(rule.Verbs, ",")
-			want := cmp.Or(map[string]string{"persistentvolumeclaims": "get,list,create", "pods": "list"}[resource], "get,list,create,patch,delete")
+			want := cmp.Or(map[string]string{"persistentvolumeclaims": "get,list,create", "pods": "list", "events": "list", "replicasets": "list", "clusterspecs": "list"}[resource], "get,list,create,patch,delete")
 			if verbs != want {
 				t.Errorf("%s verbs = %s, want %s", id, verbs, want)
 			}

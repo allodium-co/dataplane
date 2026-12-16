@@ -347,8 +347,8 @@ func unfinishedRollout(key objectKey, live map[string]any) string {
 	if !isScalable(key) {
 		return ""
 	}
-	progress, err := rolloutProgress(key, live)
-	if err != nil {
+	progress := rolloutProgress(key, live)
+	if progress.stalled != "" {
 		return "its last rollout failed"
 	}
 	return strings.TrimPrefix(progress.waiting, key.String()+" ")
