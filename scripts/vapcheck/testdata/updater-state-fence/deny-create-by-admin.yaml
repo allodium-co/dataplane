@@ -1,0 +1,20 @@
+apiGroup: lakehouse.allodium.dev
+apiVersion: v1alpha1
+resource: platformstates
+operation: CREATE
+namespace: tenant-a-updater
+username: kubernetes-admin
+expect:
+  denied:
+  - Only the release applier may create a PlatformState or write its status.
+namespaceObject:
+  metadata:
+    name: tenant-a-updater
+  status:
+    phase: Active
+object:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: PlatformState
+  metadata:
+    name: platform
+    namespace: tenant-a-updater

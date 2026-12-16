@@ -193,7 +193,7 @@ func TestChangedFactsReachTheInstalledRelease(t *testing.T) {
 		migrate := h.get(jobResource, h.computeNS, "migrate").Metadata.UID
 		prepare := h.get(jobResource, h.computeNS, "prepare").Metadata.UID
 		h.remove(h.releasePath("1.0.0"))
-		h.remove(h.updaterPath(releaseverifier.ReleaseApprovalResource, releaseverifier.ReleaseApprovalObjectName("1.0.0")+"-"+strings.TrimPrefix(string(digest), "sha256:")[:8]))
+		h.withdrawApprovals()
 
 		h.changeDomain("moved.acme.internal")
 		if status := h.wantApplied("1.0.0"); status.Applied.ConfigHash == first.Applied.ConfigHash {
@@ -272,8 +272,9 @@ func fullPlatformStatus() releaseapplier.PlatformStatus {
 		Lock:          &releaseapplier.Lock{Holder: "a", RenewedAt: at},
 		Floors:        []releaseapplier.Floor{{RootFingerprint: digest, ActiveRootFingerprint: digest, Sequence: 2, Digest: digest}},
 		FeedRecords: []releaseapplier.FeedRecord{{
-			RootFingerprint: digest, ActiveRootFingerprint: digest, RootVersion: 1, TimestampVersion: 4, TimestampKeys: digest,
-			SnapshotVersion: 3, SnapshotKeys: digest, TargetsVersion: 2, RevocationsVersion: 1,
+			RootFingerprint: digest, ActiveRootFingerprint: digest, RootVersion: 1, TargetsVersion: 2, RevocationsVersion: 1,
+			TimestampVersions: []releaseapplier.RoleVersion{{Version: 4, Keys: []string{digest}}},
+			SnapshotVersions:  []releaseapplier.RoleVersion{{Version: 3, Keys: []string{digest}}},
 		}},
 		Applied:         applied("1.0.1", 2),
 		PreviousApplied: applied("1.0.0", 1),
@@ -347,7 +348,10 @@ func TestPlatformStateSchemaKeepsTheWholeStatus(t *testing.T) {
 	}
 
 	unseen := stored
-	unseen.Status.FeedRecords = []releaseapplier.FeedRecord{{RootFingerprint: state.Status.Applied.Digest, ActiveRootFingerprint: state.Status.Applied.Digest, RootVersion: 1}}
+	unseen.Status.FeedRecords = []releaseapplier.FeedRecord{{
+		RootFingerprint: state.Status.Applied.Digest, ActiveRootFingerprint: state.Status.Applied.Digest, RootVersion: 1,
+		TimestampVersions: []releaseapplier.RoleVersion{}, SnapshotVersions: []releaseapplier.RoleVersion{},
+	}}
 	if stored, err = store.ReplaceStatus(timeout(t, 15*time.Second), unseen); err != nil || !reflect.DeepEqual(stored.Status.FeedRecords, unseen.Status.FeedRecords) {
 		t.Errorf("a record of a root whose feed was never read = %+v (%v), want %+v", stored.Status.FeedRecords, err, unseen.Status.FeedRecords)
 	}

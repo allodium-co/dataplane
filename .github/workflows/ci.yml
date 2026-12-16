@@ -345,6 +345,16 @@ jobs:
             -policy "$vap/netpol-fence.yaml" \
             -cases scripts/vapcheck/testdata/updater-networkpolicy-fence
           echo "::endgroup::"
+          echo "::group::vapcheck updater-state-fence"
+          sed \
+            -e 's|[$]{policy_name}|allodium-updater-state-fence.tenant-a-updater|g' \
+            -e 's|[$]{applier_username}|system:serviceaccount:tenant-a-updater:release-applier|g' \
+            terraform/modules/data-plane/files/updater-state-fence-policy.yaml.tftpl \
+            >"$vap/state-fence.yaml"
+          go run ./scripts/vapcheck \
+            -policy "$vap/state-fence.yaml" \
+            -cases scripts/vapcheck/testdata/updater-state-fence
+          echo "::endgroup::"
 
       # The release's anonymous-pull job reads the published chart list from
       # this flag. It only runs on a tag, so a script change that breaks the

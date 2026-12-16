@@ -84,6 +84,13 @@ control-plane credential.
   release is promoted or is verified as installed; the default `manual`
   policy promotes only the version you name in `release_version`. Until then the policy warns about
   the platform's own pods too, and that is not a sign of misuse.
+- A ValidatingAdmissionPolicy and binding
+  `allodium-updater-state-fence.<updater_namespace>` (cluster-scoped) that
+  protect the release applier's record, the `PlatformState` in
+  `updater_namespace`. Only the applier's ServiceAccount may create it or write
+  its status, and nobody may delete it except together with its namespace. See
+  "Repairing the applier's record" in `docs/RELEASE-SIGNING.md` in the
+  dataplane repository.
 - A ClusterRole and ClusterRoleBinding `allodium-gateway-tokenreview-<compute
   namespace>` (cluster-scoped) that let the auth gateway create TokenReviews
   and nothing else. The gateway uses them to check the token each warehouse
@@ -454,6 +461,7 @@ default, or an empty one, and is marked sensitive.
 | `updater_applier_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy fencing mutations by the release applier for this install. |
 | `updater_pod_fence_policy_name` | Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install. |
 | `updater_networkpolicy_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy restricting the release applier to pod-to-pod NetworkPolicies of an allowed shape. |
+| `updater_state_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy that lets only the release applier write its PlatformState record, and lets nobody delete it while its namespace stays. |
 
 No secret or credential value is exposed as an output.
 

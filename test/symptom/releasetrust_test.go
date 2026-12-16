@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -59,6 +60,7 @@ type testReleaseRepo struct {
 	tgtThresh   int
 	snapKey     testKey
 	tsKey       testKey
+	listedKeys  map[string][]testKey
 	sigsum      testSigsum
 	logMode     releasetrust.LogProofMode
 	rootVersion int64
@@ -247,11 +249,12 @@ func (r *testReleaseRepo) buildRootMeta(version int64, expires time.Time) *metad
 		}
 	}
 	root.Signed.Roles[metadata.TARGETS].Threshold = r.tgtThresh
-	if err := root.Signed.AddKey(r.snapKey.tufKey, metadata.SNAPSHOT); err != nil {
-		r.t.Fatalf("add snapshot key: %v", err)
-	}
-	if err := root.Signed.AddKey(r.tsKey.tufKey, metadata.TIMESTAMP); err != nil {
-		r.t.Fatalf("add timestamp key: %v", err)
+	for _, role := range []string{metadata.SNAPSHOT, metadata.TIMESTAMP} {
+		for _, k := range r.keysListedFor(role) {
+			if err := root.Signed.AddKey(k.tufKey, role); err != nil {
+				r.t.Fatalf("add %s key: %v", role, err)
+			}
+		}
 	}
 	sigsumCfg := r.sigsum.config()
 	sigsumCfg.Mode = r.logMode
@@ -259,6 +262,25 @@ func (r *testReleaseRepo) buildRootMeta(version int64, expires time.Time) *metad
 		releasetrust.RootSigsumExtensionKey: sigsumCfg,
 	}
 	return root
+}
+
+func (r *testReleaseRepo) keysListedFor(role string) []testKey {
+	if listed := r.listedKeys[role]; listed != nil {
+		return listed
+	}
+	if role == metadata.SNAPSHOT {
+		return []testKey{r.snapKey}
+	}
+	return []testKey{r.tsKey}
+}
+
+func signUnderKeyID[T metadata.Roles](t *testing.T, meta *metadata.Metadata[T], key testKey) {
+	t.Helper()
+	meta.ClearSignatures()
+	if _, err := meta.Sign(key.signer); err != nil {
+		t.Fatalf("sign online metadata: %v", err)
+	}
+	meta.Signatures[0].KeyID = key.keyID
 }
 
 func (r *testReleaseRepo) writeRoot(version int64, expires time.Time, signers []testKey) {
@@ -409,22 +431,22 @@ func (r *testReleaseRepo) signSnapshotTimestamp(snapExp, tsExp time.Time) {
 	snap.Signed.Meta["targets.json"] = metadata.MetaFile(r.tgtVersion)
 	r.writeHoldsIndex(snap)
 	r.listRevocations(snap)
-	if _, err := snap.Sign(r.snapKey.signer); err != nil {
-		r.t.Fatalf("sign snapshot: %v", err)
-	}
+	signUnderKeyID(r.t, snap, r.snapKey)
 	snapRaw, err := snap.ToBytes(false)
 	if err != nil {
 		r.t.Fatalf("marshal snapshot: %v", err)
 	}
 	r.files[fmt.Sprintf("metadata/%d.snapshot.json", r.snapVersion)] = snapRaw
+	r.signTimestamp(tsExp)
+}
 
+func (r *testReleaseRepo) signTimestamp(tsExp time.Time) {
+	r.t.Helper()
 	r.tsVersion++
 	ts := metadata.Timestamp(tsExp)
 	ts.Signed.Version = r.tsVersion
 	ts.Signed.Meta["snapshot.json"] = metadata.MetaFile(r.snapVersion)
-	if _, err := ts.Sign(r.tsKey.signer); err != nil {
-		r.t.Fatalf("sign timestamp: %v", err)
-	}
+	signUnderKeyID(r.t, ts, r.tsKey)
 	tsRaw, err := ts.ToBytes(false)
 	if err != nil {
 		r.t.Fatalf("marshal timestamp: %v", err)
@@ -578,6 +600,7 @@ func (r *testReleaseRepo) clone() *testReleaseRepo {
 		tgtThresh:   r.tgtThresh,
 		snapKey:     r.snapKey,
 		tsKey:       r.tsKey,
+		listedKeys:  maps.Clone(r.listedKeys),
 		sigsum:      r.sigsum,
 		logMode:     r.logMode,
 		rootVersion: r.rootVersion,

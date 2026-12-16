@@ -1,0 +1,34 @@
+# Enforcing admission fence for the release applier's record, the PlatformState
+# in this install's updater namespace. Its status holds what the applier
+# accepted and applied, and the applier's rollback protection reads it back.
+# - Only the applier's ServiceAccount creates the object or writes its status.
+# - Nobody deletes it, the applier and the garbage collector included, unless
+#   its namespace is being deleted, so that uninstalling keeps working.
+# - UPDATE of the object itself is not matched: the API server ignores status
+#   changes there, and administrators set the retry annotation that way.
+# - apiVersions is "*" so that every served version of the record is covered.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ${policy_name}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["lakehouse.allodium.dev"]
+        apiVersions: ["*"]
+        resources: ["platformstates"]
+        operations: ["CREATE", "DELETE"]
+      - apiGroups: ["lakehouse.allodium.dev"]
+        apiVersions: ["*"]
+        resources: ["platformstates/status"]
+        operations: ["UPDATE"]
+  validations:
+    - expression: >-
+        request.operation == 'DELETE' ||
+        request.userInfo.username == '${applier_username}'
+      message: Only the release applier may create a PlatformState or write its status.
+    - expression: >-
+        request.operation != 'DELETE' ||
+        has(namespaceObject.metadata.deletionTimestamp)
+      message: A PlatformState records what the updater accepted and applied. It is deleted only together with its namespace.

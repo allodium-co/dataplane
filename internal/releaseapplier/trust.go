@@ -34,7 +34,7 @@ func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
 	if refusal != nil {
 		return verifiedRelease{}, s.trustRefusal(w, refusal)
 	}
-	if err := checkActiveRootRecords(recordsBefore, s.pinned, res.Versions); err != nil {
+	if err := checkActiveRootRecords(recordsBefore, s.pinned, res.Served); err != nil {
 		return verifiedRelease{}, err
 	}
 	verified := verifiedRelease{
@@ -134,39 +134,71 @@ func (s *session) checkVerified(w work, verified verifiedRelease, mode releasetr
 	return nil
 }
 
-func (s *session) checkApproval(ctx context.Context, w work, verified verifiedRelease) error {
-	if w.trigger != TriggerRelease {
-		return nil
-	}
-	needsApproval := releaseverifier.ReleaseNeedsApproval(s.cfg.Policy, s.currentInstall(verified.installedManifest), verified.manifest)
-	needsCosignature := len(s.cfg.CosignPublicKeys) > 0
-	if !needsApproval && !needsCosignature {
-		return nil
-	}
+func (s *session) checkApproval(ctx context.Context, verified verifiedRelease) error {
 	approvals, err := s.deps.Approvals.List(ctx)
 	if err != nil {
 		return fmt.Errorf("read release approvals: %w", err)
 	}
-	approvals = releaseverifier.ApprovalsUnderPinnedRoot(approvals, s.pinned)
-	if needsApproval {
-		if err := requireApproval(approvals, verified); err != nil {
+	underPinnedRoot := releaseverifier.ApprovalsUnderPinnedRoot(approvals, s.pinned)
+	if _, approved := releaseverifier.FindMatchingApproval(underPinnedRoot, release.Digest(verified.digest)); !approved {
+		if err := s.checkNeedsNoApproval(ctx, verified); err != nil {
 			return err
 		}
 	}
-	if needsCosignature {
+	if s.isReapply(verified) {
 		return s.requireCosignature(approvals, verified)
 	}
-	return nil
+	return s.requireCosignature(underPinnedRoot, verified)
 }
 
-func requireApproval(approvals []releaseverifier.ReleaseApproval, verified verifiedRelease) error {
-	if _, found := releaseverifier.FindMatchingApproval(approvals, release.Digest(verified.digest)); !found {
-		return blocked(ReasonApprovalMissing, "release %s (%s) needs a ReleaseApproval given under the pinned root", verified.manifest.Version, verified.digest)
+func (s *session) isReapply(verified verifiedRelease) bool {
+	applied := s.state.Status.Applied
+	return applied != nil && verified.digest == applied.Digest
+}
+
+func (s *session) checkNeedsNoApproval(ctx context.Context, verified verifiedRelease) error {
+	running, err := s.runningVersions(ctx)
+	if err != nil {
+		return err
 	}
-	return nil
+	version := verified.manifest.Version
+	switch {
+	case s.isReapply(verified):
+		if running.isOnly(version) {
+			return nil
+		}
+		return approvalMissing(verified, "is recorded as installed, but %s", running)
+	case running.includeNewerThan(version):
+		return approvalMissing(verified, "is older than what runs: %s", running)
+	case s.cfg.Policy == releaseverifier.UpdatePolicyManual && version != s.cfg.ReleaseVersion:
+		return approvalMissing(verified, "is not the one release_version names (%q)", s.cfg.ReleaseVersion)
+	case releaseverifier.ReleaseNeedsApproval(s.cfg.Policy, s.installShownBy(running, verified), verified.manifest):
+		return approvalMissing(verified, "may not be installed on its own under the %s policy", s.cfg.Policy)
+	default:
+		return nil
+	}
+}
+
+func approvalMissing(verified verifiedRelease, finding string, args ...any) error {
+	return blocked(ReasonApprovalMissing, "release %s (%s) %s: approve it with a ReleaseApproval given under the pinned root", verified.manifest.Version, verified.digest, fmt.Sprintf(finding, args...))
+}
+
+func (s *session) installShownBy(running runningVersions, verified verifiedRelease) releaseverifier.Install {
+	applied := s.state.Status.Applied
+	consistent := running.includeNoneBut(verified.manifest.Version)
+	if applied != nil {
+		consistent = running.areAllAtLeast(applied.Version)
+	}
+	if !consistent {
+		return releaseverifier.UnknownInstall()
+	}
+	return s.currentInstall(verified.installedManifest)
 }
 
 func (s *session) requireCosignature(approvals []releaseverifier.ReleaseApproval, verified verifiedRelease) error {
+	if len(s.cfg.CosignPublicKeys) == 0 {
+		return nil
+	}
 	if !releaseverifier.HasValidCosignature(approvals, release.Digest(verified.digest), verified.manifest.Sequence, s.cfg.CosignPublicKeys) {
 		return blocked(ReasonCosignatureMissing, "release %s (%s) needs a ReleaseApproval with a valid cosignature", verified.manifest.Version, verified.digest)
 	}

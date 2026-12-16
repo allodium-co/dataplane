@@ -1,0 +1,19 @@
+apiGroup: lakehouse.allodium.dev
+apiVersion: v1alpha1
+resource: platformstates
+operation: CREATE
+namespace: tenant-a-updater
+username: system:serviceaccount:tenant-a-updater:release-applier
+expect:
+  admitted: true
+namespaceObject:
+  metadata:
+    name: tenant-a-updater
+  status:
+    phase: Active
+object:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: PlatformState
+  metadata:
+    name: platform
+    namespace: tenant-a-updater

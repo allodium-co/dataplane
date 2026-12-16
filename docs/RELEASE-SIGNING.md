@@ -229,6 +229,21 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
   If `sign root` refuses a root that is not published yet, delete its
   `<n>.root.json` and rotate again from the root before it.
 
+  Installs remember the highest timestamp and snapshot versions they accepted,
+  and which keys the root trusted for the role at that time. What a rotation of
+  an online key does to that memory depends on the kind of change:
+
+  - **Adding a key** next to the old one keeps it. Older metadata stays refused.
+  - **Replacing every key** of the role at once starts its versions over. The
+    old keys' metadata is no longer accepted. Do this when a key may have leaked.
+  - **Dropping one key and keeping another** makes installs forget the versions
+    they accepted while the dropped key was trusted. Older metadata signed with
+    a kept key is then accepted again until it expires. `root rotate` and
+    `root revoke --role --key-id` warn about this and still write the root. If
+    the dropped key may have leaked, do not publish that root. Delete its
+    `<n>.root.json` and rotate again from the root before it, replacing every
+    key of the role at once.
+
 - **Root environment:** mark a root that has no environment yet, or tighten a
   marked one (`dev` to `staging` to `production`), then sign the new root as
   above. A marked root is never loosened; start a new repository instead.
@@ -297,6 +312,11 @@ under each root it was pinned to. It reads the feed on every reconcile, also
 when there is nothing to install. The records are in `feedRecords` in the
 `PlatformState` status, so they survive a restart.
 
+A recorded timestamp or snapshot version counts as long as every key that was
+trusted for the role when it was recorded is still trusted for it. Once the root
+drops one of those keys, the version no longer counts, so an install recovers
+from a leaked key that signed a very high version.
+
 Until a release has been applied under the pinned root, the feed must be at
 least as new as **every** record, and a release may not be below the highest
 sequence applied under any root. This also holds before the first install: once
@@ -340,6 +360,105 @@ unrelated roots and back. Such a root is checked mainly against its own record.
 What the applier saw only while another root was pinned, such as a later root,
 a hold or a revocation, may then not stop a feed that serves older data. Do not
 move a pin back to an older root of the same repository; pin its newest root.
+
+## Repairing the applier's record
+
+The release applier keeps its record in the status of the `PlatformState`
+named `platform`, in the updater namespace. The record holds the rollback
+floors, the feed metadata it accepted, and the release that is installed.
+
+The Terraform module installs a ValidatingAdmissionPolicy and binding,
+`allodium-updater-state-fence.<updater namespace>`, that protect the record:
+
+- Only the applier's ServiceAccount may create the object or write its status.
+- Nobody may delete the object, except together with its namespace. Deleting
+  the updater namespace and running `terraform destroy` still work.
+- Administrators can still set the `lakehouse.allodium.dev/retry` annotation.
+
+**When a repair is needed.** The applier reports `Blocked` with the reason
+`trust_record_unreadable`. It applies nothing until the record is repaired.
+`APPLIER_RESET_FLOOR_FOR_ROOT` does not lift this. If the status message asks
+you to upgrade the CRD, do that first; the record itself may be fine.
+
+**Who can do it.** Only a cluster administrator of your cluster. The updater
+cannot repair its own record, and Allodium cannot do it for you.
+
+### Restoring a backup
+
+This is the preferred way. Keep a copy of the record, and refresh it after
+every update:
+
+```bash
+kubectl -n <updater namespace> get platformstate platform -o yaml > platform.yaml
+```
+
+To restore it:
+
+1. Stop the release applier.
+2. Remove `metadata.resourceVersion` and `metadata.uid` from `platform.yaml`.
+3. Write the status as the applier's ServiceAccount. Your account needs the
+   right to impersonate it:
+
+   ```bash
+   kubectl -n <updater namespace> replace --subresource=status \
+     --as=system:serviceaccount:<updater namespace>:release-applier \
+     -f platform.yaml
+   ```
+
+4. Start the applier again.
+
+The policy stays on for everyone else during the repair. If audit logging is on,
+the API server's audit log names you as well as the ServiceAccount.
+
+Restore the newest backup you have. An older backup is older knowledge: the
+applier no longer remembers releases and feed metadata it accepted after the
+backup was made.
+
+### Starting over without a backup
+
+Do this only when there is no backup. The policy stays on here too.
+
+1. Stop the release applier.
+2. Set `release_version` to the version that runs now and run
+   `terraform apply`. If that starts the applier, stop it again.
+3. Save an empty record as `platform.yaml`:
+
+   ```yaml
+   apiVersion: lakehouse.allodium.dev/v1alpha1
+   kind: PlatformState
+   metadata:
+     name: platform
+   status:
+     phase: Idle
+   ```
+
+4. Write it with the same `kubectl replace` command as for a backup.
+5. Start the applier again. It installs `release_version` and records it.
+
+An install that the applier took over from Helm is taken over again here. That
+works only when what runs matches `release_version` and the current settings.
+If the applier reports `not_adoptable`, its message names what differs. Set it
+back to what runs, let the applier record the release, and then make the change
+again.
+
+The applier then forgets every floor and feed record. Until it has read the feed
+again, it no longer notices a feed that serves older data or an older release
+list. That is why a backup is better.
+
+Without a record, a release older than the one that runs always needs a
+`ReleaseApproval`. A newer one needs it when it has a migration that cannot be
+undone, and always under the `approve` and `patch-auto` policies.
+
+### Limits
+
+The policy is as strong as the control over these rights. Give them to cluster
+administrators only:
+
+- acting as the applier's ServiceAccount: impersonating it, creating tokens for
+  it, or running pods in the updater namespace;
+- changing or deleting the policy or its binding;
+- changing or deleting the `PlatformState` CRD. Deleting it removes the record of
+  every install on the cluster.
 
 ## Dev releases
 

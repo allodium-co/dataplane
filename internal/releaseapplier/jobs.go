@@ -34,6 +34,9 @@ func (s *session) jobProgress(ctx context.Context, job releaseverifier.RenderedO
 	if !found {
 		return s.createJob(ctx, key, job)
 	}
+	if !isUpdaterOwned(live) {
+		return waitProgress{}, notAdopted([]string{key.String()})
+	}
 	state, message := readJobState(live)
 	if text(live, "metadata", "annotations", OperationAnnotation) != s.state.Status.Operation.ID {
 		return s.retirePredecessor(ctx, key, live, state)

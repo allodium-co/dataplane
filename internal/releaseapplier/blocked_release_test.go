@@ -180,12 +180,41 @@ func TestConfiguredCosignKeysRequireACosignatureUnderEveryPolicy(t *testing.T) {
 			h.api.edit(approval, func(o map[string]any) { child(o, "spec")["cosignature"] = cosign(t, digest, 1, key) })
 			h.wantApplied("1.0.0")
 
+			given, _ := h.api.object(approval)
 			h.api.drop(approval)
 			h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+			h.api.forgetWrites()
+			h.wantBlocked(ReasonCosignatureMissing)
+			h.wantNoPlatformWrites()
+			h.api.put(t, approval, given)
 			h.wantApplied("1.0.0")
 			h.wantDomain("two.example.com")
 		})
 	}
+}
+
+func TestACosignatureGivenUnderAnotherRootHoldsOnlyForTheInstalledRelease(t *testing.T) {
+	t.Parallel()
+	key := newCosignKey(t)
+	h := newHarness(t, func(cfg *Config) { cfg.CosignPublicKeys = []crypto.PublicKey{key.Public()} })
+	digest := h.publish("1.0.0", 1)
+	h.approve(digest)
+	approval := approvalsPath + "/" + releaseverifier.ReleaseApprovalObjectName("1.0.0")
+	givenUnder := func(root string) {
+		h.api.edit(approval, func(o map[string]any) {
+			child(o, "spec")["cosignature"] = cosign(t, digest, 1, key)
+			child(o, "spec")["pinnedRootFingerprint"] = root
+		})
+	}
+	givenUnder(appImage)
+	h.wantBlocked(ReasonCosignatureMissing)
+	h.wantNoPlatformWrites()
+	givenUnder(string(release.DigestBytes(h.cfg.PinnedRoot)))
+	h.wantApplied("1.0.0")
+	givenUnder(appImage)
+	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.wantApplied("1.0.0")
+	h.wantDomain("two.example.com")
 }
 
 func TestUnusableCosignKeysFileStopsStartup(t *testing.T) {

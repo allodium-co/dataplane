@@ -430,7 +430,7 @@ func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
 	if err := s.guardHalfInstalled(verified.work()); err != nil {
 		return plannedRelease{}, err
 	}
-	if err := s.checkApproval(ctx, w, verified); err != nil {
+	if err := s.checkApproval(ctx, verified); err != nil {
 		return plannedRelease{}, err
 	}
 	if err := s.checkRequirements(ctx, verified); err != nil {

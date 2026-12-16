@@ -105,10 +105,15 @@ func appendSpec(t *testing.T, policy, library map[string]any, field string) {
 
 func (h *applierHarness) installFence(policy map[string]any, name string, binding map[string]any) {
 	h.t.Helper()
+	h.installFenceIn(h.platformNamespaces(), policy, name, binding)
+}
+
+func (h *applierHarness) installFenceIn(namespaces []string, policy map[string]any, name string, binding map[string]any) {
+	h.t.Helper()
 	binding["policyName"] = name
 	binding["validationActions"] = []string{"Deny"}
 	binding["matchResources"] = map[string]any{"namespaceSelector": map[string]any{"matchExpressions": []any{map[string]any{
-		"key": "kubernetes.io/metadata.name", "operator": "In", "values": h.platformNamespaces(),
+		"key": "kubernetes.io/metadata.name", "operator": "In", "values": namespaces,
 	}}}}
 	for collection, object := range map[string]map[string]any{
 		"validatingadmissionpolicies":       policy,

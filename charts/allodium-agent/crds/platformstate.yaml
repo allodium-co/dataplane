@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "2"
+    lakehouse.allodium.dev/schema-revision: "3"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -132,7 +132,10 @@ spec:
                   x-kubernetes-list-map-keys: [rootFingerprint]
                   items:
                     type: object
-                    required: [rootFingerprint, activeRootFingerprint, rootVersion, timestampVersion, snapshotVersion, targetsVersion, revocationsVersion]
+                    # timestampVersions and snapshotVersions are not listed here. The applier
+                    # refuses a record that lacks one, and it writes that refusal to the status
+                    # that still holds the record. A schema that required them would reject it.
+                    required: [rootFingerprint, activeRootFingerprint, rootVersion, targetsVersion, revocationsVersion]
                     properties:
                       rootFingerprint:
                         type: string
@@ -147,24 +150,44 @@ spec:
                         format: int64
                         minimum: 1
                         description: Version of the highest root accepted from the feed.
-                      timestampVersion:
-                        type: integer
-                        format: int64
-                        minimum: 0
-                        description: Highest timestamp version accepted under the keys in timestampKeys, 0 until one was accepted under them.
-                      timestampKeys:
-                        type: string
-                        pattern: "^sha256:[0-9a-f]{64}$"
-                        description: SHA-256 digest identifying the keys the highest accepted root trusts for the timestamp.
-                      snapshotVersion:
-                        type: integer
-                        format: int64
-                        minimum: 0
-                        description: Highest snapshot version accepted under the keys in snapshotKeys, 0 until one was accepted under them.
-                      snapshotKeys:
-                        type: string
-                        pattern: "^sha256:[0-9a-f]{64}$"
-                        description: SHA-256 digest identifying the keys the highest accepted root trusts for the snapshot.
+                      timestampVersions:
+                        type: array
+                        description: Accepted timestamp versions, empty until one was accepted. A version counts while all of its keys are still trusted for the timestamp.
+                        items:
+                          type: object
+                          required: [version, keys]
+                          properties:
+                            version:
+                              type: integer
+                              format: int64
+                              minimum: 1
+                              description: Accepted timestamp version.
+                            keys:
+                              type: array
+                              minItems: 1
+                              description: SHA-256 digests of the public keys trusted for the timestamp when the version was accepted.
+                              items:
+                                type: string
+                                pattern: "^sha256:[0-9a-f]{64}$"
+                      snapshotVersions:
+                        type: array
+                        description: Accepted snapshot versions, empty until one was accepted. A version counts while all of its keys are still trusted for the snapshot.
+                        items:
+                          type: object
+                          required: [version, keys]
+                          properties:
+                            version:
+                              type: integer
+                              format: int64
+                              minimum: 1
+                              description: Accepted snapshot version.
+                            keys:
+                              type: array
+                              minItems: 1
+                              description: SHA-256 digests of the public keys trusted for the snapshot when the version was accepted.
+                              items:
+                                type: string
+                                pattern: "^sha256:[0-9a-f]{64}$"
                       targetsVersion:
                         type: integer
                         format: int64

@@ -17,14 +17,12 @@ func (r FeedRecord) knows(fingerprint string) bool {
 
 func (r FeedRecord) versions() releasetrust.MetadataVersions {
 	return releasetrust.MetadataVersions{
-		Root:          r.RootVersion,
-		RootDigest:    release.Digest(r.ActiveRootFingerprint),
-		Timestamp:     r.TimestampVersion,
-		TimestampKeys: release.Digest(r.TimestampKeys),
-		Snapshot:      r.SnapshotVersion,
-		SnapshotKeys:  release.Digest(r.SnapshotKeys),
-		Targets:       r.TargetsVersion,
-		Revocations:   r.RevocationsVersion,
+		Root:        r.RootVersion,
+		RootDigest:  release.Digest(r.ActiveRootFingerprint),
+		Timestamps:  trustedRoleVersions(r.TimestampVersions),
+		Snapshots:   trustedRoleVersions(r.SnapshotVersions),
+		Targets:     r.TargetsVersion,
+		Revocations: r.RevocationsVersion,
 	}
 }
 
@@ -33,13 +31,39 @@ func newFeedRecord(root string, versions releasetrust.MetadataVersions) FeedReco
 		RootFingerprint:       root,
 		ActiveRootFingerprint: string(versions.RootDigest),
 		RootVersion:           versions.Root,
-		TimestampVersion:      versions.Timestamp,
-		TimestampKeys:         string(versions.TimestampKeys),
-		SnapshotVersion:       versions.Snapshot,
-		SnapshotKeys:          string(versions.SnapshotKeys),
+		TimestampVersions:     recordedRoleVersions(versions.Timestamps),
+		SnapshotVersions:      recordedRoleVersions(versions.Snapshots),
 		TargetsVersion:        versions.Targets,
 		RevocationsVersion:    versions.Revocations,
 	}
+}
+
+func trustedRoleVersions(recorded []RoleVersion) []releasetrust.RoleVersion {
+	out := make([]releasetrust.RoleVersion, 0, len(recorded))
+	for _, entry := range recorded {
+		out = append(out, releasetrust.RoleVersion{Version: entry.Version, Keys: convertStrings[release.Digest](entry.Keys)})
+	}
+	return out
+}
+
+func recordedRoleVersions(versions []releasetrust.RoleVersion) []RoleVersion {
+	out := make([]RoleVersion, 0, len(versions))
+	for _, entry := range versions {
+		out = append(out, RoleVersion{Version: entry.Version, Keys: convertStrings[string](entry.Keys)})
+	}
+	return out
+}
+
+func convertStrings[To, From ~string](in []From) []To {
+	out := make([]To, 0, len(in))
+	for _, value := range in {
+		out = append(out, To(value))
+	}
+	return out
+}
+
+func (r FeedRecord) equal(other FeedRecord) bool {
+	return reflect.DeepEqual(r, other)
 }
 
 func versionsKnownTo(records []FeedRecord, root string) releasetrust.MetadataVersions {
@@ -77,7 +101,7 @@ func raiseFeedRecords(records []FeedRecord, pinned string, accepted releasetrust
 			out[i] = newFeedRecord(record.RootFingerprint, lineage)
 		}
 	}
-	if slices.Contains(out, own) {
+	if slices.ContainsFunc(out, own.equal) {
 		return out, own
 	}
 	return append(out, own), own
@@ -90,7 +114,7 @@ func (s *session) recordFeed(ctx context.Context, accepted releasetrust.Metadata
 	status := &s.state.Status
 	records, own := raiseFeedRecords(status.FeedRecords, s.pinned, accepted)
 	floors := trackActiveRoot(status.Floors, s.pinned, own.ActiveRootFingerprint)
-	if slices.Equal(records, status.FeedRecords) && reflect.DeepEqual(floors, status.Floors) {
+	if slices.EqualFunc(records, status.FeedRecords, FeedRecord.equal) && reflect.DeepEqual(floors, status.Floors) {
 		return nil
 	}
 	status.FeedRecords = records
@@ -98,13 +122,13 @@ func (s *session) recordFeed(ctx context.Context, accepted releasetrust.Metadata
 	if err := s.persist(ctx); err != nil {
 		return err
 	}
-	if !slices.Contains(s.state.Status.FeedRecords, own) {
+	if !slices.ContainsFunc(s.state.Status.FeedRecords, own.equal) {
 		return blocked(ReasonTrustRecordUnreadable, "the PlatformState CRD on this cluster does not keep status.feedRecords; upgrade the CRD before a release can be applied")
 	}
 	return nil
 }
 
-func checkActiveRootRecords(records []FeedRecord, pinned string, served releasetrust.MetadataVersions) error {
+func checkActiveRootRecords(records []FeedRecord, pinned string, served releasetrust.ServedVersions) error {
 	for _, record := range records {
 		if record.knows(pinned) || !record.knows(string(served.RootDigest)) {
 			continue
@@ -150,20 +174,31 @@ func (r FeedRecord) malformed() string {
 		return "a negative version"
 	}
 	return cmp.Or(
-		malformedOnlineRole("timestamp", r.TimestampVersion, r.TimestampKeys),
-		malformedOnlineRole("snapshot", r.SnapshotVersion, r.SnapshotKeys),
+		malformedRoleVersions("timestampVersions", r.TimestampVersions),
+		malformedRoleVersions("snapshotVersions", r.SnapshotVersions),
 	)
 }
 
-func malformedOnlineRole(role string, version int64, keys string) string {
-	if version == 0 && keys == "" {
-		return ""
+func malformedRoleVersions(field string, recorded []RoleVersion) string {
+	if recorded == nil {
+		return "no " + field
 	}
-	if version < 0 {
-		return "a negative " + role + "Version"
+	for _, entry := range recorded {
+		if problem := entry.malformed(); problem != "" {
+			return problem + " in " + field
+		}
 	}
-	if !release.Digest(keys).Valid() {
-		return "a " + role + "Version without valid " + role + "Keys"
+	return ""
+}
+
+func (v RoleVersion) malformed() string {
+	switch {
+	case v.Version < 1:
+		return "a version below 1"
+	case len(v.Keys) == 0:
+		return "a version without keys"
+	case slices.ContainsFunc(v.Keys, func(key string) bool { return !release.Digest(key).Valid() }):
+		return "a version with an invalid key digest"
 	}
 	return ""
 }
@@ -198,5 +233,5 @@ func floorsWithoutRecord(status PlatformStatus) string {
 }
 
 func (r FeedRecord) complete() bool {
-	return r.TimestampKeys != "" && r.SnapshotKeys != "" && min(r.TargetsVersion, r.RevocationsVersion) > 0
+	return min(len(r.TimestampVersions), len(r.SnapshotVersions)) > 0 && min(r.TargetsVersion, r.RevocationsVersion) > 0
 }

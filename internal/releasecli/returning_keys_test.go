@@ -1,6 +1,7 @@
 package releasecli
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"os"
 	"path/filepath"
@@ -40,6 +41,107 @@ func TestRotateAndVerifyRefuseARepositoryWithAMissingEarlierRoot(t *testing.T) {
 	}
 	if latest := latestMetadataVersion(f.repoDir, metadata.ROOT); latest != 2 {
 		t.Errorf("latest root version = %d, want 2", latest)
+	}
+}
+
+func TestDroppingAnOnlineKeyBesideAKeptOneWarns(t *testing.T) {
+	t.Parallel()
+	newKey := func() *metadata.Key {
+		public, _, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := metadata.KeyFromPublicKey(public)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	a, b, c := newKey(), newKey(), newKey()
+	aliasOfA := &metadata.Key{Type: a.Type, Scheme: a.Scheme, Value: metadata.KeyVal{PublicKey: strings.ToUpper(a.Value.PublicKey)}}
+	idOf := func(key *metadata.Key) string {
+		id, err := key.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	if idOf(a) == idOf(aliasOfA) {
+		t.Fatal("control: the alias has the same key ID")
+	}
+	rootListing := func(version int64, role string, keys []*metadata.Key) *metadata.RootType {
+		root := metadata.Root()
+		root.Signed.Version = version
+		for _, key := range keys {
+			if err := root.Signed.AddKey(key, role); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return &root.Signed
+	}
+	tests := map[string]struct {
+		before, after, dropped []*metadata.Key
+	}{
+		"nothing changed":                       {[]*metadata.Key{a, b}, []*metadata.Key{b, a}, nil},
+		"a key added":                           {[]*metadata.Key{a}, []*metadata.Key{a, b}, nil},
+		"the only key replaced":                 {[]*metadata.Key{a}, []*metadata.Key{b}, nil},
+		"every key replaced":                    {[]*metadata.Key{a, b}, []*metadata.Key{c}, nil},
+		"one of two IDs of a key removed":       {[]*metadata.Key{a, aliasOfA}, []*metadata.Key{aliasOfA}, nil},
+		"one key removed":                       {[]*metadata.Key{a, b}, []*metadata.Key{b}, []*metadata.Key{a}},
+		"one key replaced":                      {[]*metadata.Key{a, b}, []*metadata.Key{b, c}, []*metadata.Key{a}},
+		"two keys removed":                      {[]*metadata.Key{a, b, c}, []*metadata.Key{c}, []*metadata.Key{a, b}},
+		"a key removed and the other ID listed": {[]*metadata.Key{a, b}, []*metadata.Key{aliasOfA}, []*metadata.Key{b}},
+	}
+	for name, tt := range tests {
+		for _, role := range metadata.TOP_LEVEL_ROLE_NAMES {
+			t.Run(name+" for "+role, func(t *testing.T) {
+				t.Parallel()
+				got, err := droppedKeyWarnings(rootListing(2, role, tt.before), rootListing(3, role, tt.after))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(tt.dropped) == 0 || role == metadata.ROOT || role == metadata.TARGETS {
+					if len(got) != 0 {
+						t.Errorf("warnings = %q, want none", got)
+					}
+					return
+				}
+				if len(got) != 1 {
+					t.Fatalf("warnings = %q, want one", got)
+				}
+				want := []string{"root version 3 drops " + role + " key ", "delete 3.root.json", "replacing every " + role + " key at once"}
+				for _, key := range tt.dropped {
+					want = append(want, idOf(key))
+				}
+				for _, part := range want {
+					if !strings.Contains(got[0], part) {
+						t.Errorf("warning = %q, want %q in it", got[0], part)
+					}
+				}
+				for _, key := range tt.after {
+					if strings.Contains(got[0], idOf(key)) {
+						t.Errorf("warning = %q names a kept key", got[0])
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDroppedKeyWarningsNeedReadableKeys(t *testing.T) {
+	t.Parallel()
+	withUnknownKey := func(role string) *metadata.RootType {
+		root := metadata.Root()
+		root.Signed.Roles[role].KeyIDs = []string{"unknown"}
+		return &root.Signed
+	}
+	for _, role := range []string{metadata.TIMESTAMP, metadata.SNAPSHOT} {
+		readable, unreadable := metadata.Root(), withUnknownKey(role)
+		for name, pair := range map[string][2]*metadata.RootType{"before": {unreadable, &readable.Signed}, "after": {&readable.Signed, unreadable}} {
+			if _, err := droppedKeyWarnings(pair[0], pair[1]); err == nil || !strings.Contains(err.Error(), role+" key unknown") {
+				t.Errorf("%s key unreadable %s the rotation: %v, want it named", role, name, err)
+			}
+		}
 	}
 }
 
