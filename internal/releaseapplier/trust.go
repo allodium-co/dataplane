@@ -34,7 +34,7 @@ func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
 	if refusal != nil {
 		return verifiedRelease{}, s.trustRefusal(w, refusal)
 	}
-	if err := checkActiveRootRecords(recordsBefore, s.pinned, res.Versions); err != nil {
+	if err := checkActiveRootRecords(recordsBefore, s.pinned, res.Served); err != nil {
 		return verifiedRelease{}, err
 	}
 	verified := verifiedRelease{

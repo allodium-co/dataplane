@@ -71,6 +71,7 @@ type Verifier struct {
 	seeded        bool
 	ready         atomic.Bool
 	state         releasetrust.State
+	versions      releasetrust.MetadataVersions
 	firstVerified map[release.Digest]time.Time
 	polls         pollHistory
 }
@@ -297,6 +298,7 @@ func (v *Verifier) verifyAndKeepMetadata(ctx context.Context, req releasetrust.R
 	v.state.Snapshot = res.State.Snapshot
 	v.state.Targets = res.State.Targets
 	v.state.RevocationList = res.State.RevocationList
+	v.versions = res.Versions
 	return res, err
 }
 
@@ -420,6 +422,7 @@ func (v *Verifier) buildTrustRequest(ctx context.Context) releasetrust.Request {
 		Approved:        v.approvedDigests(ctx),
 		Sigsum:          v.cfg.Sigsum,
 		State:           v.state,
+		Floor:           v.versions,
 		Now:             v.cfg.Now,
 	}
 	if targetPath := v.pinnedTargetPath(); targetPath != "" {

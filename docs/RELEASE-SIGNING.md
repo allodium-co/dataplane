@@ -223,6 +223,21 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
   If `sign root` refuses a root that is not published yet, delete its
   `<n>.root.json` and rotate again from the root before it.
 
+  Installs remember the highest timestamp and snapshot versions they accepted,
+  and which keys the root trusted for the role at that time. What a rotation of
+  an online key does to that memory depends on the kind of change:
+
+  - **Adding a key** next to the old one keeps it. Older metadata stays refused.
+  - **Replacing every key** of the role at once starts its versions over. The
+    old keys' metadata is no longer accepted. Do this when a key may have leaked.
+  - **Dropping one key and keeping another** makes installs forget the versions
+    they accepted while the dropped key was trusted. Older metadata signed with
+    a kept key is then accepted again until it expires. `root rotate` and
+    `root revoke --role --key-id` warn about this and still write the root. If
+    the dropped key may have leaked, do not publish that root. Delete its
+    `<n>.root.json` and rotate again from the root before it, replacing every
+    key of the role at once.
+
 - **Root environment:** mark a root that has no environment yet, or tighten a
   marked one (`dev` to `staging` to `production`), then sign the new root as
   above. A marked root is never loosened; start a new repository instead.
@@ -280,6 +295,11 @@ The release applier remembers the highest feed metadata versions it accepted
 under each root it was pinned to. It reads the feed on every reconcile, also
 when there is nothing to install. The records are in `feedRecords` in the
 `PlatformState` status, so they survive a restart.
+
+A recorded timestamp or snapshot version counts as long as every key that was
+trusted for the role when it was recorded is still trusted for it. Once the root
+drops one of those keys, the version no longer counts, so an install recovers
+from a leaked key that signed a very high version.
 
 Until a release has been applied under the pinned root, the feed must be at
 least as new as **every** record, and a release may not be below the highest

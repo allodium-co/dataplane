@@ -1,6 +1,7 @@
 package releaseapplier
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"reflect"
@@ -17,15 +18,40 @@ func fingerprint(name string) string {
 	return string(release.DigestBytes([]byte(name)))
 }
 
+func acceptedVersions(version int64, keys ...string) []RoleVersion {
+	entry := RoleVersion{Version: version}
+	for _, key := range keys {
+		entry.Keys = append(entry.Keys, fingerprint(key))
+	}
+	slices.Sort(entry.Keys)
+	return []RoleVersion{entry}
+}
+
+func unseenFeedRecord(root string) FeedRecord {
+	return newFeedRecord(fingerprint(root), releasetrust.MetadataVersions{Root: 1, RootDigest: release.Digest(fingerprint(root))})
+}
+
+func (r FeedRecord) served() releasetrust.ServedVersions {
+	versions := r.versions()
+	return releasetrust.ServedVersions{
+		Root:          versions.Root,
+		RootDigest:    versions.RootDigest,
+		Timestamp:     versions.Timestamps[0].Version,
+		TimestampKeys: versions.Timestamps[0].Keys,
+		Snapshot:      versions.Snapshots[0].Version,
+		SnapshotKeys:  versions.Snapshots[0].Keys,
+		Targets:       versions.Targets,
+		Revocations:   versions.Revocations,
+	}
+}
+
 func feedRecord(root, active string, rootVersion, version int64) FeedRecord {
 	return FeedRecord{
 		RootFingerprint:       fingerprint(root),
 		ActiveRootFingerprint: fingerprint(active),
 		RootVersion:           rootVersion,
-		TimestampVersion:      version,
-		TimestampKeys:         fingerprint("timestamp keys"),
-		SnapshotVersion:       version,
-		SnapshotKeys:          fingerprint("snapshot keys"),
+		TimestampVersions:     acceptedVersions(version, "timestamp key"),
+		SnapshotVersions:      acceptedVersions(version, "snapshot key"),
 		TargetsVersion:        version,
 		RevocationsVersion:    version,
 	}
@@ -39,15 +65,15 @@ func TestRaisingMovesEveryRecordOfTheLineage(t *testing.T) {
 
 	got, own := raiseFeedRecords(records, fingerprint("root-2"), accepted)
 	want := []FeedRecord{feedRecord("root-1", "root-3", 3, 7), stranger, feedRecord("root-2", "root-3", 3, 7)}
-	if !slices.Equal(got, want) || own != want[2] {
+	if !reflect.DeepEqual(got, want) || !own.equal(want[2]) {
 		t.Errorf("records = %+v own %+v, want %+v", got, own, want)
 	}
-	if again, _ := raiseFeedRecords(got, fingerprint("root-2"), accepted); !slices.Equal(again, want) {
+	if again, _ := raiseFeedRecords(got, fingerprint("root-2"), accepted); !reflect.DeepEqual(again, want) {
 		t.Errorf("raising twice = %+v", again)
 	}
 
 	got, own = raiseFeedRecords(want, fingerprint("root-0"), accepted)
-	if wantOwn := feedRecord("root-0", "root-3", 3, 7); own != wantOwn || !slices.Equal(got, append(want, wantOwn)) {
+	if wantOwn := feedRecord("root-0", "root-3", 3, 7); !own.equal(wantOwn) || !reflect.DeepEqual(got, append(want, wantOwn)) {
 		t.Errorf("records = %+v, want a new one for the pinned ancestor at its lineage's versions", got)
 	}
 	if records[0].TargetsVersion != 5 {
@@ -114,7 +140,7 @@ func TestActiveRootRecordsAreAFloorForAnAncestor(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := checkActiveRootRecords(records, fingerprint(tc.pinned), tc.served.versions())
+			err := checkActiveRootRecords(records, fingerprint(tc.pinned), tc.served.served())
 			if (err != nil) != tc.refused || (tc.refused && !strings.Contains(err.Error(), string(releasetrust.ReasonRollback))) {
 				t.Errorf("check = %v, want refused %t", err, tc.refused)
 			}
@@ -270,6 +296,42 @@ func TestUndecodableStateIsReportedAndKept(t *testing.T) {
 	}
 }
 
+func TestARecordWithoutAcceptedVersionsStillWritesItsLists(t *testing.T) {
+	t.Parallel()
+	unseen := unseenFeedRecord("root-1")
+	raw, err := json.Marshal(unseen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, list := range []string{`"timestampVersions":[]`, `"snapshotVersions":[]`} {
+		if !strings.Contains(string(raw), list) {
+			t.Errorf("record = %s, want %s in it", raw, list)
+		}
+	}
+	var stored FeedRecord
+	if err := json.Unmarshal(raw, &stored); err != nil || !stored.equal(unseen) {
+		t.Errorf("stored record = %+v (%v), want %+v", stored, err, unseen)
+	}
+	stored.TimestampVersions, stored.SnapshotVersions = nil, nil
+	if raw, err = json.Marshal(stored); err != nil || strings.Contains(string(raw), "Versions") {
+		t.Errorf("a record without the lists = %s (%v), want them left out", raw, err)
+	}
+}
+
+func TestRaisingKeepsVersionsRecordedUnderDifferentKeys(t *testing.T) {
+	t.Parallel()
+	first := feedRecord("root-1", "root-1", 1, 100)
+	leaked := feedRecord("root-1", "root-2", 2, 100)
+	leaked.TimestampVersions = acceptedVersions(1_000_000_000, "timestamp key", "leaked key")
+
+	records, own := raiseFeedRecords([]FeedRecord{first}, fingerprint("root-1"), leaked.versions())
+	want := leaked
+	want.TimestampVersions = slices.Concat(first.TimestampVersions, leaked.TimestampVersions)
+	if !own.equal(want) || len(records) != 1 || !records[0].equal(want) {
+		t.Errorf("records = %+v own %+v, want only %+v", records, own, want)
+	}
+}
+
 func TestTrustRecordMustBeWhole(t *testing.T) {
 	t.Parallel()
 	root := fingerprint("root-1")
@@ -280,27 +342,46 @@ func TestTrustRecordMustBeWhole(t *testing.T) {
 		"whole":         {func(*PlatformStatus) {}, ""},
 		"fresh install": {func(s *PlatformStatus) { *s = PlatformStatus{} }, ""},
 		"first release refused": {func(s *PlatformStatus) {
-			*s = PlatformStatus{FeedRecords: []FeedRecord{{RootFingerprint: root, ActiveRootFingerprint: root, RootVersion: 1}}}
+			*s = PlatformStatus{FeedRecords: []FeedRecord{unseenFeedRecord("root-1")}}
 		}, ""},
 		"another root not fully seen yet": {func(s *PlatformStatus) {
-			s.FeedRecords = append(s.FeedRecords, FeedRecord{RootFingerprint: fingerprint("x"), ActiveRootFingerprint: fingerprint("x"), RootVersion: 1})
+			s.FeedRecords = append(s.FeedRecords, unseenFeedRecord("x"))
 		}, ""},
 		"floor known by a record's active root": {func(s *PlatformStatus) { s.FeedRecords[0].RootFingerprint = fingerprint("root-0") }, ""},
 		"no floor":                              {func(s *PlatformStatus) { s.Floors = nil }, "no floor knows"},
 		"no record":                             {func(s *PlatformStatus) { s.FeedRecords = nil }, "no feed record knows"},
 		"no targets":                            {func(s *PlatformStatus) { s.FeedRecords[0].TargetsVersion = 0 }, "incomplete"},
 		"no revocations":                        {func(s *PlatformStatus) { s.FeedRecords[0].RevocationsVersion = 0 }, "incomplete"},
-		"timestamp never seen": {func(s *PlatformStatus) {
-			s.FeedRecords[0].TimestampVersion, s.FeedRecords[0].TimestampKeys = 0, ""
-		}, "incomplete"},
-		"no timestamp keys":                        {func(s *PlatformStatus) { s.FeedRecords[0].TimestampKeys = "" }, "without valid timestampKeys"},
-		"new snapshot keys without a snapshot yet": {func(s *PlatformStatus) { s.FeedRecords[0].SnapshotVersion = 0 }, ""},
-		"negative snapshot":                        {func(s *PlatformStatus) { s.FeedRecords[0].SnapshotVersion = -1 }, "negative snapshotVersion"},
-		"no root version":                          {func(s *PlatformStatus) { s.FeedRecords[0].RootVersion = 0 }, "no rootVersion"},
-		"negative version":                         {func(s *PlatformStatus) { s.FeedRecords[0].TargetsVersion = -1 }, "negative"},
-		"malformed root":                           {func(s *PlatformStatus) { s.FeedRecords[0].RootFingerprint = "x" }, "rootFingerprint"},
-		"malformed active root":                    {func(s *PlatformStatus) { s.FeedRecords[0].ActiveRootFingerprint = "x" }, "activeRootFingerprint"},
-		"root twice":                               {func(s *PlatformStatus) { s.FeedRecords = append(s.FeedRecords, s.FeedRecords[0]) }, "twice"},
+		"timestamp never seen":                  {func(s *PlatformStatus) { s.FeedRecords[0].TimestampVersions = []RoleVersion{} }, "incomplete"},
+		"snapshot never seen":                   {func(s *PlatformStatus) { s.FeedRecords[0].SnapshotVersions = []RoleVersion{} }, "incomplete"},
+		"a version under keys the root no longer trusts beside a counting one": {func(s *PlatformStatus) {
+			s.FeedRecords[0].TimestampVersions = append(s.FeedRecords[0].TimestampVersions, acceptedVersions(99, "dropped key")...)
+		}, ""},
+		"no timestamp list": {func(s *PlatformStatus) { s.FeedRecords[0].TimestampVersions = nil }, "has no timestampVersions"},
+		"no snapshot list":  {func(s *PlatformStatus) { s.FeedRecords[0].SnapshotVersions = nil }, "has no snapshotVersions"},
+		"no timestamp list before any release was applied": {func(s *PlatformStatus) {
+			*s = PlatformStatus{FeedRecords: []FeedRecord{unseenFeedRecord("root-1")}}
+			s.FeedRecords[0].TimestampVersions = nil
+		}, "has no timestampVersions"},
+		"no snapshot list before any release was applied": {func(s *PlatformStatus) {
+			*s = PlatformStatus{FeedRecords: []FeedRecord{unseenFeedRecord("root-1")}}
+			s.FeedRecords[0].SnapshotVersions = nil
+		}, "has no snapshotVersions"},
+		"timestamp version zero": {func(s *PlatformStatus) { s.FeedRecords[0].TimestampVersions[0].Version = 0 }, "a version below 1 in timestampVersions"},
+		"negative snapshot":      {func(s *PlatformStatus) { s.FeedRecords[0].SnapshotVersions[0].Version = -1 }, "a version below 1 in snapshotVersions"},
+		"no timestamp keys":      {func(s *PlatformStatus) { s.FeedRecords[0].TimestampVersions[0].Keys = nil }, "a version without keys in timestampVersions"},
+		"no snapshot keys":       {func(s *PlatformStatus) { s.FeedRecords[0].SnapshotVersions[0].Keys = []string{} }, "a version without keys in snapshotVersions"},
+		"malformed timestamp key": {func(s *PlatformStatus) {
+			s.FeedRecords[0].TimestampVersions[0].Keys = append(s.FeedRecords[0].TimestampVersions[0].Keys, "x")
+		}, "a version with an invalid key digest in timestampVersions"},
+		"malformed snapshot key in a later entry": {func(s *PlatformStatus) {
+			s.FeedRecords[0].SnapshotVersions = append(s.FeedRecords[0].SnapshotVersions, RoleVersion{Version: 4, Keys: []string{""}})
+		}, "a version with an invalid key digest in snapshotVersions"},
+		"no root version":       {func(s *PlatformStatus) { s.FeedRecords[0].RootVersion = 0 }, "no rootVersion"},
+		"negative version":      {func(s *PlatformStatus) { s.FeedRecords[0].TargetsVersion = -1 }, "negative"},
+		"malformed root":        {func(s *PlatformStatus) { s.FeedRecords[0].RootFingerprint = "x" }, "rootFingerprint"},
+		"malformed active root": {func(s *PlatformStatus) { s.FeedRecords[0].ActiveRootFingerprint = "x" }, "activeRootFingerprint"},
+		"root twice":            {func(s *PlatformStatus) { s.FeedRecords = append(s.FeedRecords, s.FeedRecords[0]) }, "twice"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -354,7 +435,7 @@ func TestResetIsAnnouncedOnceAndNeverLowersAFloor(t *testing.T) {
 			t.Errorf("event message = %q, want %q in it", message, part)
 		}
 	}
-	if status := h.status(); !reflect.DeepEqual(status.Floors, before.Floors) || status.FeedRecords[0] != before.FeedRecords[0] {
+	if status := h.status(); !reflect.DeepEqual(status.Floors, before.Floors) || !status.FeedRecords[0].equal(before.FeedRecords[0]) {
 		t.Errorf("floors = %+v records = %+v, want the old root's kept", status.Floors, status.FeedRecords)
 	}
 }
