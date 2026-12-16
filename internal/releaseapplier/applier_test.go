@@ -155,8 +155,12 @@ func TestUnclearInputsBlockWithoutWriting(t *testing.T) {
 			h.publish("1.0.0", 1)
 			h.api.edit(releasePath("1.0.0"), func(o map[string]any) { delete(child(o, "status"), "lastCheckedAt") })
 		}, ReasonReleaseStale, "1.0.0"},
-		{"version is not semantic", func(h *harness) { h.promote("latest", 1, appImage) }, ReasonVerificationFailed, "latest"},
-		{"version is not in the feed", func(h *harness) { h.publish("1.0.0", 1); h.promote("1.5.0", 5, appImage) }, string(releasetrust.ReasonNoRelease), "1.5.0"},
+		{"version is not semantic", func(h *harness) { h.promote("latest", 1, appImage); h.applier.cfg.ReleaseVersion = "latest" }, ReasonVerificationFailed, "latest"},
+		{"version is not in the feed", func(h *harness) {
+			h.reconfigure(releaseverifier.UpdatePolicyAuto, "1.5.0")
+			h.publish("1.0.0", 1)
+			h.promote("1.5.0", 5, appImage)
+		}, string(releasetrust.ReasonNoRelease), "1.5.0"},
 		{"digest differs from the feed", func(h *harness) { h.publish("1.0.0", 1); h.promote("1.0.0", 1, otherDigest) }, ReasonDigestMismatch, otherDigest},
 		{"feed unreachable", func(h *harness) { h.publish("1.0.0", 1); h.feed.unreachable = true }, string(releasetrust.ReasonRepositoryUnavailable), "connection refused"},
 		{"release held", func(h *harness) { h.feed.writeHold(release.Digest(h.publish("1.0.0", 1))) }, string(releasetrust.ReasonHeld), ""},
@@ -164,11 +168,6 @@ func TestUnclearInputsBlockWithoutWriting(t *testing.T) {
 			digest := h.publish("1.0.0", 1)
 			h.feed.revoke(release.Revocation{Digest: release.Digest(digest), MinReplacementSequence: 2, Reason: "bad", RevokedAt: h.clock.Now().Format(time.RFC3339)})
 		}, string(releasetrust.ReasonRevoked), ""},
-		{"irreversible migration unapproved", publish(withManifest(irreversible)), ReasonApprovalMissing, "ReleaseApproval"},
-		{"approval for another digest", func(h *harness) {
-			h.publish("1.0.0", 1, withManifest(irreversible))
-			h.approve(otherDigest)
-		}, ReasonApprovalMissing, "ReleaseApproval"},
 		{"config schema too old", publish(withManifest(func(m *release.Manifest) { m.Requires.ConfigSchema = 99 })), ReasonRequirementsUnmet, "config"},
 		{"chart not fetchable", publish(withManifest(func(m *release.Manifest) { m.Components[0].Chart.Digest = release.Digest(otherDigest) })), string(releasetrust.ReasonRepositoryUnavailable), ""},
 		{"chart bytes differ", func(h *harness) {
@@ -251,10 +250,59 @@ func TestUnpromotedReleasesAreIgnored(t *testing.T) {
 func TestApprovalUnblocksAnIrreversibleMigration(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
-	digest := h.publish("1.0.0", 1, withManifest(irreversible))
-	h.wantBlocked(ReasonApprovalMissing)
-	h.approve(digest)
+	h.publish("1.0.0", 1)
 	h.wantApplied("1.0.0")
+	digest := h.publish("1.1.0", 2, withManifest(irreversible))
+	h.api.forgetWrites()
+	if status := h.wantBlocked(ReasonApprovalMissing); !strings.Contains(status.Message, "ReleaseApproval") {
+		t.Errorf("message = %q, want it to name the ReleaseApproval", status.Message)
+	}
+	h.approve("sha256:" + strings.Repeat("2", 64))
+	h.wantBlocked(ReasonApprovalMissing)
+	h.wantNoPlatformWrites()
+	h.approve(digest)
+	h.wantApplied("1.1.0")
+}
+
+func TestOnlyWhatTheInstallLacksNeedsApproval(t *testing.T) {
+	t.Parallel()
+	revokeInstalled := func(h *harness, digest string) {
+		h.feed.revoke(release.Revocation{Digest: release.Digest(digest), MinReplacementSequence: 2, Reason: "bad", RevokedAt: h.clock.Now().Format(time.RFC3339)})
+	}
+	contract := func(m *release.Manifest) {
+		m.Migrations = []release.Migration{{ID: "0002-tidy", Component: "app", Job: "migrate", Class: release.MigrationContract}}
+	}
+	cases := map[string]struct {
+		policy       releaseverifier.UpdatePolicy
+		next         string
+		migrations   func(m *release.Manifest)
+		beforeUpdate func(h *harness, installedDigest string)
+		wantApproval bool
+	}{
+		"patch with the installed migration":                  {policy: releaseverifier.UpdatePolicyPatchAuto, next: "1.0.1", migrations: irreversible},
+		"patch with the installed migration of a revoked one": {policy: releaseverifier.UpdatePolicyPatchAuto, next: "1.0.1", migrations: irreversible, beforeUpdate: revokeInstalled},
+		"patch with a new contract migration":                 {policy: releaseverifier.UpdatePolicyPatchAuto, next: "1.0.1", migrations: contract, wantApproval: true},
+		"minor under patch-auto":                              {policy: releaseverifier.UpdatePolicyPatchAuto, next: "1.1.0", migrations: irreversible, wantApproval: true},
+		"minor under auto":                                    {policy: releaseverifier.UpdatePolicyAuto, next: "1.1.0", migrations: irreversible},
+		"minor with a new contract migration under auto":      {policy: releaseverifier.UpdatePolicyAuto, next: "1.1.0", migrations: contract, wantApproval: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, func(cfg *Config) { cfg.Policy = tc.policy })
+			installed := h.publish("1.0.0", 1, withManifest(irreversible))
+			h.wantApplied("1.0.0")
+			if tc.beforeUpdate != nil {
+				tc.beforeUpdate(h, installed)
+			}
+			h.publish(tc.next, 2, withManifest(tc.migrations))
+			if tc.wantApproval {
+				h.wantBlocked(ReasonApprovalMissing)
+				return
+			}
+			h.wantApplied(tc.next)
+		})
+	}
 }
 
 func TestApprovePolicyGatesReleasesButNotFacts(t *testing.T) {
@@ -280,7 +328,7 @@ func TestMigrationBaseMustBeAppliedFirst(t *testing.T) {
 	})
 	t.Run("nothing applied", func(t *testing.T) {
 		t.Parallel()
-		h := newHarness(t)
+		h := newHarness(t, installing("2.0.0"))
 		h.publish("2.0.0", 3, fromVersion)
 		h.wantApplied("2.0.0")
 	})
@@ -363,8 +411,8 @@ func TestServerErrorsAreReturned(t *testing.T) {
 	for name, request := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			h := newHarness(t)
-			digest := h.publish("1.0.0", 1, withManifest(irreversible))
+			h := newHarness(t, func(cfg *Config) { cfg.Policy = releaseverifier.UpdatePolicyApprove })
+			digest := h.publish("1.0.0", 1)
 			h.approve(digest)
 			h.crashOn(request[0], request[1])
 			h.wantApplied("1.0.0")
@@ -439,6 +487,8 @@ func TestRefusedOperationGivesWayToANewerRelease(t *testing.T) {
 		t.Fatal("the operation was dropped without a replacement")
 	}
 	h.publish("1.0.1", 2)
+	h.wantBlocked(string(releasetrust.ReasonRevoked))
+	h.reconfigure(releaseverifier.UpdatePolicyAuto, "1.0.1")
 	h.wantApplied("1.0.1")
 }
 
@@ -479,7 +529,10 @@ func TestFailedReleaseWaitsForAChange(t *testing.T) {
 			})
 		}, "1.0.0"},
 		{"changed facts", func(h *harness) { h.writeFacts("two.example.com", "1") }, "1.0.0"},
-		{"newer release", func(h *harness) { h.publish("1.0.1", 2) }, "1.0.1"},
+		{"newer release", func(h *harness) {
+			h.publish("1.0.1", 2)
+			h.reconfigure(releaseverifier.UpdatePolicyAuto, "1.0.1")
+		}, "1.0.1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

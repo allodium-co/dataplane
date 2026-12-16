@@ -254,7 +254,7 @@ func (h *applierHarness) publishShippedUmbrellas(version string, sequence int64)
 	h.feed.mu.Unlock()
 	m.Steps, m.Migrations = h.shippedSteps(m)
 	if !slices.ContainsFunc(m.Migrations, func(migration release.Migration) bool { return migration.Class == release.MigrationIrreversible }) {
-		h.t.Fatalf("migrations = %+v, want the irreversible one that makes the approval necessary", m.Migrations)
+		h.t.Fatalf("migrations = %+v, want the irreversible one the umbrellas ship", m.Migrations)
 	}
 	h.feed.mu.Lock()
 	defer h.feed.mu.Unlock()
@@ -264,7 +264,10 @@ func (h *applierHarness) publishShippedUmbrellas(version string, sequence int64)
 
 func TestApplierInstallsTheShippedUmbrellasUnderTheAdmissionFences(t *testing.T) {
 	t.Parallel()
-	h := newApplierHarness(t)
+	h := newApplierHarness(t, func(cfg *releaseapplier.Config) {
+		cfg.Policy = releaseverifier.UpdatePolicyApprove
+		cfg.ReleaseVersion = "1.3.0"
+	})
 	digest := h.publishShippedUmbrellas("1.3.0", 20)
 	h.installFences()
 	h.wantFencesActive()
@@ -295,7 +298,7 @@ func TestApplierInstallsTheShippedUmbrellasUnderTheAdmissionFences(t *testing.T)
 
 func TestApplierInstallsTheShippedUmbrellasWithTheCustomersOwnSigningKey(t *testing.T) {
 	t.Parallel()
-	h := newApplierHarness(t)
+	h := newApplierHarness(t, func(cfg *releaseapplier.Config) { cfg.ReleaseVersion = "1.3.0" })
 	h.facts.Issuer.SigningKey.ExistingSecret = "customer-signing-key"
 	upsertInstallConfigMap(t, h.updaterNS, h.facts, false)
 	digest := h.publishShippedUmbrellas("1.3.0", 20)

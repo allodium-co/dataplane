@@ -88,13 +88,16 @@ func mustMarshalPKIXPEM(t *testing.T, pub crypto.PublicKey) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 }
 
-func testPolicyManifest(version string, seq int64, kind release.Kind) release.Manifest {
+func installedAt(version string) Install {
+	return KnownInstall(InstalledRelease{Version: version}, &release.Manifest{Version: version})
+}
+
+func testPolicyManifest(version string, seq int64) release.Manifest {
 	return release.Manifest{
 		Schema:   release.CurrentSchemaVersion,
 		Version:  version,
 		Sequence: seq,
 		Channel:  release.ChannelStable,
-		Kind:     kind,
 		Source:   release.Source{Repo: "allodium-co/dataplane", Tag: "v" + version, Commit: strings.Repeat("a", 40)},
 		Requires: release.Requirements{Updater: 1},
 		Components: []release.Component{{
@@ -248,29 +251,27 @@ func TestNewU2PolicyGateConfigValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("default config failed: %v", err)
 	}
-	if g.ring != DefaultRing || g.securitySoak != DefaultSecuritySoak || g.featureSoak != DefaultFeatureSoak || g.approvalSoak != DefaultApprovalSoak || g.maxClockSkew != DefaultMaxClockSkew {
+	if g.ring != DefaultRing || g.soak != DefaultSoak || g.minorSoak != DefaultMinorSoak || g.maxClockSkew != DefaultMaxClockSkew {
 		t.Fatalf("unexpected defaults: %+v", g)
 	}
 
 	gZero, err := NewU2PolicyGate(U2PolicyGateConfig{
 		Ring:         release.RingEarly,
-		SecuritySoak: mustDurationPtr(0),
-		FeatureSoak:  mustDurationPtr(0),
-		ApprovalSoak: mustDurationPtr(0),
+		Soak:         mustDurationPtr(0),
+		MinorSoak:    mustDurationPtr(0),
 		MaxClockSkew: 2 * time.Minute,
 	})
 	if err != nil {
 		t.Fatalf("explicit zero soaks failed: %v", err)
 	}
-	if gZero.ring != release.RingEarly || gZero.securitySoak != 0 || gZero.featureSoak != 0 || gZero.approvalSoak != 0 || gZero.maxClockSkew != 2*time.Minute {
+	if gZero.ring != release.RingEarly || gZero.soak != 0 || gZero.minorSoak != 0 || gZero.maxClockSkew != 2*time.Minute {
 		t.Fatalf("unexpected overrides: %+v", gZero)
 	}
 
 	badConfigs := []U2PolicyGateConfig{
 		{Ring: release.Ring("bogus")},
-		{SecuritySoak: mustDurationPtr(-time.Second)},
-		{FeatureSoak: mustDurationPtr(-time.Second)},
-		{ApprovalSoak: mustDurationPtr(-time.Second)},
+		{Soak: mustDurationPtr(-time.Second)},
+		{MinorSoak: mustDurationPtr(-time.Second)},
 		{MaxClockSkew: -time.Second},
 		{CosignPublicKeys: []string{"invalid pem"}},
 	}
@@ -287,19 +288,18 @@ func TestU2PolicyGateManualMode(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	digest := release.Digest("sha256:" + strings.Repeat("a", 64))
-	manifest := testPolicyManifest("1.4.1", 10, release.KindFeature)
+	manifest := testPolicyManifest("1.4.1", 10)
 
 	_, edPEM := mustGenerateEd25519(t)
 
 	gateNoTarget, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion:   "1.4.0",
 		CosignPublicKeys: []string{edPEM},
 		ServerClock:      stubServerClock{now: now.Add(10 * time.Minute)},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := gateNoTarget.Evaluate(ctx, UpdatePolicyManual, manifest, digest, now, now)
+	d := gateNoTarget.Evaluate(ctx, UpdatePolicyManual, installedAt("1.4.0"), manifest, digest, now, now)
 	if d.Satisfied() || d.SoakSatisfied || d.Approved || !d.ClockSkewed || d.Cosigned {
 		t.Fatalf("unexpected empty target decision: %+v", d)
 	}
@@ -309,38 +309,35 @@ func TestU2PolicyGateManualMode(t *testing.T) {
 	}
 
 	gateMismatch, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion: "1.4.0",
 		ReleaseVersion: "1.4.2",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	d = gateMismatch.Evaluate(ctx, UpdatePolicyManual, manifest, digest, now, now)
+	d = gateMismatch.Evaluate(ctx, UpdatePolicyManual, installedAt("1.4.0"), manifest, digest, now, now)
 	if d.Satisfied() || !slices.Equal(d.WaitingFor, []string{WaitReasonManualVersion}) {
 		t.Fatalf("unexpected mismatch decision: %+v", d)
 	}
 
 	gateMatch, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion: "1.4.0",
 		ReleaseVersion: "1.4.1",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	d = gateMatch.Evaluate(ctx, UpdatePolicyManual, manifest, digest, now, now)
+	d = gateMatch.Evaluate(ctx, UpdatePolicyManual, installedAt("1.4.0"), manifest, digest, now, now)
 	if !d.Satisfied() || !d.SoakSatisfied || !d.Approved || !d.Cosigned || len(d.WaitingFor) != 0 {
 		t.Fatalf("expected manual match to promote immediately: %+v", d)
 	}
 
 	irrev := manifest
 	irrev.Migrations = []release.Migration{{ID: "m1", Component: "polaris", Job: "migrate", Class: release.MigrationIrreversible}}
-	d = gateMatch.Evaluate(ctx, UpdatePolicyManual, irrev, digest, now, now)
+	d = gateMatch.Evaluate(ctx, UpdatePolicyManual, installedAt("1.4.0"), irrev, digest, now, now)
 	if d.Satisfied() || !d.SoakSatisfied || d.Approved || !slices.Equal(d.WaitingFor, []string{WaitReasonApproval}) {
 		t.Fatalf("manual irreversible without approval: %+v", d)
 	}
 
 	gateMatchApproved, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion: "1.4.0",
 		ReleaseVersion: "1.4.1",
 		Approvals: stubApprovalReader{items: []ReleaseApproval{{
 			Metadata: ObjectMeta{Name: "approval-1.4.1"},
@@ -350,7 +347,7 @@ func TestU2PolicyGateManualMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d = gateMatchApproved.Evaluate(ctx, UpdatePolicyManual, irrev, digest, now, now)
+	d = gateMatchApproved.Evaluate(ctx, UpdatePolicyManual, installedAt("1.4.0"), irrev, digest, now, now)
 	if !d.Satisfied() || d.ApprovalName != "approval-1.4.1" {
 		t.Fatalf("manual irreversible with approval should promote: %+v", d)
 	}
@@ -363,10 +360,9 @@ func TestU2PolicyGateApproveModeAndApprovals(t *testing.T) {
 	first := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	digest := release.Digest("sha256:" + strings.Repeat("b", 64))
 	otherDigest := release.Digest("sha256:" + strings.Repeat("c", 64))
-	manifest := testPolicyManifest("1.4.1", 10, release.KindSecurity)
+	manifest := testPolicyManifest("1.4.1", 10)
 
 	gateWrongDigest, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion: "1.4.0",
 		Approvals: stubApprovalReader{items: []ReleaseApproval{{
 			Metadata: ObjectMeta{Name: "approval-wrong"},
 			Spec:     ReleaseApprovalSpec{Version: "1.4.1", Digest: string(otherDigest)},
@@ -375,7 +371,7 @@ func TestU2PolicyGateApproveModeAndApprovals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := gateWrongDigest.Evaluate(ctx, UpdatePolicyApprove, manifest, digest, first, first.Add(24*time.Hour))
+	d := gateWrongDigest.Evaluate(ctx, UpdatePolicyApprove, installedAt("1.4.0"), manifest, digest, first, first.Add(24*time.Hour))
 	if d.Satisfied() || d.Approved || d.SoakSatisfied || d.ApprovalName != "" {
 		t.Fatalf("wrong digest approval must not match: %+v", d)
 	}
@@ -384,7 +380,6 @@ func TestU2PolicyGateApproveModeAndApprovals(t *testing.T) {
 	}
 
 	gateApproved, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion: "1.4.0",
 		Approvals: stubApprovalReader{items: []ReleaseApproval{{
 			Metadata: ObjectMeta{Name: "approval-1.4.1"},
 			Spec:     ReleaseApprovalSpec{Version: "1.4.1", Digest: string(digest)},
@@ -393,7 +388,7 @@ func TestU2PolicyGateApproveModeAndApprovals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dDuring := gateApproved.Evaluate(ctx, UpdatePolicyApprove, manifest, digest, first, first.Add(72*time.Hour-time.Second))
+	dDuring := gateApproved.Evaluate(ctx, UpdatePolicyApprove, installedAt("1.4.0"), manifest, digest, first, first.Add(72*time.Hour-time.Second))
 	if dDuring.Satisfied() || !dDuring.Approved || dDuring.SoakSatisfied || dDuring.ApprovalName != "approval-1.4.1" {
 		t.Fatalf("during soak decision: %+v", dDuring)
 	}
@@ -401,13 +396,12 @@ func TestU2PolicyGateApproveModeAndApprovals(t *testing.T) {
 		t.Fatalf("WaitingFor = %v", dDuring.WaitingFor)
 	}
 
-	dAfter := gateApproved.Evaluate(ctx, UpdatePolicyApprove, manifest, digest, first, first.Add(72*time.Hour))
+	dAfter := gateApproved.Evaluate(ctx, UpdatePolicyApprove, installedAt("1.4.0"), manifest, digest, first, first.Add(72*time.Hour))
 	if !dAfter.Satisfied() || !dAfter.Approved || !dAfter.SoakSatisfied || len(dAfter.WaitingFor) != 0 {
 		t.Fatalf("after soak decision: %+v", dAfter)
 	}
 
 	gateSkipSoak, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion: "1.4.0",
 		Approvals: stubApprovalReader{items: []ReleaseApproval{{
 			Metadata: ObjectMeta{Name: "approval-1.4.1-skip"},
 			Spec:     ReleaseApprovalSpec{Version: "1.4.1", Digest: string(digest), SkipSoak: true},
@@ -416,78 +410,59 @@ func TestU2PolicyGateApproveModeAndApprovals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dSkip := gateSkipSoak.Evaluate(ctx, UpdatePolicyApprove, manifest, digest, first, first.Add(time.Minute))
+	dSkip := gateSkipSoak.Evaluate(ctx, UpdatePolicyApprove, installedAt("1.4.0"), manifest, digest, first, first.Add(time.Minute))
 	if !dSkip.Satisfied() || !dSkip.SkipSoak || !dSkip.SoakSatisfied || dSkip.ApprovalName != "approval-1.4.1-skip" {
 		t.Fatalf("skipSoak decision: %+v", dSkip)
 	}
 
 	gateStoreErr, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion: "1.4.0",
-		Approvals:      stubApprovalReader{err: errors.New("apiserver unreachable")},
+		Approvals: stubApprovalReader{err: errors.New("apiserver unreachable")},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dErr := gateStoreErr.Evaluate(ctx, UpdatePolicyApprove, manifest, digest, first, first.Add(200*time.Hour))
+	dErr := gateStoreErr.Evaluate(ctx, UpdatePolicyApprove, installedAt("1.4.0"), manifest, digest, first, first.Add(200*time.Hour))
 	if dErr.Satisfied() || dErr.Approved || dErr.ApprovalName != "" {
 		t.Fatalf("approval store error must fail closed: %+v", dErr)
 	}
 }
 
-func TestU2PolicyGateSecurityAutoAndEffectiveKind(t *testing.T) {
+func TestU2PolicyGatePatchAuto(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
 	first := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	digest := release.Digest("sha256:" + strings.Repeat("1", 64))
-
-	gate, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion: "1.4.0",
-	})
+	gate, err := NewU2PolicyGate(U2PolicyGateConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	secPatch := testPolicyManifest("1.4.1", 10, release.KindSecurity)
-	dBefore := gate.Evaluate(ctx, UpdatePolicySecurityAuto, secPatch, digest, first, first.Add(72*time.Hour-time.Second))
-	if dBefore.Satisfied() || !dBefore.Approved || dBefore.SoakSatisfied {
-		t.Fatalf("security patch before 72h: %+v", dBefore)
+	withMigration := func(version string, class release.MigrationClass) release.Manifest {
+		m := testPolicyManifest(version, 10)
+		m.Migrations = []release.Migration{{ID: "m1", Component: "polaris", Job: "migrate", Class: class}}
+		return m
 	}
-	dAt := gate.Evaluate(ctx, UpdatePolicySecurityAuto, secPatch, digest, first, first.Add(72*time.Hour))
-	if !dAt.Satisfied() {
-		t.Fatalf("security patch at 72h should promote: %+v", dAt)
+	patch, minor := testPolicyManifest("1.4.1", 10), testPolicyManifest("1.5.0", 10)
+	cases := map[string]struct {
+		manifest release.Manifest
+		after    time.Duration
+		waiting  []string
+	}{
+		"patch before the soak":           {patch, DefaultSoak - time.Second, []string{WaitReasonSoak}},
+		"patch after the soak":            {patch, DefaultSoak, nil},
+		"patch with an expand migration":  {withMigration("1.4.1", release.MigrationExpand), DefaultSoak, nil},
+		"patch with a contract migration": {withMigration("1.4.1", release.MigrationContract), 200 * time.Hour, []string{WaitReasonApproval}},
+		"patch with an irreversible one":  {withMigration("1.4.1", release.MigrationIrreversible), 200 * time.Hour, []string{WaitReasonApproval}},
+		"minor waits for approval":        {minor, 200 * time.Hour, []string{WaitReasonApproval}},
+		"minor waits for both before 72h": {minor, DefaultSoak - time.Second, []string{WaitReasonSoak, WaitReasonApproval}},
 	}
-
-	secWithMigration := testPolicyManifest("1.4.1", 10, release.KindSecurity)
-	secWithMigration.Migrations = []release.Migration{{ID: "m1", Component: "polaris", Job: "expand", Class: release.MigrationExpand}}
-	dMig := gate.Evaluate(ctx, UpdatePolicySecurityAuto, secWithMigration, digest, first, first.Add(200*time.Hour))
-	if dMig.Satisfied() || dMig.Approved || !slices.Equal(dMig.WaitingFor, []string{WaitReasonApproval}) {
-		t.Fatalf("security with migration must require approval: %+v", dMig)
-	}
-
-	secNewMinor := testPolicyManifest("1.5.0", 10, release.KindSecurity)
-	dMinor := gate.Evaluate(ctx, UpdatePolicySecurityAuto, secNewMinor, digest, first, first.Add(200*time.Hour))
-	if dMinor.Satisfied() || dMinor.Approved || !slices.Equal(dMinor.WaitingFor, []string{WaitReasonApproval}) {
-		t.Fatalf("security on newer minor must require approval: %+v", dMinor)
-	}
-
-	installed := testPolicyManifest("1.4.0", 9, release.KindFeature)
-	gateInstalled, err := NewU2PolicyGate(U2PolicyGateConfig{
-		InstalledManifest: &installed,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dMinorInst := gateInstalled.Evaluate(ctx, UpdatePolicySecurityAuto, secNewMinor, digest, first, first.Add(200*time.Hour))
-	if dMinorInst.Satisfied() || dMinorInst.Approved {
-		t.Fatalf("security on newer minor vs installed manifest must require approval: %+v", dMinorInst)
-	}
-
-	secIrrev := testPolicyManifest("1.4.1", 10, release.KindSecurity)
-	secIrrev.Migrations = []release.Migration{{ID: "m2", Component: "polaris", Job: "drop", Class: release.MigrationIrreversible}}
-	dIrrev := gate.Evaluate(ctx, UpdatePolicySecurityAuto, secIrrev, digest, first, first.Add(200*time.Hour))
-	if dIrrev.Satisfied() || dIrrev.Approved {
-		t.Fatalf("security with irreversible migration must require approval: %+v", dIrrev)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := gate.Evaluate(t.Context(), UpdatePolicyPatchAuto, installedAt("1.4.0"), tc.manifest, digest, first, first.Add(tc.after))
+			if !slices.Equal(d.WaitingFor, tc.waiting) || d.Satisfied() != (len(tc.waiting) == 0) {
+				t.Fatalf("decision = %+v, want waiting for %v", d, tc.waiting)
+			}
+		})
 	}
 }
 
@@ -498,38 +473,35 @@ func TestU2PolicyGateAutoModeIrreversibleAndUnknownPolicy(t *testing.T) {
 	first := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	digest := release.Digest("sha256:" + strings.Repeat("2", 64))
 
-	gate, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion: "1.4.0",
-	})
+	gate, err := NewU2PolicyGate(U2PolicyGateConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	feat := testPolicyManifest("1.5.0", 11, release.KindFeature)
-	dBefore := gate.Evaluate(ctx, UpdatePolicyAuto, feat, digest, first, first.Add(7*24*time.Hour-time.Second))
+	minor := testPolicyManifest("1.5.0", 11)
+	dBefore := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), minor, digest, first, first.Add(7*24*time.Hour-time.Second))
 	if dBefore.Satisfied() || !dBefore.Approved || dBefore.SoakSatisfied {
-		t.Fatalf("auto feature before 7d: %+v", dBefore)
+		t.Fatalf("auto minor before 7d: %+v", dBefore)
 	}
-	dAt := gate.Evaluate(ctx, UpdatePolicyAuto, feat, digest, first, first.Add(7*24*time.Hour))
+	dAt := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), minor, digest, first, first.Add(7*24*time.Hour))
 	if !dAt.Satisfied() {
-		t.Fatalf("auto feature at 7d should promote: %+v", dAt)
+		t.Fatalf("auto minor at 7d should promote: %+v", dAt)
 	}
 
-	sec := testPolicyManifest("1.4.1", 10, release.KindSecurity)
-	dSec := gate.Evaluate(ctx, UpdatePolicyAuto, sec, digest, first, first.Add(72*time.Hour))
-	if !dSec.Satisfied() {
-		t.Fatalf("auto security at 72h should promote: %+v", dSec)
+	patch := testPolicyManifest("1.4.1", 10)
+	dPatch := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), patch, digest, first, first.Add(72*time.Hour))
+	if !dPatch.Satisfied() {
+		t.Fatalf("auto patch at 72h should promote: %+v", dPatch)
 	}
 
-	irrev := feat
+	irrev := minor
 	irrev.Migrations = []release.Migration{{ID: "m1", Component: "polaris", Job: "drop", Class: release.MigrationIrreversible}}
-	dIrrev := gate.Evaluate(ctx, UpdatePolicyAuto, irrev, digest, first, first.Add(10*24*time.Hour))
+	dIrrev := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), irrev, digest, first, first.Add(10*24*time.Hour))
 	if dIrrev.Satisfied() || dIrrev.Approved || !slices.Equal(dIrrev.WaitingFor, []string{WaitReasonApproval}) {
 		t.Fatalf("auto irreversible without approval must wait: %+v", dIrrev)
 	}
 
 	gateApproved, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion: "1.4.0",
 		Approvals: stubApprovalReader{items: []ReleaseApproval{{
 			Metadata: ObjectMeta{Name: "approval-1.5.0"},
 			Spec:     ReleaseApprovalSpec{Version: "1.5.0", Digest: string(digest)},
@@ -538,16 +510,16 @@ func TestU2PolicyGateAutoModeIrreversibleAndUnknownPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dIrrevApproved := gateApproved.Evaluate(ctx, UpdatePolicyAuto, irrev, digest, first, first.Add(72*time.Hour))
+	dIrrevApproved := gateApproved.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), irrev, digest, first, first.Add(72*time.Hour))
 	if !dIrrevApproved.Satisfied() {
-		t.Fatalf("auto irreversible with approval at 72h approval soak should promote: %+v", dIrrevApproved)
+		t.Fatalf("auto irreversible with approval at 72h soak should promote: %+v", dIrrevApproved)
 	}
 
-	dUnknown := gate.Evaluate(ctx, UpdatePolicy("custom"), feat, digest, first, first.Add(30*24*time.Hour))
-	if dUnknown.Satisfied() || dUnknown.Approved || dUnknown.SoakSatisfied {
+	dUnknown := gate.Evaluate(ctx, UpdatePolicy("custom"), installedAt("1.4.0"), minor, digest, first, first.Add(30*24*time.Hour))
+	if dUnknown.Satisfied() || dUnknown.Approved {
 		t.Fatalf("unknown policy must fail closed: %+v", dUnknown)
 	}
-	if !slices.Equal(dUnknown.WaitingFor, []string{WaitReasonSoak, WaitReasonApproval}) {
+	if !slices.Equal(dUnknown.WaitingFor, []string{WaitReasonApproval}) {
 		t.Fatalf("unknown policy WaitingFor = %v", dUnknown.WaitingFor)
 	}
 }
@@ -576,67 +548,64 @@ func TestU2PolicyGateRingDelaysAndFreshInstall(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			gate, err := NewU2PolicyGate(U2PolicyGateConfig{
-				RunningVersion: "1.4.0",
-				Ring:           tc.ring,
+				Ring: tc.ring,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := testPolicyManifest("1.5.0", 10, release.KindFeature)
+			m := testPolicyManifest("1.5.0", 10)
 			m.Rollout = tc.rollout
-			wantEnd := first.Add(DefaultFeatureSoak + time.Duration(tc.wantDelayHr)*time.Hour)
+			wantEnd := first.Add(DefaultMinorSoak + time.Duration(tc.wantDelayHr)*time.Hour)
 
-			dBefore := gate.Evaluate(ctx, UpdatePolicyAuto, m, digest, first, wantEnd.Add(-time.Second))
+			dBefore := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), m, digest, first, wantEnd.Add(-time.Second))
 			if dBefore.Satisfied() || dBefore.RingDelayHours != tc.wantDelayHr || !dBefore.SoakEndsAt.Equal(wantEnd) || dBefore.Ring != tc.ring {
 				t.Fatalf("before end: %+v", dBefore)
 			}
-			dAt := gate.Evaluate(ctx, UpdatePolicyAuto, m, digest, first, wantEnd)
+			dAt := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), m, digest, first, wantEnd)
 			if !dAt.Satisfied() || dAt.RingDelayHours != tc.wantDelayHr || !dAt.SoakEndsAt.Equal(wantEnd) {
 				t.Fatalf("at end: %+v", dAt)
 			}
 		})
 	}
 
-	t.Run("security release ignores ring delay", func(t *testing.T) {
+	t.Run("patch ignores ring delay", func(t *testing.T) {
 		t.Parallel()
 		gate, err := NewU2PolicyGate(U2PolicyGateConfig{
-			RunningVersion: "1.4.0",
-			Ring:           release.RingStandard,
+			Ring: release.RingStandard,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		sec := testPolicyManifest("1.4.1", 10, release.KindSecurity)
-		sec.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
-		wantEnd := first.Add(DefaultSecuritySoak)
+		patch := testPolicyManifest("1.4.1", 10)
+		patch.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
+		wantEnd := first.Add(DefaultSoak)
 
-		dBefore := gate.Evaluate(ctx, UpdatePolicySecurityAuto, sec, digest, first, wantEnd.Add(-time.Second))
+		dBefore := gate.Evaluate(ctx, UpdatePolicyPatchAuto, installedAt("1.4.0"), patch, digest, first, wantEnd.Add(-time.Second))
 		if dBefore.Satisfied() || dBefore.RingDelayHours != 0 || !dBefore.SoakEndsAt.Equal(wantEnd) {
-			t.Fatalf("security before 72h: %+v", dBefore)
+			t.Fatalf("patch before 72h: %+v", dBefore)
 		}
-		dAt := gate.Evaluate(ctx, UpdatePolicySecurityAuto, sec, digest, first, wantEnd)
+		dAt := gate.Evaluate(ctx, UpdatePolicyPatchAuto, installedAt("1.4.0"), patch, digest, first, wantEnd)
 		if !dAt.Satisfied() || dAt.RingDelayHours != 0 || !dAt.SoakEndsAt.Equal(wantEnd) {
-			t.Fatalf("security at 72h should ignore ring delay: %+v", dAt)
+			t.Fatalf("patch at 72h should ignore ring delay: %+v", dAt)
 		}
 	})
 
 	t.Run("overflowing ring delay saturates instead of wrapping negative", func(t *testing.T) {
 		t.Parallel()
 		gate, err := NewU2PolicyGate(U2PolicyGateConfig{
-			RunningVersion: "1.4.0",
-			Ring:           release.RingStandard,
+			Ring: release.RingStandard,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, hugeHours := range []int{2562048, math.MaxInt32} {
-			m := testPolicyManifest("1.5.0", 11, release.KindFeature)
+			m := testPolicyManifest("1.5.0", 11)
 			m.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: hugeHours}}
-			dFirst := gate.Evaluate(ctx, UpdatePolicyAuto, m, digest, first, first)
+			dFirst := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), m, digest, first, first)
 			if dFirst.Satisfied() || dFirst.SoakSatisfied || !dFirst.SoakEndsAt.After(first.Add(365*24*time.Hour)) {
 				t.Fatalf("huge ring delay %d must saturate far in future: %+v", hugeHours, dFirst)
 			}
-			dLater := gate.Evaluate(ctx, UpdatePolicyAuto, m, digest, first, first.Add(10*24*time.Hour))
+			dLater := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), m, digest, first, first.Add(10*24*time.Hour))
 			if dLater.Satisfied() || dLater.SoakSatisfied || !slices.Equal(dLater.WaitingFor, []string{WaitReasonSoak}) {
 				t.Fatalf("huge ring delay %d must not satisfy after 10d: %+v", hugeHours, dLater)
 			}
@@ -644,18 +613,19 @@ func TestU2PolicyGateRingDelaysAndFreshInstall(t *testing.T) {
 	})
 
 	freshGate, err := NewU2PolicyGate(U2PolicyGateConfig{
-		Ring: release.RingLate,
+		Ring:           release.RingLate,
+		ReleaseVersion: "1.5.0",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := testPolicyManifest("1.5.0", 11, release.KindFeature)
+	m := testPolicyManifest("1.5.0", 11)
 	m.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingLate: 72}}
-	dFresh := freshGate.Evaluate(ctx, UpdatePolicyAuto, m, digest, first, first)
+	dFresh := freshGate.Evaluate(ctx, UpdatePolicyAuto, FreshInstall(), m, digest, first, first)
 	if !dFresh.Satisfied() || !dFresh.SoakSatisfied || dFresh.RingDelayHours != 0 || !dFresh.SoakEndsAt.IsZero() {
 		t.Fatalf("fresh install should skip soak and ring delay: %+v", dFresh)
 	}
-	dFreshApprove := freshGate.Evaluate(ctx, UpdatePolicyApprove, m, digest, first, first)
+	dFreshApprove := freshGate.Evaluate(ctx, UpdatePolicyApprove, FreshInstall(), m, digest, first, first)
 	if dFreshApprove.Satisfied() || !dFreshApprove.SoakSatisfied || dFreshApprove.Approved || !slices.Equal(dFreshApprove.WaitingFor, []string{WaitReasonApproval}) {
 		t.Fatalf("fresh install in approve mode still requires approval: %+v", dFreshApprove)
 	}
@@ -668,7 +638,7 @@ func TestU2PolicyGateCosigning(t *testing.T) {
 	first := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	now := first.Add(10 * 24 * time.Hour)
 	digest := release.Digest("sha256:" + strings.Repeat("4", 64))
-	manifest := testPolicyManifest("1.4.1", 25, release.KindSecurity)
+	manifest := testPolicyManifest("1.4.1", 25)
 
 	p256Priv, p256PEM := mustGenerateECDSA(t, elliptic.P256())
 	p384Priv, p384PEM := mustGenerateECDSA(t, elliptic.P384())
@@ -687,7 +657,6 @@ func TestU2PolicyGateCosigning(t *testing.T) {
 			t.Fatalf("%s sign: %v", name, err)
 		}
 		gate, err := NewU2PolicyGate(U2PolicyGateConfig{
-			RunningVersion:   "1.4.0",
 			CosignPublicKeys: allPEMs,
 			Approvals: stubApprovalReader{items: []ReleaseApproval{{
 				Metadata: ObjectMeta{Name: "cosig-" + name},
@@ -697,7 +666,7 @@ func TestU2PolicyGateCosigning(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		d := gate.Evaluate(ctx, UpdatePolicyAuto, manifest, digest, first, now)
+		d := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), manifest, digest, first, now)
 		if !d.Satisfied() || !d.Cosigned {
 			t.Fatalf("%s 1-of-N cosign failed: %+v", name, d)
 		}
@@ -733,14 +702,13 @@ func TestU2PolicyGateCosigning(t *testing.T) {
 		}},
 	} {
 		gate, err := NewU2PolicyGate(U2PolicyGateConfig{
-			RunningVersion:   "1.4.0",
 			CosignPublicKeys: allPEMs,
 			Approvals:        stubApprovalReader{items: approvals},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		d := gate.Evaluate(ctx, UpdatePolicyAuto, manifest, digest, first, now)
+		d := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), manifest, digest, first, now)
 		if d.Satisfied() || d.Cosigned || !slices.Equal(d.WaitingFor, []string{WaitReasonCosign}) {
 			t.Fatalf("%s expected cosign failure: %+v", name, d)
 		}
@@ -751,7 +719,6 @@ func TestU2PolicyGateCosigning(t *testing.T) {
 		t.Fatal(err)
 	}
 	gateSeparate, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion:   "1.4.0",
 		CosignPublicKeys: allPEMs,
 		Approvals: stubApprovalReader{items: []ReleaseApproval{
 			{
@@ -767,13 +734,12 @@ func TestU2PolicyGateCosigning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dSep := gateSeparate.Evaluate(ctx, UpdatePolicyApprove, manifest, digest, first, first.Add(time.Minute))
+	dSep := gateSeparate.Evaluate(ctx, UpdatePolicyApprove, installedAt("1.4.0"), manifest, digest, first, first.Add(time.Minute))
 	if !dSep.Satisfied() || !dSep.SkipSoak || !dSep.Cosigned || dSep.ApprovalName != "approval-skip" {
 		t.Fatalf("separate cosig approval should satisfy both skipSoak and cosign: %+v", dSep)
 	}
 
 	gateEmptyDigest, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion:   "1.4.0",
 		CosignPublicKeys: allPEMs,
 		Approvals: stubApprovalReader{items: []ReleaseApproval{{
 			Metadata: ObjectMeta{Name: "a"},
@@ -783,19 +749,18 @@ func TestU2PolicyGateCosigning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dEmpty := gateEmptyDigest.Evaluate(ctx, UpdatePolicyAuto, manifest, "", first, now); dEmpty.Cosigned {
+	if dEmpty := gateEmptyDigest.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), manifest, "", first, now); dEmpty.Cosigned {
 		t.Fatalf("empty digest must not be cosigned: %+v", dEmpty)
 	}
 
 	gateErr, err := NewU2PolicyGate(U2PolicyGateConfig{
-		RunningVersion:   "1.4.0",
 		CosignPublicKeys: allPEMs,
 		Approvals:        stubApprovalReader{err: errors.New("list failed")},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dErr := gateErr.Evaluate(ctx, UpdatePolicyAuto, manifest, digest, first, now); dErr.Cosigned || dErr.Satisfied() {
+	if dErr := gateErr.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), manifest, digest, first, now); dErr.Cosigned || dErr.Satisfied() {
 		t.Fatalf("approval list error must fail cosign closed: %+v", dErr)
 	}
 }
@@ -807,7 +772,7 @@ func TestU2PolicyGateServerClockSkew(t *testing.T) {
 	first := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	now := first.Add(10 * 24 * time.Hour)
 	digest := release.Digest("sha256:" + strings.Repeat("6", 64))
-	manifest := testPolicyManifest("1.4.1", 10, release.KindSecurity)
+	manifest := testPolicyManifest("1.4.1", 10)
 
 	cases := []struct {
 		name       string
@@ -827,13 +792,12 @@ func TestU2PolicyGateServerClockSkew(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			gate, err := NewU2PolicyGate(U2PolicyGateConfig{
-				RunningVersion: "1.4.0",
-				ServerClock:    tc.clock,
+				ServerClock: tc.clock,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			d := gate.Evaluate(ctx, UpdatePolicyAuto, manifest, digest, first, now)
+			d := gate.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), manifest, digest, first, now)
 			if d.ClockSkewed != tc.wantSkewed {
 				t.Fatalf("ClockSkewed = %v, want %v (decision=%+v)", d.ClockSkewed, tc.wantSkewed, d)
 			}
@@ -850,13 +814,12 @@ func TestU2PolicyGateServerClockSkew(t *testing.T) {
 	t.Run("zero firstVerifiedAt waits for soak unless skipSoak and aligned", func(t *testing.T) {
 		t.Parallel()
 		gateSkewed, err := NewU2PolicyGate(U2PolicyGateConfig{
-			RunningVersion: "1.4.0",
-			ServerClock:    stubServerClock{now: now.Add(10 * time.Minute)},
+			ServerClock: stubServerClock{now: now.Add(10 * time.Minute)},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		dZero := gateSkewed.Evaluate(ctx, UpdatePolicyAuto, manifest, digest, time.Time{}, now)
+		dZero := gateSkewed.Evaluate(ctx, UpdatePolicyAuto, installedAt("1.4.0"), manifest, digest, time.Time{}, now)
 		if dZero.Satisfied() || dZero.SoakSatisfied || !dZero.ClockSkewed || !dZero.SoakEndsAt.IsZero() {
 			t.Fatalf("zero firstVerifiedAt while skewed: %+v", dZero)
 		}
@@ -865,8 +828,7 @@ func TestU2PolicyGateServerClockSkew(t *testing.T) {
 		}
 
 		gateZeroSkip, err := NewU2PolicyGate(U2PolicyGateConfig{
-			RunningVersion: "1.4.0",
-			ServerClock:    stubServerClock{now: now.Add(10 * time.Minute)},
+			ServerClock: stubServerClock{now: now.Add(10 * time.Minute)},
 			Approvals: stubApprovalReader{items: []ReleaseApproval{{
 				Metadata: ObjectMeta{Name: "approval-skip"},
 				Spec:     ReleaseApprovalSpec{Version: "1.4.1", Digest: string(digest), SkipSoak: true},
@@ -875,21 +837,20 @@ func TestU2PolicyGateServerClockSkew(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dZeroSkip := gateZeroSkip.Evaluate(ctx, UpdatePolicyApprove, manifest, digest, time.Time{}, now)
+		dZeroSkip := gateZeroSkip.Evaluate(ctx, UpdatePolicyApprove, installedAt("1.4.0"), manifest, digest, time.Time{}, now)
 		if dZeroSkip.Satisfied() || !dZeroSkip.SkipSoak || !dZeroSkip.ClockSkewed {
 			t.Fatalf("zero firstVerifiedAt with skipSoak while skewed must still refuse: %+v", dZeroSkip)
 		}
 
 		zeroSoak := time.Duration(0)
 		gateAlignedZero, err := NewU2PolicyGate(U2PolicyGateConfig{
-			RunningVersion: "1.4.0",
-			SecuritySoak:   &zeroSoak,
-			ServerClock:    stubServerClock{now: now.Add(2 * time.Second)},
+			Soak:        &zeroSoak,
+			ServerClock: stubServerClock{now: now.Add(2 * time.Second)},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		dAlignedZero := gateAlignedZero.Evaluate(ctx, UpdatePolicySecurityAuto, manifest, digest, now.Add(2*time.Second), now)
+		dAlignedZero := gateAlignedZero.Evaluate(ctx, UpdatePolicyPatchAuto, installedAt("1.4.0"), manifest, digest, now.Add(2*time.Second), now)
 		if !dAlignedZero.Satisfied() || dAlignedZero.ClockSkewed {
 			t.Fatalf("aligned zero soak using server clock should promote: %+v", dAlignedZero)
 		}
@@ -900,11 +861,10 @@ func TestU2PolicyGateIgnoresApprovalsUnderAnotherPinnedRoot(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	digest := release.Digest(testDigest("b"))
-	manifest := testPolicyManifest("1.4.1", 10, release.KindSecurity)
+	manifest := testPolicyManifest("1.4.1", 10)
 	for approvedUnder, want := range map[string]bool{testDigest("d"): false, "": false, testDigest("e"): true} {
 		gate, err := NewU2PolicyGate(U2PolicyGateConfig{
 			PinnedRootFingerprint: testDigest("e"),
-			RunningVersion:        "1.4.0",
 			Approvals: stubApprovalReader{items: []ReleaseApproval{{
 				Metadata: ObjectMeta{Name: "approval-1.4.1"},
 				Spec:     ReleaseApprovalSpec{Version: "1.4.1", Digest: string(digest), SkipSoak: true, PinnedRootFingerprint: approvedUnder},
@@ -913,7 +873,7 @@ func TestU2PolicyGateIgnoresApprovalsUnderAnotherPinnedRoot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		d := gate.Evaluate(context.Background(), UpdatePolicyApprove, manifest, digest, now, now)
+		d := gate.Evaluate(context.Background(), UpdatePolicyApprove, installedAt("1.4.0"), manifest, digest, now, now)
 		if d.Approved != want || d.SkipSoak != want || d.Satisfied() != want {
 			t.Errorf("approved under %q: decision = %+v, want %v", approvedUnder, d, want)
 		}

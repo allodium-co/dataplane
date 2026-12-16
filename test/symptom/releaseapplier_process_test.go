@@ -53,6 +53,7 @@ func (h *applierHarness) startProcess(binary, pinnedRoot, podName string) *appli
 		"VERIFIER_NAMESPACE=" + h.updaterNS,
 		"VERIFIER_NAMESPACE_MAP=issuer=" + h.issuerNS + ",storage=" + h.storageNS + ",compute=" + h.computeNS,
 		"VERIFIER_UPDATE_POLICY=auto",
+		"VERIFIER_RELEASE_VERSION=1.0.0",
 		"VERIFIER_K8S_API_SERVER=" + h.apiServer,
 		"VERIFIER_K8S_CA_FILE=" + h.caFile,
 		"VERIFIER_K8S_TOKEN_FILE=" + h.tokenFile,

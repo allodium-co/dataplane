@@ -39,6 +39,7 @@ object:
       app.kubernetes.io/component: signing-key-init
   spec:
     serviceAccountName: allodium-issuer-key-init
+    enableServiceLinks: false
     containers:
       - name: issuer
         image: ghcr.io/allodium-co/dataplane/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111

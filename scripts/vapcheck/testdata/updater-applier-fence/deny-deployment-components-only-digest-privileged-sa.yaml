@@ -47,6 +47,7 @@ object:
           app.kubernetes.io/component: signing-key-rotate
       spec:
         serviceAccountName: allodium-issuer-key-rotator
+        enableServiceLinks: false
         containers:
           - name: issuer
             image: ghcr.io/allodium-co/dataplane/issuer@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

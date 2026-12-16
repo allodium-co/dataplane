@@ -23,8 +23,9 @@ func (h *applierHarness) signingKeyDeployment(name, digest string) map[string]an
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": map[string]string{"app": name, "app.kubernetes.io/component": "issuer"}},
 				"spec": map[string]any{
-					"containers": []any{map[string]string{"name": "main", "image": "example.com/image@" + digest}},
-					"volumes":    []any{map[string]any{"name": "key", "secret": map[string]string{"secretName": signingKeySecret}}},
+					"enableServiceLinks": false,
+					"containers":         []any{map[string]string{"name": "main", "image": "example.com/image@" + digest}},
+					"volumes":            []any{map[string]any{"name": "key", "secret": map[string]string{"secretName": signingKeySecret}}},
 				},
 			},
 		},
@@ -102,6 +103,143 @@ func TestPromotedReleaseOpensTheSigningKeyOnlyToTheIssuerImage(t *testing.T) {
 			}
 			h.wantSigningKey(issuer, true)
 			h.wantSigningKey(valkey, false)
+		})
+	}
+}
+
+func (h *applierHarness) issuerDeploymentFromChart(version string, sequence int64) map[string]any {
+	h.t.Helper()
+	m, _ := buildRealUmbrellaManifest(h.t, version, sequence, 1)
+	m.Components = slices.DeleteFunc(m.Components, func(c release.Component) bool { return c.Name != "issuer" })
+	chart := m.Components[0].Chart
+	h.feed.mu.Lock()
+	chart.Digest = release.DigestBytes(h.repo.files["charts/"+chart.Name+"-"+chart.Version+".tgz"])
+	h.feed.mu.Unlock()
+	rendered, err := releaseverifier.RenderManifest(timeout(h.t, 30*time.Second), m, h.charts(), releaseverifier.RenderOptions{
+		InstallConfig: &h.facts,
+		NamespaceMap:  h.namespaceMap(),
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	i := slices.IndexFunc(rendered, func(object releaseverifier.RenderedObject) bool {
+		return object.Kind == deploymentResource.kind && object.Namespace == h.issuerNS && object.Name == "issuer"
+	})
+	if i < 0 {
+		h.t.Fatal("the issuer chart renders no Deployment named issuer")
+	}
+	deployment := jsonCopy(h.t, rendered[i].Object)
+	labels := child[map[string]any](h.t, deployment, "metadata", "labels")
+	labels[releaseverifier.OwnerLabelKey] = releaseverifier.OwnerLabelValue
+	return deployment
+}
+
+func jsonCopy(t *testing.T, object map[string]any) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func child[T any](t *testing.T, object map[string]any, path ...string) T {
+	t.Helper()
+	var current any = object
+	for _, field := range path {
+		parent, ok := current.(map[string]any)
+		if !ok {
+			t.Fatalf("%v: the parent of %s is %T", path, field, current)
+		}
+		current = parent[field]
+	}
+	value, ok := current.(T)
+	if !ok {
+		t.Fatalf("%v is %T", path, current)
+	}
+	return value
+}
+
+func appendTo(t *testing.T, object map[string]any, field string, entry any) {
+	t.Helper()
+	object[field] = append(child[[]any](t, object, field), entry)
+}
+
+func (h *applierHarness) wantDeployment(t *testing.T, object map[string]any, refusals ...string) {
+	t.Helper()
+	raw, err := json.Marshal(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStatus := http.StatusCreated
+	if len(refusals) > 0 {
+		wantStatus = http.StatusUnprocessableEntity
+	}
+	var status int
+	var answer string
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		body, st, err := h.applierClient.PostWithResponse(timeout(t, 5*time.Second), deploymentResource.collection(h.issuerNS)+"?dryRun=All", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, answer = st, string(body)
+		if status == wantStatus && mentionsAll(answer, refusals) {
+			return
+		}
+	}
+	t.Errorf("HTTP %d, want %d naming %q: %s", status, wantStatus, refusals, answer)
+}
+
+func mentionsAll(text string, phrases []string) bool {
+	return !slices.ContainsFunc(phrases, func(phrase string) bool { return !strings.Contains(text, phrase) })
+}
+
+func TestApplierCannotPointTheIssuerAtAnotherAPIServerOrReplaceItsProgram(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.publishShippedUmbrellas("1.3.0", 20)
+	h.installFences()
+	h.wantFencesActive()
+	h.verifierPoll()
+
+	const fence = "allodium-updater-applier-fence"
+	h.wantDeployment(t, h.issuerDeploymentFromChart("1.3.0", 20))
+
+	for _, tc := range []struct {
+		name    string
+		change  func(t *testing.T, podSpec, issuer map[string]any)
+		message string
+	}{
+		{
+			name: "another API server in the environment",
+			change: func(t *testing.T, _, issuer map[string]any) {
+				appendTo(t, issuer, "env", map[string]any{"name": "KUBERNETES_SERVICE_HOST", "value": "203.0.113.10"})
+			},
+			message: "may set only ISSUER_ environment variables",
+		},
+		{
+			name: "a volume over the program directory",
+			change: func(t *testing.T, podSpec, issuer map[string]any) {
+				appendTo(t, podSpec, "volumes", map[string]any{"name": "program", "configMap": map[string]any{"name": "program"}})
+				appendTo(t, issuer, "volumeMounts", map[string]any{"name": "program", "mountPath": "/usr/local/bin"})
+			},
+			message: "may mount volumes only under /etc/issuer/",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deployment := h.issuerDeploymentFromChart("1.3.0", 20)
+			podSpec := child[map[string]any](t, deployment, "spec", "template", "spec")
+			containers := child[[]any](t, podSpec, "containers")
+			issuer, ok := containers[0].(map[string]any)
+			if !ok || len(containers) != 1 || issuer["name"] != "issuer" {
+				t.Fatalf("containers = %v, want only the issuer", containers)
+			}
+			tc.change(t, podSpec, issuer)
+			h.wantDeployment(t, deployment, fence, tc.message)
 		})
 	}
 }

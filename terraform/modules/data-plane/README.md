@@ -75,7 +75,11 @@ control-plane credential.
   (`spec.components`) or set in `updater_extra_allowed_digests` don't count.
   A pod that takes the signing key, or runs under one of those
   ServiceAccounts in the issuer namespace, may not override its containers'
-  command or use exec hooks or probes. The policy warns and writes audit
+  command or use exec hooks or probes, may set only `ISSUER_` environment
+  variables and no service links, and may mount only Secrets, ConfigMaps and
+  projected volumes, under `/etc/issuer/` or at the ServiceAccount token path.
+  A webhook that injects a sidecar or variables into these pods breaks those
+  rules; exclude the issuer namespace from it. The policy warns and writes audit
   annotations; it doesn't refuse pods yet. `spec.verified` is empty until a
   release is promoted or is verified as installed; the default `manual`
   policy promotes only the version you name in `release_version`. Until then the policy warns about
@@ -161,9 +165,10 @@ filesystem dependency on anything outside itself.
   On an older cluster Helm refuses the compute release, so the apply fails
   before anything runs, rather than running Spark without the policy.
 - If your cluster injects sidecars or init containers into pods (a service
-  mesh, for example), exclude the three namespaces or make sure what it
-  injects meets their Pod Security level: Kubernetes refuses a pod that
-  doesn't.
+  mesh, for example), exclude the issuer namespace: its pods may run nothing
+  that is injected (see `allodium-updater-pod-fence` above). Exclude the
+  storage and compute namespaces too, or make sure what it injects meets their
+  Pod Security level: Kubernetes refuses a pod that doesn't.
 - The credentials Terraform's Helm and Kubernetes providers use must be able
   to create namespaces, ValidatingAdmissionPolicies and their bindings, and
   ClusterRoles and ClusterRoleBindings, all cluster-scoped. To bind the
@@ -407,7 +412,9 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `updater_image` | Digest-pinned published image | Digest-pinned image reference (`repository@sha256:<64 hex>`) for the read-only release verifier. |
 | `updater_pinned_root` | `""` (bundled staging root) | Optional JSON-encoded signed TUF root metadata (`signed._type == "root"`). Empty uses `files/staging-root.json`, the published staging root from `https://allodium-co.github.io/releases/staging/metadata/1.root.json`. See "Release verifier" below. |
 | `updater_min_sequence` | `1` | Minimum acceptable release sequence number for rollback protection. Whole number >= 1. |
-| `update_policy` | `manual` | Release update policy mode: `manual`, `approve`, `security-auto`, or `auto`. The read-only verifier performs no cluster mutations regardless of mode. |
+| `update_policy` | `manual` | Which verified releases are promoted: `manual` (only `release_version`), `approve` (every release needs a `ReleaseApproval`), `patch-auto` (a patch such as 1.2.5 to 1.2.6 promotes itself, any other release needs a `ReleaseApproval`), or `auto` (every release promotes itself). Under every policy, a release with an irreversible or contract migration that the install does not have yet needs a `ReleaseApproval`, a lower version than the installed one is never promoted, and a first install takes only `release_version`. The read-only verifier performs no cluster mutations regardless of mode. |
+| `updater_soak` | `72h` | How long a patch, or a release that needs approval, waits after it was first verified before it is promoted, as a Go duration. Not applied under `manual` or to a first install. |
+| `updater_minor_soak` | `168h` | The same for every other release. |
 | `updater_feed_url` | `""` (offline mode) | Optional HTTP(S) base URL of the signed TUF release feed to poll. Empty keeps the verifier offline (allow-list reconciliation and drift scanning only) so customer installs never silently dial staging. See "Release verifier" below. |
 | `updater_feed_cidrs` | `[]` (no feed egress) | Optional IPv4/IPv6 CIDRs the release verifier may dial to reach `updater_feed_url` under default-deny egress. For the public staging feed, use `https://allodium-co.github.io/releases/staging/egress-cidrs.json`. |
 | `updater_channel` | `stable` | Release channel the verifier tracks: `stable`, `beta`, or `dev`. |
@@ -1587,7 +1594,8 @@ private key:
   the active key and any in-progress rotation untouched.
 - **Customer-managed (`issuer_signing_key_secret_name`):** when set, the chart
   mounts that Secret read-only and skips the init Job, rotator RBAC and
-  rotation CronJob.
+  rotation CronJob. Keep the key in a Secret of its own: the plan refuses one
+  that `idp.client_secret_ref` also names.
 
 ### Rotation procedure and timings
 

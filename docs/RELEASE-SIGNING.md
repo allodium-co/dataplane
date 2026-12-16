@@ -127,12 +127,17 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
    that the tag pushed to GHCR. Copy the archives under the feed's `charts/`
    prefix, where the release verifier fetches them by name and checks their
    digest. The run has already refused a manifest that misses an image the
-   charts render, or labels a release `security` that is not a patch without
-   migrations and job steps. It has also refused a Polaris schema change that
-   ships with other changes to what the platform charts ship, or in a release
-   that is not `x.y.0` (or a prerelease of one). A release is `security` only
-   when its annotated tag carries the trailer `Release-Kind: security`. To
-   write a manifest without a tag, see `scripts/release-manifest.sh`.
+   charts render. It has also refused a Polaris schema change that ships with
+   other changes to what the platform charts ship, or in a release that is not
+   `x.y.0` (or a prerelease of one). To write a manifest without a tag, see
+   `scripts/release-manifest.sh`.
+
+   The version number decides what installs by itself under the `patch-auto`
+   policy. A patch (`1.2.5` to `1.2.6`) installs itself after the soak, and a
+   minor (`1.2.5` to `1.3.0`) waits for the customer's approval. A release
+   with an irreversible or contract migration the install does not have yet
+   always waits for approval, under every policy. So put only fixes in a
+   patch: no new features.
 
    Every manifest lists every migration, whether or not an install has already
    run it. A migration's ID changes when its content changes:

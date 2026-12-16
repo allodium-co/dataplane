@@ -763,6 +763,17 @@ controller, the agent or a cluster administrator. It checks that:
   in the issuer namespace, doesn't override a container's command or use
   exec hooks or exec probes. The key rotator's ServiceAccount, for one, can
   read the key through the Kubernetes API without mounting it;
+- every container of those same pods, init and debug containers included,
+  sets only environment variables whose names start with `ISSUER_`, doesn't
+  use `envFrom`, and doesn't read the signing key into a variable. So the pod
+  can't name another Kubernetes API server for the issuer to send its
+  ServiceAccount token to, or change how the Go runtime behaves;
+- those pods set `enableServiceLinks: false`. Otherwise a Service named
+  `kubernetes` in the namespace would replace the API server's address;
+- those pods use only Secret, ConfigMap and projected volumes, and mount them
+  only under `/etc/issuer/` or at the standard ServiceAccount token path. So
+  no volume can be mounted over the issuer's program or its trusted
+  certificates;
 - a projected ServiceAccount token is for the Kubernetes API or one of the
   two audiences the platform uses.
 
@@ -775,15 +786,26 @@ is verified as installed, or when the install is pinned to another trusted
 root. The policy never reads a pod label, because whoever creates a pod chooses its
 labels.
 
-The policy doesn't check a container's arguments or environment variables, so
-a verified issuer image can still be run with others. Those decide, for one,
-which API server the issuer's key commands send their ServiceAccount token
-to, and that token can read the key. So the policy narrows how someone who
-can create pods in the issuer namespace gets the key, but doesn't rule it
-out: keep that permission to the administrators you would trust with the key.
+The issuer pods the platform's charts create pass all of these. A mutating
+webhook of your own, such as a service mesh or a monitoring agent that injects
+a sidecar, environment variables or volumes, changes the pod before it is
+checked, and the changed pod fails. That is intended: exclude the issuer
+namespace from such webhooks.
 
-Today the policy only warns the requester and adds an audit annotation: it
-doesn't refuse a pod, so it shows a misuse rather than preventing it.
+The issuer holds one more rule itself: its key setup command writes the
+signing key only to the Secret `issuer-signing-keys`, and refuses any other
+name, so it can't be used to copy the key to a Secret these rules don't cover.
+
+The policy doesn't judge a container's arguments, the values of `ISSUER_`
+variables or what the mounted Secrets and ConfigMaps contain. So it narrows
+what someone who can create pods in the issuer namespace can do with the key,
+but doesn't rule out misuse: keep that permission to the administrators you
+would trust with the key.
+
+Today this policy only warns the requester and adds an audit annotation: it
+doesn't refuse a pod, so it shows a misuse rather than preventing it. The
+component that applies releases is held to the same rules by a second policy,
+which does refuse the workloads it writes.
 
 Separately, Kubernetes' Pod Security Admission does refuse pods: the issuer
 namespace enforces the `restricted` level, and the storage and compute

@@ -36,6 +36,7 @@ object:
     labels:
       app.kubernetes.io/component: issuer
   spec:
+    enableServiceLinks: false
     volumes:
       - name: signing-keys
         secret:

@@ -129,8 +129,8 @@ func TestDiffRequirementsAndComponentMutations(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	raw1 := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
-	raw2 := sampleManifestBytes(t, "1.5.0", 11, release.KindFeature, "2222222222222222222222222222222222222222222222222222222222222222")
+	raw1 := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
+	raw2 := sampleManifestBytes(t, "1.5.0", 11, "2222222222222222222222222222222222222222222222222222222222222222")
 	var m2 release.Manifest
 	if err := json.Unmarshal(raw2, &m2); err != nil {
 		t.Fatalf("unmarshal: %v", err)
@@ -262,7 +262,7 @@ func TestCLIRotateRevokeKeyAndGeneratePIV(t *testing.T) {
 	}
 }
 
-func TestAddSecondSecurityReleaseAndPolicyOverride(t *testing.T) {
+func TestAddSecondReleaseAndPolicyOverride(t *testing.T) {
 	f := newStagingFixture(t)
 	tmp := t.TempDir()
 	polFile, pubFile, privFile := f.sigsumLog.writeFiles(t, tmp)
@@ -285,14 +285,14 @@ func TestAddSecondSecurityReleaseAndPolicyOverride(t *testing.T) {
 	}
 	m1 := filepath.Join(tmp, "1.4.0.json")
 	m2 := filepath.Join(tmp, "1.4.1.json")
-	_ = os.WriteFile(m1, sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111"), 0o600)
-	_ = os.WriteFile(m2, sampleManifestBytes(t, "1.4.1", 11, release.KindSecurity, "2222222222222222222222222222222222222222222222222222222222222222"), 0o600)
+	_ = os.WriteFile(m1, sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111"), 0o600)
+	_ = os.WriteFile(m2, sampleManifestBytes(t, "1.4.1", 11, "2222222222222222222222222222222222222222222222222222222222222222"), 0o600)
 
 	if code, _, errOut := runCLIForTest(t, deps, "add-release", "--repo", f.repoDir, "--manifest", m1, "--sigsum-submit-key", privFile, "--sign-key", f.targSpecs[0], "--sign-key", f.targSpecs[1]); code != exitOK {
 		t.Fatalf("add 1.4.0 failed: %s", errOut)
 	}
 	if code, _, errOut := runCLIForTest(t, deps, "add-release", "--repo", f.repoDir, "--manifest", m2, "--sigsum-submit-key", privFile, "--sigsum-policy", polFile, "--sign-key", f.targSpecs[0], "--sign-key", f.targSpecs[1]); code != exitOK {
-		t.Fatalf("add 1.4.1 security failed: %s", errOut)
+		t.Fatalf("add 1.4.1 failed: %s", errOut)
 	}
 	if code, _, errOut := runCLIForTest(t, deps, "diff", "--repo", f.repoDir); code != exitOK {
 		t.Fatalf("diff 2-release repo failed: %s", errOut)
