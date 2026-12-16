@@ -129,15 +129,15 @@ tests:
             name: TRINO_IMAGE
             value: "trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1"
 
-  - it: TRINO_OPA_IMAGE is empty by default
-    # Empty makes the agent run its own digest-pinned OPA image as every
-    # warehouse coordinator's access-control sidecar.
+  - it: TRINO_OPA_IMAGE names the digest-pinned OPA image by default
+    # An empty value would run the same image, but no signed release renders
+    # an agent Deployment with an empty one.
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: TRINO_OPA_IMAGE
-            value: ""
+            value: "openpolicyagent/opa@sha256:12cecac5a174368f7d3f09d3a19d040ebe0c91d576e520335ae7a985a26e39d3"
 
   - it: compute.trinoOpaImage sets the coordinators' OPA sidecar image
     # A private registry mirrors the sidecar image like the Trino image.

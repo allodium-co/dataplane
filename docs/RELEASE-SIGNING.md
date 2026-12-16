@@ -308,9 +308,14 @@ move a pin back to an older root of the same repository; pin its newest root.
 `make up-tenant` publishes the charts and images it deploys as a signed release
 on channel `dev`, version `0.0.0-dev.<unix seconds>`, and succeeds only when
 the tenant's release verifier reports it verified and available. Terraform
-still installs the charts; the dev release exercises the signing and
-verification path beside them. `make dev-release TENANT=<name>` publishes
-without deploying. `scripts/dev-release.sh` does the work.
+still installs the charts, from the same archives the release signs, so the
+install is exactly what the signed release renders. The verifier checks only
+releases newer than the one it is told runs, so on channel `dev` the Terraform
+module tells it `0.0.0-base.<unix seconds>`, which is older than every dev
+release. The seconds are those of the installed chart: the verifier records the
+running images as its baseline again only when that version changes.
+`make dev-release TENANT=<name>` publishes without deploying.
+`scripts/dev-release.sh` does the work.
 
 - **One root per local stack.** The first publish for a kind cluster generates
   its keys and a root that only that stack's tenants pin. Root and targets are

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # check-updater-channel-validation.sh — prove the data-plane Terraform module's
-# updater_channel validation matches the release contract's channels:
+# updater_channel does what the release verifier needs:
 #   - accepts the default (stable) and explicit stable, beta, and dev;
-#   - refuses rc, canary, empty, and other unknown channels at `terraform validate`.
+#   - refuses rc, canary, empty, and other unknown channels at `terraform validate`;
+#   - tells the verifier the installed chart version runs, and on channel dev an
+#     older version that still changes with every install.
 #
 # Usage:
 #   scripts/check-updater-channel-validation.sh
@@ -22,8 +24,31 @@ if [ -n "${TF_PLUGIN_CACHE_DIR:-}" ]; then
   mkdir -p "$TF_PLUGIN_CACHE_DIR"
 fi
 
+module="$root/module"
+mkdir "$module"
+tar -cf - --exclude=.terraform --exclude='.terraform.lock.hcl' --exclude='terraform.tfstate*' \
+  -C "$MODULE_DIR" . | tar -xf - -C "$module"
+
+# The verifier's Deployment can't be planned without a cluster, so the
+# expression of its variable is repeated in a resource that needs none.
+running_version="$(awk '
+  /^ *name *= *"VERIFIER_RUNNING_VERSION"$/ { found = 1; next }
+  found && /^ *value *= / { sub(/^ *value *= */, ""); print }
+  { found = 0 }
+' "$module/updater.tf")"
+if [ -z "$running_version" ] || [[ "$running_version" == *$'\n'* ]]; then
+  echo "check-updater-channel-validation: FAIL  want one VERIFIER_RUNNING_VERSION in updater.tf" >&2
+  exit 1
+fi
+cat >"$module/check_running_version.tf" <<EOF
+resource "terraform_data" "check_running_version" {
+  input = $running_version
+}
+EOF
+
+# write_main_tf [channel [chart_version]]
 write_main_tf() {
-  local channel_line=""
+  local channel_line="" chart_version="${2:-0.0.0}"
   if [ "$#" -gt 0 ]; then
     channel_line="  updater_channel        = \"$1\""
   fi
@@ -52,9 +77,9 @@ provider "helm" {
 }
 
 module "data_plane" {
-  source = "$MODULE_DIR"
+  source = "./module"
 
-  chart_version          = "0.0.0"
+  chart_version          = "$chart_version"
   s3_endpoint            = "https://s3.example.com"
   s3_access_key          = "ak"
   s3_secret_key          = "sk"
@@ -124,5 +149,30 @@ validate_case "refuses rc" "$expected_err" "rc"
 validate_case "refuses canary" "$expected_err" "canary"
 validate_case "refuses empty" "$expected_err" ""
 validate_case "refuses unknown channel" "$expected_err" "staging"
+
+# running_version_case <channel> <chart_version> <want>
+running_version_case() {
+  local channel="$1" chart_version="$2" want="$3" out got
+  write_main_tf "$channel" "$chart_version"
+  if ! out="$(terraform -chdir="$root" plan -refresh=false -input=false -no-color \
+    -target=module.data_plane.terraform_data.check_running_version -out="$root/plan.bin" 2>&1)"; then
+    printf '%s\n' "$out" | sed 's/^/  | /' >&2
+    got="no plan"
+  else
+    got="$(terraform -chdir="$root" show -json "$root/plan.bin" |
+      jq -r '[.planned_values | .. | objects | select(.name? == "check_running_version") | .values.input] | join(" ")')"
+  fi
+  if [ "$got" = "$want" ]; then
+    printf 'check-updater-channel-validation: PASS  %s install of %s runs as %s\n' "$channel" "$chart_version" "$got"
+    return
+  fi
+  printf 'check-updater-channel-validation: FAIL  %s install of %s runs as %s, want %s\n' "$channel" "$chart_version" "$got" "$want" >&2
+  failed=1
+}
+
+running_version_case stable 1.4.2 1.4.2
+running_version_case beta 1.5.0-beta.3 1.5.0-beta.3
+running_version_case dev 0.0.0-dev.1700000000 0.0.0-base.1700000000
+running_version_case dev 0.0.0-dev.1700000001 0.0.0-base.1700000001
 
 exit "$failed"

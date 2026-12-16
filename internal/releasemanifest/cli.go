@@ -3,6 +3,7 @@ package releasemanifest
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -29,6 +30,8 @@ const usage = `usage:
   release-manifest check    --manifest FILE --charts-dir DIR [--version V]
                             [--values COMPONENT=FILE]... [--previous-polaris-schema N]
                             [--changed-paths FILE] [--first-party-registry REG]
+  release-manifest compare-install --manifest FILE --charts-dir DIR --plan FILE
+                            [--first-party-registry REG]
 `
 
 type valuesFlag map[string][]string
@@ -103,6 +106,8 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		return runGenerate(args[1:], stdout, stderr)
 	case "check":
 		return runCheck(args[1:], stdout, stderr)
+	case "compare-install":
+		return runCompareInstall(args[1:], stdout, stderr)
 	default:
 		_, _ = io.WriteString(stderr, usage)
 		return exitUsage
@@ -220,6 +225,84 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 	}
 	_, _ = fmt.Fprintf(stdout, "release-manifest check: OK (%s)\n", f.manifest)
 	return exitOK
+}
+
+type compareInstallFlags struct {
+	manifest string
+	plan     string
+	opts     CompareInstallOptions
+}
+
+func parseCompareInstallFlags(args []string, stderr io.Writer) (compareInstallFlags, error) {
+	var f compareInstallFlags
+	fs := flag.NewFlagSet("compare-install", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&f.manifest, "manifest", "", "release manifest whose signed render the install must equal")
+	fs.StringVar(&f.plan, "plan", "", "terraform show -json output holding the install-config ConfigMap and the helm releases")
+	fs.StringVar(&f.opts.ChartsDir, "charts-dir", "", "directory holding the packaged platform chart archives")
+	fs.StringVar(&f.opts.FirstPartyRegistry, "first-party-registry", DefaultFirstPartyRegistry, "registry path of the first-party images")
+	if err := fs.Parse(args); err != nil {
+		return f, err
+	}
+	for _, required := range [][2]string{
+		{"--manifest", f.manifest}, {"--charts-dir", f.opts.ChartsDir}, {"--plan", f.plan},
+	} {
+		if required[1] == "" {
+			return f, fmt.Errorf("%s is required", required[0])
+		}
+	}
+	return f, nil
+}
+
+func runCompareInstall(args []string, stdout, stderr io.Writer) int {
+	f, err := parseCompareInstallFlags(args, stderr)
+	if err != nil {
+		return usageError(stderr, "compare-install", err)
+	}
+	result, err := compareInstallFiles(f)
+	if err != nil {
+		for _, line := range strings.Split(err.Error(), "\n") {
+			_, _ = fmt.Fprintf(stderr, "release-manifest compare-install: %s\n", line)
+		}
+		return exitFailed
+	}
+	if len(result.Differences) > 0 {
+		for _, d := range result.Differences {
+			_, _ = fmt.Fprintln(stderr, d)
+		}
+		_, _ = fmt.Fprintf(stderr, "release-manifest compare-install: the helm install and the signed release differ in %d place(s)\n", len(result.Differences))
+		return exitFailed
+	}
+	_, _ = fmt.Fprintf(stdout, "release-manifest compare-install: OK (objects compared: %s)\n", result.summary())
+	return exitOK
+}
+
+func compareInstallFiles(f compareInstallFlags) (InstallComparison, error) {
+	rawManifest, err := os.ReadFile(f.manifest)
+	if err != nil {
+		return InstallComparison{}, err
+	}
+	m, err := release.ParseManifest(rawManifest)
+	if err != nil {
+		return InstallComparison{}, fmt.Errorf("%s: %w", f.manifest, err)
+	}
+	rawPlan, err := os.ReadFile(f.plan)
+	if err != nil {
+		return InstallComparison{}, err
+	}
+	plan, err := ParseInstallPlan(rawPlan)
+	if err != nil {
+		return InstallComparison{}, fmt.Errorf("%s: %w", f.plan, err)
+	}
+	return CompareInstall(context.Background(), m, plan, f.opts)
+}
+
+func (c InstallComparison) summary() string {
+	parts := make([]string, 0, len(c.Compared))
+	for _, comp := range c.Compared {
+		parts = append(parts, fmt.Sprintf("%s %d", comp.Component, comp.Count))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func readLines(path string) ([]string, error) {

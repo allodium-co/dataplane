@@ -79,10 +79,13 @@ compute:
   trinoImage: "trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1"
   # trinoOpaImage: the OPA image every warehouse coordinator runs as a sidecar,
   # which Trino asks for each access decision, passed to the agent as
-  # TRINO_OPA_IMAGE. Empty means the agent's pinned default (OPA by digest
-  # from Docker Hub); set it to mirror that image into a private registry.
+  # TRINO_OPA_IMAGE. Set it to mirror that image into a private registry.
   # Changing it restarts running warehouses onto the new image.
-  trinoOpaImage: ""
+  # openpolicyagent/opa:1.22.4-static, pinned by its multi-arch index digest:
+  # the same pin the agent has built in. It is written out here because a
+  # signed release names every image, so a Helm install that left this empty
+  # would run an agent Deployment no signed release renders.
+  trinoOpaImage: "openpolicyagent/opa@sha256:12cecac5a174368f7d3f09d3a19d040ebe0c91d576e520335ae7a985a26e39d3"
   # queryLogCollectorUrl: the in-cluster URL of the data plane's OpenTelemetry
   # Collector that keeps the query log, passed to the agent as
   # QUERY_LOG_COLLECTOR_URL. When set, every warehouse coordinator loads
