@@ -544,6 +544,7 @@ kind: Deployment
 metadata:
   name: ` + name + `
   namespace: {{ .Release.Namespace }}
+  labels: {helm.sh/chart: "{{ .Chart.Name }}-{{ .Chart.Version }}"}
 spec:
   replicas: 2
   selector: {matchLabels: {app.kubernetes.io/component: ` + name + `}}

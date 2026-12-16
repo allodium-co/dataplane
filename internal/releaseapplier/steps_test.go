@@ -208,6 +208,46 @@ func TestJobRaces(t *testing.T) {
 	})
 }
 
+func TestAJobTheUpdaterDoesNotOwnBlocksTheStep(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		state     string
+		operation func(h *harness) string
+	}{
+		"finished, of no operation":      {"Complete", func(*harness) string { return "" }},
+		"finished, of an earlier one":    {"Complete", func(*harness) string { return "earlier" }},
+		"finished, of this operation":    {"Complete", func(h *harness) string { return h.status().Operation.ID }},
+		"still running, of no operation": {"Suspended", func(*harness) string { return "" }},
+		"failed, of this operation":      {"Failed", func(h *harness) string { return h.status().Operation.ID }},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t)
+			h.publish("1.0.0", 1)
+			planted := false
+			h.api.onRequest(func(verb, path string) {
+				if verb != http.MethodPost || path != jobsPath || planted {
+					return
+				}
+				planted = true
+				job := predecessorJob(tc.state)
+				child(job, "metadata")["labels"] = map[string]any{}
+				child(job, "metadata")["annotations"] = map[string]any{OperationAnnotation: tc.operation(h)}
+				h.api.put(t, migratePath, job)
+			})
+			for range 2 {
+				if status := h.wantBlocked(ReasonNotAdopted); !strings.Contains(status.Message, "tenant-compute/migrate") || status.Applied != nil {
+					t.Errorf("message = %q applied = %+v", status.Message, status.Applied)
+				}
+			}
+			h.wantWritten("DELETE "+migratePath, false)
+			h.api.drop(migratePath)
+			h.wantApplied("1.0.0")
+		})
+	}
+}
+
 func TestResumeAdoptsTheJobItCreated(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

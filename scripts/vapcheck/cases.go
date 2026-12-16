@@ -16,20 +16,21 @@ import (
 // object and oldObject decode to plain maps and lists, so a field the file
 // leaves out is absent, not empty.
 type testCase struct {
-	file        string
-	APIGroup    string              `yaml:"apiGroup"`
-	APIVersion  string              `yaml:"apiVersion"`
-	Resource    string              `yaml:"resource"`
-	Kind        string              `yaml:"kind"`
-	Operation   string              `yaml:"operation"`
-	SubResource string              `yaml:"subResource"`
-	Namespace   string              `yaml:"namespace"`
-	Username    string              `yaml:"username"`
-	Extra       map[string][]string `yaml:"extra"`
-	Params      any                 `yaml:"params"`
-	Object      any                 `yaml:"object"`
-	OldObject   any                 `yaml:"oldObject"`
-	Expect      expectation         `yaml:"expect"`
+	file            string
+	APIGroup        string              `yaml:"apiGroup"`
+	APIVersion      string              `yaml:"apiVersion"`
+	Resource        string              `yaml:"resource"`
+	Kind            string              `yaml:"kind"`
+	Operation       string              `yaml:"operation"`
+	SubResource     string              `yaml:"subResource"`
+	Namespace       string              `yaml:"namespace"`
+	Username        string              `yaml:"username"`
+	Extra           map[string][]string `yaml:"extra"`
+	Params          any                 `yaml:"params"`
+	Object          any                 `yaml:"object"`
+	OldObject       any                 `yaml:"oldObject"`
+	NamespaceObject any                 `yaml:"namespaceObject"`
+	Expect          expectation         `yaml:"expect"`
 }
 
 // expectation is either admitted: true, or denied: a list of message

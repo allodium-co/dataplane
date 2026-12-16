@@ -170,6 +170,7 @@ func newEnv(hasParams bool) (*cel.Env, error) {
 		cel.Variable("request", cel.DynType),
 		cel.Variable("object", cel.DynType),
 		cel.Variable("oldObject", cel.DynType),
+		cel.Variable("namespaceObject", cel.DynType),
 		cel.Variable("variables", cel.MapType(cel.StringType, cel.DynType)),
 		ext.Strings(ext.StringsVersion(2)),
 		cel.HomogeneousAggregateLiterals(),
@@ -305,7 +306,12 @@ func (p *policy) buildActivation(c *testCase) (map[string]any, string) {
 	if denial := p.checkParamKind(c.Params); denial != "" {
 		return nil, denial
 	}
-	act := map[string]any{"request": c.request(), "object": c.Object, "oldObject": c.OldObject}
+	act := map[string]any{
+		"request":         c.request(),
+		"object":          c.Object,
+		"oldObject":       c.OldObject,
+		"namespaceObject": c.NamespaceObject,
+	}
 	if p.hasParams {
 		act["params"] = c.Params
 	}
