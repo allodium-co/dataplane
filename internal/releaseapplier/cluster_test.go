@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -272,7 +273,8 @@ func TestRBACCoversOnlyWhatTheApplierWrites(t *testing.T) {
 	}
 	for _, rule := range UpdaterNamespaceRBACRules() {
 		writes := strings.Contains(strings.Join(rule.Verbs, ","), "create") || strings.Contains(strings.Join(rule.Verbs, ","), "update")
-		if writes && !strings.HasPrefix(rule.Resources[0], PlatformStateResource) {
+		ownObjects := strings.HasPrefix(rule.Resources[0], PlatformStateResource) || slices.Equal(rule.Resources, []string{"events"})
+		if writes && !ownObjects {
 			t.Errorf("the applier may write %v in the updater namespace", rule.Resources)
 		}
 		if rule.Resources[0] == "configmaps" && len(rule.ResourceNames) != 1 {

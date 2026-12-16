@@ -40,7 +40,8 @@ func loadStatusSchema(t *testing.T) *schemaNode {
 		t.Error("the chart and module copies of the CRD differ")
 	}
 	var doc struct {
-		Spec struct {
+		Metadata struct{ Annotations map[string]string }
+		Spec     struct {
 			Group    string
 			Scope    string
 			Names    struct{ Plural, Kind string }
@@ -55,6 +56,9 @@ func loadStatusSchema(t *testing.T) *schemaNode {
 	}
 	if err := yaml.Unmarshal(chart, &doc); err != nil {
 		t.Fatal(err)
+	}
+	if revision := doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"]; revision != "2" {
+		t.Errorf("schema-revision = %q, want 2", revision)
 	}
 	version := doc.Spec.Versions[0]
 	if doc.Spec.Group+"/"+version.Name != releaseverifier.APIVersion || doc.Spec.Scope != "Namespaced" ||
@@ -125,8 +129,10 @@ func TestCRDMatchesTheGoTypes(t *testing.T) {
 	t.Parallel()
 	status := loadStatusSchema(t)
 	compareSchema(t, "status", reflect.TypeFor[PlatformStatus](), status)
-	if got := status.Properties["floors"].ListMapKeys; !slices.Equal(got, []string{"rootFingerprint"}) {
-		t.Errorf("floors keys = %v", got)
+	for _, list := range []string{"floors", "feedRecords"} {
+		if got := status.Properties[list].ListMapKeys; !slices.Equal(got, []string{"rootFingerprint"}) {
+			t.Errorf("%s keys = %v", list, got)
+		}
 	}
 	if got := status.Properties["inventory"].ListMapKeys; !slices.Equal(got, []string{"apiVersion", "kind", "namespace", "name"}) {
 		t.Errorf("inventory keys = %v", got)
@@ -150,7 +156,7 @@ func assertDigestsHavePatterns(t *testing.T, path string, schema *schemaNode) {
 		assertDigestsHavePatterns(t, path+"[]", schema.Items)
 	}
 	for name, property := range schema.Properties {
-		isDigest := name == "digest" || name == "configHash" || strings.HasSuffix(strings.ToLower(name), "rootfingerprint")
+		isDigest := name == "digest" || name == "configHash" || strings.HasSuffix(name, "Keys") || strings.HasSuffix(strings.ToLower(name), "rootfingerprint")
 		if isDigest && property.Pattern != "^sha256:[0-9a-f]{64}$" {
 			t.Errorf("%s.%s pattern = %q", path, name, property.Pattern)
 		}

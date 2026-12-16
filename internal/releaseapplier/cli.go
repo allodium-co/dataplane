@@ -31,6 +31,7 @@ type cliFlags struct {
 	interval              time.Duration
 	releaseMaxAge         time.Duration
 	allowUnenforcedSigsum bool
+	resetFloorForRoot     string
 	holder                string
 	cosignPublicKeysFile  string
 	metricsAddr           string
@@ -48,6 +49,7 @@ var flagEnvironment = []struct{ flag, variable string }{
 	{"interval", "APPLIER_INTERVAL"},
 	{"release-max-age", "APPLIER_RELEASE_MAX_AGE"},
 	{"allow-unenforced-sigsum", "APPLIER_ALLOW_UNENFORCED_SIGSUM"},
+	{"reset-floor-for-root", ResetFloorVariable},
 	{"holder", "APPLIER_POD_NAME"},
 	{"metrics-addr", "APPLIER_METRICS_ADDR"},
 }
@@ -81,6 +83,7 @@ func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (cl
 	fs.DurationVar(&f.interval, "interval", DefaultInterval, "time between reconciles")
 	fs.DurationVar(&f.releaseMaxAge, "release-max-age", DefaultReleaseMaxAge, "oldest accepted verification of a Release object")
 	fs.BoolVar(&f.allowUnenforcedSigsum, "allow-unenforced-sigsum", false, "accept a root that does not require sigsum log proofs (development and staging roots only)")
+	fs.StringVar(&f.resetFloorForRoot, "reset-floor-for-root", "", "sha256 fingerprint of a newly pinned root that may start below what was applied under other roots; has no effect once a release was applied under it")
 	fs.StringVar(&f.cosignPublicKeysFile, "cosign-public-keys-file", "", "path to PEM file of cosign public keys; when set, every release needs a cosigned ReleaseApproval")
 	fs.StringVar(&f.holder, "holder", "", "identity recorded in the PlatformState lock (default: the host name)")
 	fs.StringVar(&f.metricsAddr, "metrics-addr", defaultMetricsAddr, "HTTP listen address for /healthz and /readyz")
@@ -174,11 +177,12 @@ func buildApplier(flags cliFlags) (*Applier, error) {
 		Interval:              flags.interval,
 		ReleaseMaxAge:         flags.releaseMaxAge,
 		AllowUnenforcedSigsum: flags.allowUnenforcedSigsum,
+		ResetFloorForRoot:     flags.resetFloorForRoot,
 		CosignPublicKeys:      cosignKeys,
-	}, newK8sDependencies(inputs, namespace, flags))
+	}, newK8sDependencies(inputs, namespace, holder, flags))
 }
 
-func newK8sDependencies(inputs releaseverifier.CommonInputs, namespace string, flags cliFlags) Dependencies {
+func newK8sDependencies(inputs releaseverifier.CommonInputs, namespace, holder string, flags cliFlags) Dependencies {
 	return Dependencies{
 		Repo:      inputs.Repo,
 		Charts:    inputs.Charts,
@@ -188,6 +192,7 @@ func newK8sDependencies(inputs releaseverifier.CommonInputs, namespace string, f
 		Approvals: releaseverifier.NewK8sReleaseApprovalStore(inputs.Client, namespace),
 		AllowList: releaseverifier.NewK8sAllowListStore(inputs.Client, namespace, strings.TrimSpace(flags.allowListName)),
 		Cluster:   NewK8sCluster(inputs.Client),
+		Events:    releaseverifier.NewK8sEventRecorderFor(inputs.Client, namespace, holder, PlatformStateKind, EventSource, nil),
 	}
 }
 

@@ -1,6 +1,49 @@
 package releaseapplier
 
-import "slices"
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"log/slog"
+	"slices"
+
+	"github.com/allodium-co/dataplane/internal/releasetrust"
+)
+
+const (
+	ResetFloorVariable    = "APPLIER_RESET_FLOOR_FOR_ROOT"
+	FloorResetEventReason = "FloorReset"
+	EventSource           = "release-applier"
+)
+
+type appliedHistory struct {
+	floor   Floor
+	applied *AppliedRelease
+	carried releasetrust.MetadataVersions
+}
+
+func (s *session) history() appliedHistory {
+	status := s.state.Status
+	if floor, known := floorFor(status.Floors, s.pinned); known {
+		history := appliedHistory{floor: floor}
+		if appliedUnderRoot(status, s.pinned) {
+			history.applied = status.Applied
+		}
+		return history
+	}
+	if !s.pinnedRootIsForeign() || s.resetInEffect() {
+		return appliedHistory{}
+	}
+	return appliedHistory{
+		floor:   highestFloor(status.Floors),
+		applied: status.Applied,
+		carried: versionsOfAnotherLineage(status.FeedRecords, status.Applied),
+	}
+}
+
+func highestFloor(floors []Floor) Floor {
+	return slices.MaxFunc(floors, func(a, b Floor) int { return cmp.Compare(a.Sequence, b.Sequence) })
+}
 
 func (f Floor) knows(fingerprint string) bool {
 	return fingerprint != "" && (f.RootFingerprint == fingerprint || f.ActiveRootFingerprint == fingerprint)
@@ -64,4 +107,44 @@ func appliedUnderRoot(status PlatformStatus, pinned string) bool {
 	return root == pinned || slices.ContainsFunc(status.Floors, func(f Floor) bool {
 		return f.RootFingerprint == root && f.knows(pinned)
 	})
+}
+
+func (s *session) pinnedRootIsForeign() bool {
+	floors := s.state.Status.Floors
+	_, known := floorFor(floors, s.pinned)
+	return len(floors) > 0 && !known
+}
+
+func (s *session) resetInEffect() bool {
+	return s.cfg.ResetFloorForRoot == s.pinned && s.pinnedRootIsForeign()
+}
+
+func (s *session) unneededResetNotice() string {
+	if s.cfg.ResetFloorForRoot == "" || s.resetInEffect() {
+		return ""
+	}
+	return ResetFloorVariable + " is set but not needed and should be removed"
+}
+
+func (s *session) foreignRootHint() string {
+	if !s.pinnedRootIsForeign() || s.resetInEffect() {
+		return ""
+	}
+	return fmt.Sprintf("no release was applied under the pinned root yet. If it is a rotation of the earlier root, the feed is serving older data and the floor must stay. Only for an unrelated root with its own releases, set %s=%s", ResetFloorVariable, s.pinned)
+}
+
+func (s *session) announceReset(ctx context.Context) {
+	if s.resetAnnounced || !s.resetInEffect() {
+		return
+	}
+	s.resetAnnounced = true
+	floor := highestFloor(s.state.Status.Floors)
+	slog.Warn("release applier ignores its floor for a new pinned root", "floor_sequence", floor.Sequence, "floor_root", floor.RootFingerprint, "pinned_root", s.pinned)
+	if s.deps.Events == nil {
+		return
+	}
+	message := fmt.Sprintf("%s: the floor at sequence %d recorded for root %s does not hold for pinned root %s", ResetFloorVariable, floor.Sequence, floor.RootFingerprint, s.pinned)
+	if err := s.deps.Events.Record(ctx, "Warning", FloorResetEventReason, PlatformStateObjectName, message); err != nil {
+		slog.Warn("release applier could not record the floor reset event", "err", err)
+	}
 }

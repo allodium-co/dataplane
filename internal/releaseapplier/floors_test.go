@@ -139,13 +139,16 @@ func TestPinnedAncestorCannotPassTheActiveRootFloor(t *testing.T) {
 	h.restart()
 	h.api.drop(releasePath("1.1.0"))
 	h.api.forgetWrites()
+	h.wantBlocked(string(releasetrust.ReasonRollback))
+	h.cfg.ResetFloorForRoot = h.applier.pinned
+	h.restart()
 	if status := h.wantBlocked(string(releasetrust.ReasonRollback)); !strings.Contains(status.Message, "active root") {
 		t.Errorf("message = %q", status.Message)
 	}
 	h.wantNoPlatformWrites()
 }
 
-func TestUnrelatedRootStartsWithoutAFloor(t *testing.T) {
+func TestUnrelatedRootStartsWithoutAFloorOnlyWhenTold(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	h.publish("1.0.0", 1)
@@ -156,6 +159,15 @@ func TestUnrelatedRootStartsWithoutAFloor(t *testing.T) {
 	h.restart()
 	h.api.drop(releasePath("1.1.0"))
 	h.publish("1.0.0", 1)
+	h.api.forgetWrites()
+	setting := ResetFloorVariable + "=" + h.applier.pinned
+	if status := h.wantBlocked(string(releasetrust.ReasonRollback)); !strings.HasSuffix(status.Message, setting) {
+		t.Errorf("message = %q, want it to end with %s", status.Message, setting)
+	}
+	h.wantNoPlatformWrites()
+
+	h.cfg.ResetFloorForRoot = h.applier.pinned
+	h.restart()
 	status := h.wantApplied("1.0.0")
 	if len(status.Floors) != 2 || status.Floors[0].Sequence != 5 || status.Floors[1].Sequence != 1 {
 		t.Errorf("floors = %+v, want one for each root", status.Floors)
