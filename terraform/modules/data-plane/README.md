@@ -75,7 +75,11 @@ control-plane credential.
   (`spec.components`) or set in `updater_extra_allowed_digests` don't count.
   A pod that takes the signing key, or runs under one of those
   ServiceAccounts in the issuer namespace, may not override its containers'
-  command or use exec hooks or probes. The policy warns and writes audit
+  command or use exec hooks or probes, may set only `ISSUER_` environment
+  variables and no service links, and may mount only Secrets, ConfigMaps and
+  projected volumes, under `/etc/issuer/` or at the ServiceAccount token path.
+  A webhook that injects a sidecar or variables into these pods breaks those
+  rules; exclude the issuer namespace from it. The policy warns and writes audit
   annotations; it doesn't refuse pods yet. `spec.verified` is empty until a
   release is promoted or is verified as installed; the default `manual`
   policy promotes only the version you name in `release_version`. Until then the policy warns about
@@ -161,9 +165,10 @@ filesystem dependency on anything outside itself.
   On an older cluster Helm refuses the compute release, so the apply fails
   before anything runs, rather than running Spark without the policy.
 - If your cluster injects sidecars or init containers into pods (a service
-  mesh, for example), exclude the three namespaces or make sure what it
-  injects meets their Pod Security level: Kubernetes refuses a pod that
-  doesn't.
+  mesh, for example), exclude the issuer namespace: its pods may run nothing
+  that is injected (see `allodium-updater-pod-fence` above). Exclude the
+  storage and compute namespaces too, or make sure what it injects meets their
+  Pod Security level: Kubernetes refuses a pod that doesn't.
 - The credentials Terraform's Helm and Kubernetes providers use must be able
   to create namespaces, ValidatingAdmissionPolicies and their bindings, and
   ClusterRoles and ClusterRoleBindings, all cluster-scoped. To bind the
@@ -1587,7 +1592,8 @@ private key:
   the active key and any in-progress rotation untouched.
 - **Customer-managed (`issuer_signing_key_secret_name`):** when set, the chart
   mounts that Secret read-only and skips the init Job, rotator RBAC and
-  rotation CronJob.
+  rotation CronJob. Keep the key in a Secret of its own: the plan refuses one
+  that `idp.client_secret_ref` also names.
 
 ### Rotation procedure and timings
 

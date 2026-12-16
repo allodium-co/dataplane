@@ -37,6 +37,7 @@ object:
     namespace: tenant-a-issuer
   spec:
     serviceAccountName: allodium-issuer-key-rotator
+    enableServiceLinks: false
     containers:
       - name: valkey
         image: valkey/valkey@sha256:2222222222222222222222222222222222222222222222222222222222222222

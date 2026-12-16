@@ -38,6 +38,13 @@ object:
     labels:
       app.kubernetes.io/component: valkey
   spec:
+    enableServiceLinks: false
+    volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: issuer-valkey-data
+      - name: config
+        emptyDir: {}
     initContainers:
       - name: valkey-config
         image: valkey/valkey@sha256:2222222222222222222222222222222222222222222222222222222222222222
@@ -45,11 +52,20 @@ object:
           - sh
           - -c
           - 'true'
+        volumeMounts:
+          - name: config
+            mountPath: /run/valkey
     containers:
       - name: valkey
         image: valkey/valkey@sha256:2222222222222222222222222222222222222222222222222222222222222222
         command:
           - valkey-server
+        volumeMounts:
+          - name: data
+            mountPath: /data
+          - name: config
+            mountPath: /run/valkey
+            readOnly: true
         livenessProbe:
           exec:
             command:

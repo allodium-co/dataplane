@@ -39,6 +39,7 @@ object:
       app.kubernetes.io/component: signing-key-rotate
   spec:
     serviceAccountName: allodium-issuer-key-rotator
+    enableServiceLinks: false
     containers:
       - name: valkey
         image: valkey/valkey@sha256:2222222222222222222222222222222222222222222222222222222222222222

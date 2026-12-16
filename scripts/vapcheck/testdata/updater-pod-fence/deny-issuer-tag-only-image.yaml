@@ -39,6 +39,7 @@ object:
       app.kubernetes.io/component: issuer
   spec:
     serviceAccountName: allodium-issuer
+    enableServiceLinks: false
     volumes:
       - name: signing-keys
         secret:
