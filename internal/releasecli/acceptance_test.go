@@ -166,6 +166,8 @@ func TestCLIStagingRepoAcceptedByReleaseTrust(t *testing.T) {
 		"--sign-key", f.rootSpecs[0],
 		"--sign-key", f.rootSpecs[1],
 	)
+	mustCLI(t, deps, "sign", "snapshot", "--repo", f.repoDir, "--key", f.snapFile)
+	mustCLI(t, deps, "sign", "timestamp", "--repo", f.repoDir, "--key", f.tsFile)
 	_, err = releasetrust.Verify(context.Background(), repo, baseReq)
 	assertRefusalReason(t, err, releasetrust.ReasonRevoked)
 

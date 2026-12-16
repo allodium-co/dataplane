@@ -201,6 +201,7 @@ func TestEndToEndStagingLifecycleRotationRevocationAndHold(t *testing.T) {
 	if _, err := SignRole(SignRoleOptions{RepoDir: f.repoDir, Role: "revocations", Signer: r2, Now: f.now}); err != nil {
 		t.Fatalf("SignRole revocations R2: %v", err)
 	}
+	signOnlineRoles(t, f, f.now)
 	vrRev, err := VerifyRepo(VerifyOptions{RepoDir: f.repoDir, Now: f.now})
 	if err != nil {
 		t.Fatalf("VerifyRepo with valid revocation: %v", err)
