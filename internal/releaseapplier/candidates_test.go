@@ -58,7 +58,8 @@ func TestReleasesBehindTheAppliedOneAreNoCandidates(t *testing.T) {
 		{"lower sequence", releaseverifier.UpdatePolicyApprove, "root-1", applied, work{version: "1.2.0", sequence: 4, digest: "d4"}, true},
 		{"lower version", releaseverifier.UpdatePolicyPatchAuto, "root-1", applied, work{version: "1.0.9", sequence: 6, digest: "d6"}, true},
 		{"lower version after a root rotation", releaseverifier.UpdatePolicyAuto, "root-2", applied, work{version: "1.0.9", sequence: 6, digest: "d6"}, true},
-		{"lower version under an unrelated root", releaseverifier.UpdatePolicyAuto, "other", applied, work{version: "1.0.9", sequence: 1, digest: "d1"}, false},
+		{"lower version under an unrelated root", releaseverifier.UpdatePolicyAuto, "other", applied, work{version: "1.0.9", sequence: 1, digest: "d1"}, true},
+		{"higher version under an unrelated root", releaseverifier.UpdatePolicyAuto, "other", applied, work{version: "1.1.1", sequence: 1, digest: "d1"}, false},
 		{"applied itself under an unrelated root", releaseverifier.UpdatePolicyAuto, "other", applied, work{version: "1.1.0", sequence: 1, digest: "d5"}, true},
 		{"lower version under manual", releaseverifier.UpdatePolicyManual, "root-1", applied, work{version: "1.0.9", sequence: 4, digest: "d4"}, false},
 		{"applied itself under manual", releaseverifier.UpdatePolicyManual, "root-1", applied, work{version: "1.1.0", sequence: 5, digest: "d5"}, true},
@@ -347,4 +348,20 @@ func TestAnAttemptDoesNotRaiseTheFloor(t *testing.T) {
 	if status := h.wantFailed(ReasonJobFailed); len(status.Floors) != 1 || status.Floors[0].Sequence != 4 {
 		t.Errorf("floors = %+v, want the applied sequence 4", status.Floors)
 	}
+}
+
+func TestRevokedReleaseGivesWayToTheReplacementItsRevocationAllows(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, installing("1.1.0"))
+	digest := h.publish("1.1.0", 9)
+	h.wantApplied("1.1.0")
+	h.publish("1.1.1", 5)
+	h.api.forgetWrites()
+	if status := h.tick(); status.Phase != PhaseIdle || status.Applied.Version != "1.1.0" {
+		t.Fatalf("status = %s/%s applied %+v, want Idle on 1.1.0", status.Phase, status.Reason, status.Applied)
+	}
+	h.wantNoPlatformWrites()
+
+	h.revokeDigest(digest)
+	h.wantApplied("1.1.1")
 }

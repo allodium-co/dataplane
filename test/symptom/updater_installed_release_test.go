@@ -64,6 +64,10 @@ func (h *installedReleaseHarness) publish(entry feedEntry) {
 }
 
 func (h *installedReleaseHarness) revoke(entry feedEntry) {
+	h.revokeReplacedFrom(entry, entry.sequence+1)
+}
+
+func (h *installedReleaseHarness) revokeReplacedFrom(entry feedEntry, minReplacement int64) {
 	h.feed.mu.Lock()
 	defer h.feed.mu.Unlock()
 	h.feed.repo.writeRevocations(release.RevocationList{
@@ -74,7 +78,7 @@ func (h *installedReleaseHarness) revoke(entry feedEntry) {
 			Digest:                 h.digests[entry.version],
 			Version:                entry.version,
 			Sequence:               entry.sequence,
-			MinReplacementSequence: entry.sequence + 1,
+			MinReplacementSequence: minReplacement,
 			Reason:                 "regression",
 			RevokedAt:              versionRuleStart.Format(time.RFC3339),
 		}},
@@ -268,6 +272,20 @@ func TestRevokedReleaseThatNeverRanLeavesTheNextPatchOnOffer(t *testing.T) {
 	refused := h.release("release-1.3.1").Status
 	if refused.Phase != releaseverifier.PhaseRefused || refused.Reason != string(releasetrust.ReasonRevoked) {
 		t.Fatalf("release-1.3.1 status = %+v, want Refused/%s", refused, releasetrust.ReasonRevoked)
+	}
+}
+
+func TestReplacementForTheRevokedInstalledReleaseStaysOnOffer(t *testing.T) {
+	applied := feedEntry{"1.2.7", 12}
+	h := newInstalledReleaseHarness(t, "1.2.7", withoutSoaks(releaseverifier.UpdatePolicyAuto, "1.2.7", ""),
+		feedEntry{"1.3.0", 10}, feedEntry{"1.3.1", 11}, applied)
+	h.recordApplied(applied)
+	h.revokeReplacedFrom(applied, 11)
+	for poll := range 2 {
+		h.pollAt(versionRuleStart.Add(time.Duration(poll) * time.Hour))
+		assertEnvtestReleaseAvailable(t, h.updaterNS, "release-1.3.1")
+		assertGate(t, h.release("release-1.3.1"), true)
+		assertReleaseNotFound(t, h.updaterNS, "release-1.3.0")
 	}
 }
 

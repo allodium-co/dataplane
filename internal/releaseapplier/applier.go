@@ -240,6 +240,9 @@ func (s *session) reconcile(ctx context.Context) (outcome, error) {
 	if candidates := s.candidates(sel); len(candidates) > 0 {
 		return s.installPromoted(ctx, candidates)
 	}
+	if result, settled, err := s.installEarlierReplacement(ctx, sel); settled || err != nil {
+		return result, err
+	}
 	return s.reconcileWithoutCandidates(ctx, filter, sel)
 }
 

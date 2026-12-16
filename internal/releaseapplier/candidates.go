@@ -60,10 +60,41 @@ func (s *session) behindApplied(w work) bool {
 	if w.digest == applied.Digest {
 		return true
 	}
-	if s.cfg.Policy == releaseverifier.UpdatePolicyManual || !appliedUnderRoot(s.state.Status, s.pinned) {
+	if s.cfg.Policy == releaseverifier.UpdatePolicyManual {
 		return false
 	}
+	if !appliedUnderRoot(s.state.Status, s.pinned) {
+		return compareVersions(w.version, applied.Version) < 0
+	}
 	return !w.isNewerThan(applied.Version, applied.Sequence)
+}
+
+func (s *session) earlierReplacements(sel selection) []work {
+	status := s.state.Status
+	if s.cfg.Policy == releaseverifier.UpdatePolicyManual || !appliedUnderRoot(status, s.pinned) {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(sel.fresh), func(w work) bool {
+		return w.digest == status.Applied.Digest ||
+			w.sequence > status.Applied.Sequence ||
+			compareVersions(w.version, status.Applied.Version) < 0
+	})
+}
+
+func (s *session) installEarlierReplacement(ctx context.Context, sel selection) (outcome, bool, error) {
+	replacements := s.earlierReplacements(sel)
+	if len(replacements) == 0 {
+		return outcome{}, false, nil
+	}
+	result, err := s.tryInOrder(ctx, replacements)
+	if err != nil || result.phase != PhaseBlocked {
+		return result, true, err
+	}
+	if result.reason == string(releasetrust.ReasonRollback) {
+		return outcome{}, false, nil
+	}
+	result, err = s.applyFactsBehind(ctx, result)
+	return result, true, err
 }
 
 func (s *session) replacementsFor(unfinished work, sel selection) []work {

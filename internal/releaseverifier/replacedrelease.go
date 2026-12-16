@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 )
 
@@ -14,6 +15,7 @@ type replacement struct {
 	installed releasetrust.SemVer
 	sequence  int64
 	next      string
+	offered   []release.Digest
 }
 
 func (v *Verifier) markReplaced(ctx context.Context, res releasetrust.Result) error {
@@ -22,16 +24,23 @@ func (v *Verifier) markReplaced(ctx context.Context, res releasetrust.Result) er
 		return nil
 	}
 	r.next = newestHigherMinor(r.installed, res.Candidates)
+	for _, cand := range res.Candidates {
+		r.offered = append(r.offered, cand.Digest)
+	}
 	return v.replaceStored(ctx, r, PhaseAvailable, PhaseBlocked, PhaseReplaced)
 }
 
 func (v *Verifier) markReplacedWithoutCandidates(ctx context.Context) error {
 	installed, _ := v.install.Known()
 	r, ok := v.replacementAfter(installed.Sequence)
-	if !ok {
+	if !ok || v.knownRevoked(installed.Digest) {
 		return nil
 	}
 	return v.replaceStored(ctx, r, PhaseAvailable, PhaseBlocked)
+}
+
+func (v *Verifier) knownRevoked(digest release.Digest) bool {
+	return v.state.RevocationList != nil && v.state.RevocationList.IsRevoked(digest)
 }
 
 func (v *Verifier) replacementAfter(sequence int64) (replacement, bool) {
@@ -84,6 +93,7 @@ func (v *Verifier) isReplacedBy(item Release, r replacement, phases []Phase) boo
 	return slices.Contains(phases, item.Status.Phase) &&
 		item.Spec.Channel == string(v.cfg.Channel) &&
 		item.Status.Sequence > 0 && item.Status.Sequence < r.sequence &&
+		!slices.Contains(r.offered, release.Digest(item.Status.Digest)) &&
 		!verifiedUnderAnotherPinnedRoot(item.Status, pinnedRootFingerprint(v.cfg.PinnedRoot))
 }
 

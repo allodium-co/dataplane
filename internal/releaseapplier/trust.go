@@ -58,12 +58,14 @@ func (s *session) trustRequest(targetPath string) releasetrust.Request {
 		req.State.LastSeenSequence = floor.Sequence
 		req.State.LastSeenDigest = release.Digest(floor.Digest)
 	}
-	if !appliedUnderRoot(status, s.pinned) {
-		req.MinSequence = max(req.MinSequence, req.State.LastSeenSequence)
-	} else {
+	if status.Applied != nil {
 		req.RunningVersion = status.Applied.Version
-		req.RunningSequence = status.Applied.Sequence
 		req.RunningDigest = release.Digest(status.Applied.Digest)
+	}
+	if appliedUnderRoot(status, s.pinned) {
+		req.RunningSequence = status.Applied.Sequence
+	} else {
+		req.MinSequence = max(req.MinSequence, req.State.LastSeenSequence)
 	}
 	return req
 }
