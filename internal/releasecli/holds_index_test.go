@@ -118,6 +118,14 @@ func resignCustomSnapshotAndTimestamp(t *testing.T, f *stagingFixture, mutate fu
 	snap := metadata.Snapshot(f.now.AddDate(0, 0, DefaultSnapshotExpiryDays))
 	snap.Signed.Version = latestMetadataVersion(f.repoDir, metadata.SNAPSHOT) + 1
 	snap.Signed.Meta["targets.json"] = metaFilesForBytes(targets.Signed.Version, targetsBytes)
+	list, err := readRevocationsFile(f.repoDir)
+	if err != nil {
+		t.Fatalf("read revocations: %v", err)
+	}
+	snap.Signed.Meta[RevocationsMetaKey] = metaFilesForBytes(list.version(), list.raw)
+	if err := writeRepoFile(versionedRevocationsPath(f.repoDir, list.version()), list.raw); err != nil {
+		t.Fatalf("write versioned revocations: %v", err)
+	}
 	mutate(snap)
 
 	snapSigner, err := f.opener.OpenSigner(f.snapFile)
@@ -137,8 +145,16 @@ func resignCustomSnapshotAndTimestamp(t *testing.T, f *stagingFixture, mutate fu
 		t.Fatalf("open ts signer: %v", err)
 	}
 	defer func() { _ = tsSigner.Close() }()
-	if _, err := SignRole(SignRoleOptions{RepoDir: f.repoDir, Role: metadata.TIMESTAMP, Signer: tsSigner, Now: f.now}); err != nil {
+	_, snapBytes, err := loadLatestSnapshotWithBytes(f.repoDir)
+	if err != nil {
+		t.Fatalf("read custom snapshot: %v", err)
+	}
+	ts := buildNextTimestamp(SignRoleOptions{RepoDir: f.repoDir, Now: f.now}, snap.Signed.Version, snapBytes)
+	if err := signMetadataWith(ts, tsSigner); err != nil {
 		t.Fatalf("sign timestamp: %v", err)
+	}
+	if err := writeTimestampMetadata(filepath.Join(metadataDir(f.repoDir), "timestamp.json"), ts); err != nil {
+		t.Fatalf("write timestamp: %v", err)
 	}
 	return snap.Signed.Version
 }
@@ -546,7 +562,9 @@ func TestHoldsIndexGoTUFClientCompatibilityAndLegacyUpgrade(t *testing.T) {
 		return res
 	}
 
-	v1 := resignCustomSnapshotAndTimestamp(t, f, func(_ *metadata.Metadata[metadata.SnapshotType]) {})
+	v1 := resignCustomSnapshotAndTimestamp(t, f, func(s *metadata.Metadata[metadata.SnapshotType]) {
+		delete(s.Signed.Meta, RevocationsMetaKey)
+	})
 	if v1 != 1 {
 		t.Fatalf("expected legacy snapshot v1, got v%d", v1)
 	}

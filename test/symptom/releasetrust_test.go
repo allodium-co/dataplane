@@ -1303,6 +1303,7 @@ func (h *cliFeedHarness) revoke(digest release.Digest, version string, seq, minR
 	}); err != nil {
 		h.t.Fatalf("RevokeRelease %s: %v", version, err)
 	}
+	signSymptomOnlineRoles(h.t, h)
 }
 
 func (h *cliFeedHarness) verifyRepo() {

@@ -15,6 +15,7 @@ var (
 	ErrInvalidHold            = errors.New("invalid hold")
 	ErrInvalidHoldsIndex      = errors.New("invalid holds index")
 	ErrInvalidRevocation      = errors.New("invalid revocation envelope")
+	ErrRevocationsNotCovered  = errors.New("the snapshot does not cover the revocation list")
 	ErrStaleMetadata          = errors.New("TUF metadata is expired (stale)")
 	ErrSequenceRegression     = errors.New("release sequence must be greater than existing releases")
 	ErrBreaksOlderUpdaters    = errors.New("an older updater would reject the whole channel instead of only this release")

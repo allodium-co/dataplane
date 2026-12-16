@@ -189,7 +189,9 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
      --key "piv:serial=<T2_SERIAL>,slot=9c"
    ```
 
-8. Sign the staging online roles (`snapshot`, then `timestamp`):
+8. Sign the staging online roles (`snapshot`, then `timestamp`). The snapshot
+   lists `revocations.json`, so the list must be valid by now: not expired, and
+   signed by the root threshold (step 4).
 
    ```bash
    allodium-release sign snapshot  --repo ./staging-repo --key file:./snap.key.pem
@@ -240,7 +242,21 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
     --reason "compromised build"
   allodium-release sign revocations --repo ./staging-repo --key "piv:serial=<R1_SERIAL>,slot=9c"
   allodium-release sign revocations --repo ./staging-repo --key "piv:serial=<R2_SERIAL>,slot=9c"
+  allodium-release sign snapshot    --repo ./staging-repo --key file:./snap.key.pem
+  allodium-release sign timestamp   --repo ./staging-repo --key file:./ts.key.pem
   ```
+
+  The root signatures are not the last step. Sign a new snapshot, then a new
+  timestamp, and publish the list together with them. In production these are
+  the two online signatures, made with the production online keys. Do the same
+  after `root revoke --refresh`, which renews the list before it expires.
+
+  - `sign snapshot` refuses a list that is missing, malformed or expired, that
+    lacks the root signature threshold, or that is older than the list in the
+    latest snapshot.
+  - `sign timestamp` refuses when the latest snapshot does not list exactly the
+    current `revocations.json`. Sign a new snapshot first.
+  - `verify` refuses a repository whose snapshot does not cover its list.
 
 - **Soak hold (single root or targets key, writes `holds/<sha256>.json`):**
 
@@ -291,6 +307,7 @@ without deploying. `scripts/dev-release.sh` does the work.
     1.targets.json, ..., targets.json
     1.snapshot.json, ..., snapshot.json
     1.holds-index.json, ..., <n>.holds-index.json
+    1.revocations.json, ..., <v>.revocations.json
     timestamp.json
   targets/
     releases/<channel>/<version>.json
@@ -325,3 +342,11 @@ The in-cluster verifier enforces this:
 - A valid, active, signed hold file for a release the index does not list
   still refuses that release as `held`, and an oversized hold file refuses it
   too.
+
+`sign snapshot` copies `revocations.json` to `metadata/<v>.revocations.json`,
+byte for byte. `<v>` is the version of the list, not of the snapshot, so several
+snapshots can list the same copy. The snapshot lists it under `revocations.json`
+with that version, its length, and its SHA-256. The file at the top of the
+repository stays. It is the one the root keys sign, and the one the in-cluster
+verifier reads. Keep each copy published for as long as a published snapshot
+lists it.

@@ -704,11 +704,16 @@ func signSnapshotRole(opts SignRoleOptions) (SignRoleResult, error) {
 	if err := checkKeyAuthorized(root, metadata.SNAPSHOT, opts.Signer); err != nil {
 		return SignRoleResult{}, err
 	}
+	list, err := revocationsForNextSnapshot(opts, root.RootType)
+	if err != nil {
+		return SignRoleResult{}, err
+	}
 	snap, indexBytes, err := prepareNextSnapshot(opts, root.RootType)
 	if err != nil {
 		return SignRoleResult{}, err
 	}
-	return signAndWriteSnapshot(opts, root.RootType, snap, indexBytes)
+	snap.Signed.Meta[RevocationsMetaKey] = metaFilesForBytes(list.version(), list.raw)
+	return signAndWriteSnapshot(opts, root.RootType, snap, indexBytes, list)
 }
 
 func prepareNextSnapshot(opts SignRoleOptions, root *metadata.RootType) (*metadata.Metadata[metadata.SnapshotType], []byte, error) {
@@ -728,11 +733,14 @@ func prepareNextSnapshot(opts SignRoleOptions, root *metadata.RootType) (*metada
 	return buildNextSnapshot(opts, now, targets.Signed.Version, targetsBytes, indexBytes), indexBytes, nil
 }
 
-func signAndWriteSnapshot(opts SignRoleOptions, root *metadata.RootType, snap *metadata.Metadata[metadata.SnapshotType], indexBytes []byte) (SignRoleResult, error) {
+func signAndWriteSnapshot(opts SignRoleOptions, root *metadata.RootType, snap *metadata.Metadata[metadata.SnapshotType], indexBytes []byte, list revocationsFile) (SignRoleResult, error) {
 	if err := signMetadataWith(snap, opts.Signer); err != nil {
 		return SignRoleResult{}, err
 	}
 	if err := writeRepoFile(holdsIndexPath(opts.RepoDir, snap.Signed.Version), indexBytes); err != nil {
+		return SignRoleResult{}, err
+	}
+	if err := writeRepoFile(versionedRevocationsPath(opts.RepoDir, list.version()), list.raw); err != nil {
 		return SignRoleResult{}, err
 	}
 	path, _, err := writeVersionedMetadata(opts.RepoDir, metadata.SNAPSHOT, snap.Signed.Version, snap)
@@ -777,6 +785,9 @@ func signTimestampRole(opts SignRoleOptions) (SignRoleResult, error) {
 	}
 	snap, snapBytes, err := loadLatestSnapshotWithBytes(opts.RepoDir)
 	if err != nil {
+		return SignRoleResult{}, err
+	}
+	if err := requireLatestRevocationsCovered(opts.RepoDir, &snap.Signed); err != nil {
 		return SignRoleResult{}, err
 	}
 	ts := buildNextTimestamp(opts, snap.Signed.Version, snapBytes)
