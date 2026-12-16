@@ -65,7 +65,7 @@ func (i Install) IsPatch(version string) bool {
 }
 
 func ReleaseNeedsApproval(policy UpdatePolicy, installed Install, candidate release.Manifest) bool {
-	if slices.ContainsFunc(candidate.PendingMigrations(installed.migrations), cannotBeUndone) {
+	if slices.ContainsFunc(candidate.PendingMigrations(installed.migrations), CannotBeUndone) {
 		return true
 	}
 	switch policy {
@@ -78,6 +78,6 @@ func ReleaseNeedsApproval(policy UpdatePolicy, installed Install, candidate rele
 	}
 }
 
-func cannotBeUndone(migration release.Migration) bool {
+func CannotBeUndone(migration release.Migration) bool {
 	return migration.Class == release.MigrationIrreversible || migration.Class == release.MigrationContract
 }

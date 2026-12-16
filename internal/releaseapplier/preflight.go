@@ -22,6 +22,9 @@ type plannedRelease struct {
 	objects      []releaseverifier.RenderedObject
 	helmReleases map[string]helmRelease
 	adopting     bool
+
+	origin        string
+	withoutReturn []release.Migration
 }
 
 func (s *session) render(ctx context.Context, manifest release.Manifest) ([]releaseverifier.RenderedObject, error) {

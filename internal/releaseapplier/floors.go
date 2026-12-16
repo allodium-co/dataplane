@@ -90,6 +90,25 @@ func raiseFloor(floors []Floor, next Floor) []Floor {
 	return append(out, next)
 }
 
+func (f Floor) notBelow(floors []Floor) Floor {
+	for _, floor := range floors {
+		related := floor.knows(f.RootFingerprint) || floor.knows(f.ActiveRootFingerprint)
+		if related && floor.Sequence > f.Sequence {
+			f.Sequence, f.Digest = floor.Sequence, floor.Digest
+		}
+	}
+	return f
+}
+
+func (s *session) floorsFor(digest string) []Floor {
+	status := s.state.Status
+	returnsToApplied := status.Rollback != nil && status.Applied != nil && status.Applied.Digest == digest
+	if !returnsToApplied {
+		return status.Floors
+	}
+	return slices.DeleteFunc(slices.Clone(status.Floors), func(floor Floor) bool { return floor.Digest == status.Rollback.Digest })
+}
+
 func trackActiveRoot(floors []Floor, pinned, active string) []Floor {
 	out := slices.Clone(floors)
 	for i := range out {

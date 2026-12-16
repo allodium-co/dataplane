@@ -27,6 +27,8 @@ type Trigger string
 const (
 	TriggerRelease Trigger = "release"
 	TriggerFacts   Trigger = "facts"
+
+	TriggerRollback Trigger = "rollback"
 )
 
 type ObjectMeta struct {
@@ -56,6 +58,7 @@ type PlatformStatus struct {
 	PreviousApplied *AppliedRelease  `json:"previousApplied,omitempty"`
 	Operation       *Operation       `json:"operation,omitempty"`
 	Failure         *Failure         `json:"failure,omitempty"`
+	Rollback        *Rollback        `json:"rollback,omitempty"`
 	Inventory       []InventoryEntry `json:"inventory,omitempty"`
 	Drift           *Drift           `json:"drift,omitempty"`
 }
@@ -119,6 +122,7 @@ type Operation struct {
 	LastBlockedUID    string   `json:"lastBlockedUID,omitempty"`
 	RunningCompute    []string `json:"runningCompute,omitempty"`
 	AgentReconciledAt string   `json:"agentReconciledAt,omitempty"`
+	PointOfNoReturn   string   `json:"pointOfNoReturn,omitempty"`
 }
 
 type Failure struct {
@@ -130,6 +134,16 @@ type Failure struct {
 	Message    string `json:"message,omitempty"`
 	FailedAt   string `json:"failedAt"`
 	RetryToken string `json:"retryToken,omitempty"`
+}
+
+type Rollback struct {
+	Version         string `json:"version"`
+	Sequence        int64  `json:"sequence"`
+	Digest          string `json:"digest"`
+	RootFingerprint string `json:"rootFingerprint"`
+	Reason          string `json:"reason,omitempty"`
+	Message         string `json:"message,omitempty"`
+	StartedAt       string `json:"startedAt"`
 }
 
 type InventoryEntry struct {

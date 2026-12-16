@@ -69,6 +69,7 @@ func TestApplierNeverInstallsAnOlderReleaseOverAHalfInstalledOne(t *testing.T) {
 	t.Parallel()
 	cases := map[string]func(h *applierHarness){
 		"after a failed step": func(h *applierHarness) {
+			h.restart(withoutAutomaticRollback)
 			h.kubelet.setMigrateFate("Failed")
 			h.wantEnded(releaseapplier.PhaseFailed, releaseapplier.ReasonJobFailed)
 			h.kubelet.setMigrateFate("Complete")

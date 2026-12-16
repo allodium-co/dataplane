@@ -92,6 +92,17 @@ func (h *applierHarness) wantForgeryRefused(reason string, before map[string]str
 	return status
 }
 
+func (h *applierHarness) wantForgeryRolledBack() {
+	h.t.Helper()
+	for range 2 {
+		h.wantApplied("1.0.0")
+		h.wantWorkloadsOf("1.0.0")
+		if image := h.get(deploymentResource, h.computeNS, "web").Spec.Template.Spec.Containers[0].Image; image != appImage(appDigest) {
+			h.t.Errorf("web runs %s, want the image of 1.0.0", image)
+		}
+	}
+}
+
 func (h *applierHarness) withdrawApprovals() {
 	h.t.Helper()
 	store := releaseverifier.NewK8sReleaseApprovalStore(h.admin, h.updaterNS)
@@ -164,6 +175,10 @@ func TestAStatusNamingAnUnapprovedReleaseDoesNotInstallIt(t *testing.T) {
 			next := h.publish(forgedVersion, forgedSequence, withAnotherImage, irreversibleMigration)
 			h.forgeAllowList(appDigest, unapprovedDigest)
 			h.forgeStatus(next, tc.forge)
+			if name == "manual as a settings change in flight" {
+				h.wantForgeryRolledBack()
+				return
+			}
 			for range 2 {
 				h.wantForgeryRefused(releaseapplier.ReasonApprovalMissing, before)
 			}
@@ -253,7 +268,7 @@ func TestAnEmptiedStatusDoesNotLetAnUnapprovedMigrationIn(t *testing.T) {
 
 func TestAHeldHalfInstalledPatchGivesWayToTheNextPatchOnItsOwn(t *testing.T) {
 	t.Parallel()
-	h := newApplierHarness(t, withPolicy(releaseverifier.UpdatePolicyPatchAuto))
+	h := newApplierHarness(t, withPolicy(releaseverifier.UpdatePolicyPatchAuto), withoutAutomaticRollback)
 	h.offer("1.0.0", 1)
 	h.wantApplied("1.0.0")
 	h.kubelet.setMigrateFate("Failed")
@@ -270,12 +285,19 @@ func TestAHeldHalfInstalledPatchGivesWayToTheNextPatchOnItsOwn(t *testing.T) {
 
 func TestAStatusNamingAReleaseManualDoesNotPinDoesNotInstallIt(t *testing.T) {
 	t.Parallel()
-	forgeries := map[string]statusForgery{
-		"as applied":                     claimApplied,
-		"as a settings change in flight": claimBegun(releaseapplier.TriggerFacts),
-		"as an update in flight":         claimBegun(releaseapplier.TriggerRelease),
+	refused := func(h *applierHarness, before map[string]string) {
+		h.wantForgeryRefused(releaseapplier.ReasonApprovalMissing, before)
 	}
-	for name, forge := range forgeries {
+	rolledBack := func(h *applierHarness, _ map[string]string) { h.wantForgeryRolledBack() }
+	forgeries := map[string]struct {
+		forge statusForgery
+		want  func(h *applierHarness, before map[string]string)
+	}{
+		"as applied":                     {claimApplied, refused},
+		"as a settings change in flight": {claimBegun(releaseapplier.TriggerFacts), rolledBack},
+		"as an update in flight":         {claimBegun(releaseapplier.TriggerRelease), rolledBack},
+	}
+	for name, tc := range forgeries {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newApplierHarness(t, withPolicy(releaseverifier.UpdatePolicyManual))
@@ -284,8 +306,8 @@ func TestAStatusNamingAReleaseManualDoesNotPinDoesNotInstallIt(t *testing.T) {
 			before := h.platform()
 			next := h.publish(forgedVersion, forgedSequence, withAnotherImage)
 			h.forgeAllowList(appDigest, unapprovedDigest)
-			h.forgeStatus(next, forge)
-			h.wantForgeryRefused(releaseapplier.ReasonApprovalMissing, before)
+			h.forgeStatus(next, tc.forge)
+			tc.want(h, before)
 		})
 	}
 }

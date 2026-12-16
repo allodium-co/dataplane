@@ -103,7 +103,7 @@ type Cluster interface {
 type patchOperation struct {
 	Op    string `json:"op"`
 	Path  string `json:"path"`
-	Value any    `json:"value"`
+	Value any    `json:"value,omitempty"`
 }
 
 type K8sCluster struct {

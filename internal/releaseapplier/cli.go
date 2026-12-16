@@ -37,6 +37,7 @@ type cliFlags struct {
 	cosignPublicKeysFile  string
 	metricsAddr           string
 	once                  bool
+	automaticRollback     bool
 }
 
 var flagEnvironment = []struct{ flag, variable string }{
@@ -51,6 +52,7 @@ var flagEnvironment = []struct{ flag, variable string }{
 	{"release-max-age", "APPLIER_RELEASE_MAX_AGE"},
 	{"watch-period", "APPLIER_WATCH_PERIOD"},
 	{"allow-unenforced-sigsum", "APPLIER_ALLOW_UNENFORCED_SIGSUM"},
+	{"automatic-rollback", "APPLIER_AUTOMATIC_ROLLBACK"},
 	{"reset-floor-for-root", ResetFloorVariable},
 	{"holder", "APPLIER_POD_NAME"},
 	{"metrics-addr", "APPLIER_METRICS_ADDR"},
@@ -86,6 +88,7 @@ func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (cl
 	fs.DurationVar(&f.releaseMaxAge, "release-max-age", DefaultReleaseMaxAge, "oldest accepted verification of a Release object")
 	fs.DurationVar(&f.watchPeriod, "watch-period", DefaultWatchPeriod, "how long a release must stay healthy after its last step before it is recorded as applied")
 	fs.BoolVar(&f.allowUnenforcedSigsum, "allow-unenforced-sigsum", false, "accept a root that does not require sigsum log proofs (development and staging roots only)")
+	fs.BoolVar(&f.automaticRollback, "automatic-rollback", true, "put the release before a failed update back when the cluster proves which one that was")
 	fs.StringVar(&f.resetFloorForRoot, "reset-floor-for-root", "", "sha256 fingerprint of a newly pinned root that may start at a lower sequence than other roots reached, never at a lower version than the applied release; has no effect once a release was applied under it")
 	fs.StringVar(&f.cosignPublicKeysFile, "cosign-public-keys-file", "", "path to PEM file of cosign public keys; when set, every release needs a cosigned ReleaseApproval")
 	fs.StringVar(&f.holder, "holder", "", "identity recorded in the PlatformState lock (default: the host name)")
@@ -186,6 +189,8 @@ func buildApplier(flags cliFlags) (*Applier, error) {
 		AllowUnenforcedSigsum: flags.allowUnenforcedSigsum,
 		ResetFloorForRoot:     flags.resetFloorForRoot,
 		CosignPublicKeys:      cosignKeys,
+
+		DisableAutomaticRollback: !flags.automaticRollback,
 	}, newK8sDependencies(inputs, namespace, holder, flags))
 }
 

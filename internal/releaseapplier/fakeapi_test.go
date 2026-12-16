@@ -204,7 +204,9 @@ func (a *fakeAPI) replaceStatus(w http.ResponseWriter, path string, body map[str
 	}
 	next := maps.Clone(live)
 	status := child(body, "status")
-	delete(status, a.pruned)
+	prunedPath := strings.Split(a.pruned, ".")
+	last := len(prunedPath) - 1
+	delete(child(status, prunedPath[:last]...), prunedPath[last])
 	next["status"] = status
 	respond(w, http.StatusOK, a.store(path, next))
 }
@@ -365,6 +367,18 @@ func (a *fakeAPI) countWrites(verb, path string) int {
 		}
 	}
 	return count
+}
+
+func (a *fakeAPI) applies(path string) []map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var bodies []map[string]any
+	for _, write := range a.writes {
+		if write.verb == http.MethodPatch && write.path == path && write.body != nil {
+			bodies = append(bodies, write.body)
+		}
+	}
+	return bodies
 }
 
 func (a *fakeAPI) lastBody(verb, path string) map[string]any {

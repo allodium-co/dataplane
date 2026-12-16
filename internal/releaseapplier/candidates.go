@@ -16,6 +16,7 @@ var reasonsAboutOneRelease = []string{
 	ReasonRequirementsUnmet,
 	ReasonRequiresVersion,
 	ReasonOperationIncomplete,
+	ReasonPointOfNoReturn,
 	string(releasetrust.ReasonHeld),
 	string(releasetrust.ReasonRevoked),
 	string(releasetrust.ReasonUpdaterTooOld),
@@ -127,7 +128,7 @@ func (s *session) tryInOrder(ctx context.Context, candidates []work) (outcome, e
 }
 
 func (s *session) guardHalfInstalled(w work) error {
-	op, partial := s.partlyAppliedRelease()
+	op, partial := s.halfInstalledRelease()
 	if !partial || w.digest == op.Digest {
 		return nil
 	}
@@ -138,6 +139,19 @@ func (s *session) guardHalfInstalled(w work) error {
 		return blocked(ReasonOperationIncomplete, "release %s is half-installed, so release %s is refused: an older release is never installed over a half-installed newer one", op.Version, w.version)
 	}
 	return nil
+}
+
+func (s *session) halfInstalledRelease() (Operation, bool) {
+	rollback := s.state.Status.Rollback
+	if rollback == nil || !s.rollbackInFlight() {
+		return s.partlyAppliedRelease()
+	}
+	return Operation{
+		Version:         rollback.Version,
+		Sequence:        rollback.Sequence,
+		Digest:          rollback.Digest,
+		RootFingerprint: rollback.RootFingerprint,
+	}, true
 }
 
 func operationUnderRoot(status PlatformStatus, op Operation, pinned string) bool {

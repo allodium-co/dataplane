@@ -25,14 +25,14 @@ func readJobState(live map[string]any) (jobState, string) {
 	return jobRunning, ""
 }
 
-func (s *session) jobProgress(ctx context.Context, job releaseverifier.RenderedObject) (waitProgress, error) {
+func (s *session) jobProgress(ctx context.Context, plan plannedRelease, job releaseverifier.RenderedObject) (waitProgress, error) {
 	key := renderedKey(job)
 	live, found, err := s.getLive(ctx, key)
 	if err != nil {
 		return waitProgress{}, err
 	}
 	if !found {
-		return s.createJob(ctx, key, job)
+		return s.createJob(ctx, key, plan, job)
 	}
 	if !isUpdaterOwned(live) {
 		return waitProgress{}, notAdopted([]string{key.String()})
@@ -73,9 +73,12 @@ func (s *session) startJobOver(ctx context.Context, key objectKey, live map[stri
 	return s.retirePredecessor(ctx, key, live, jobFailed)
 }
 
-func (s *session) createJob(ctx context.Context, key objectKey, job releaseverifier.RenderedObject) (waitProgress, error) {
+func (s *session) createJob(ctx context.Context, key objectKey, plan plannedRelease, job releaseverifier.RenderedObject) (waitProgress, error) {
 	payload, err := writePayload(job.Object)
 	if err != nil {
+		return waitProgress{}, err
+	}
+	if err := s.passPointOfNoReturn(ctx, plan, job, child(payload, "metadata")); err != nil {
 		return waitProgress{}, err
 	}
 	setMetadataEntry(child(payload, "metadata"), "annotations", OperationAnnotation, s.state.Status.Operation.ID)

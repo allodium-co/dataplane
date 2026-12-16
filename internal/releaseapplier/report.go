@@ -11,6 +11,10 @@ const (
 	ReleaseFailedEventReason  = "ReleaseFailed"
 	ReleaseBlockedEventReason = "ReleaseBlocked"
 
+	ReleaseRolledBackEventReason = "ReleaseRolledBack"
+	RollbackFailedEventReason    = "RollbackFailed"
+	RollbackHaltedEventReason    = "RollbackHalted"
+
 	normalEvent  = "Normal"
 	warningEvent = "Warning"
 )
@@ -42,17 +46,29 @@ func (a *Applier) reportedBefore(persisted PlatformStatus) reportedOutcome {
 	return outcomeIn(persisted)
 }
 
-func (a *Applier) reportSettled(ctx context.Context, before reportedOutcome, status PlatformStatus) {
+func (a *Applier) reportSettled(ctx context.Context, before reportedOutcome, kind outcomeKind, status PlatformStatus) {
 	current := outcomeIn(status)
 	a.lastReported = &current
 	if current == before {
 		return
 	}
+	switch kind {
+	case kindRolledBack:
+	case kindRollbackHalted:
+		a.report(ctx, outcomeRollbackHalted, current.reason, warningEvent, RollbackHaltedEventReason, status.Message)
+	case kindRollbackFailed:
+		a.report(ctx, outcomeRollbackFailed, current.reason, warningEvent, RollbackFailedEventReason, status.Message)
+	default:
+		a.reportByPhase(ctx, current, status.Message)
+	}
+}
+
+func (a *Applier) reportByPhase(ctx context.Context, current reportedOutcome, message string) {
 	switch current.phase {
 	case PhaseFailed:
-		a.report(ctx, outcomeFailed, current.reason, warningEvent, ReleaseFailedEventReason, describeOutcome(current, "failed", status.Message))
+		a.report(ctx, outcomeFailed, current.reason, warningEvent, ReleaseFailedEventReason, describeOutcome(current, "failed", message))
 	case PhaseBlocked:
-		a.report(ctx, outcomeBlocked, current.reason, warningEvent, ReleaseBlockedEventReason, describeOutcome(current, "is blocked", status.Message))
+		a.report(ctx, outcomeBlocked, current.reason, warningEvent, ReleaseBlockedEventReason, describeOutcome(current, "is blocked", message))
 	}
 }
 
@@ -64,7 +80,11 @@ func describeOutcome(current reportedOutcome, verb, message string) string {
 	return fmt.Sprintf("%s %s (%s): %s", subject, verb, current.reason, message)
 }
 
-func (a *Applier) reportApplied(ctx context.Context, op Operation) {
+func (a *Applier) reportApplied(ctx context.Context, op Operation, rollback *Rollback) {
+	if op.Trigger == TriggerRollback {
+		a.report(ctx, outcomeRolledBack, "", warningEvent, ReleaseRolledBackEventReason, truncateMessage(rollback.describe(op.Version)))
+		return
+	}
 	a.report(ctx, outcomeApplied, "", normalEvent, ReleaseAppliedEventReason, fmt.Sprintf("release %s is applied (%s)", op.Version, op.Trigger))
 }
 

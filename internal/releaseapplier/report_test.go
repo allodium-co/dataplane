@@ -11,7 +11,7 @@ import (
 
 func (h *harness) wantEvents(want map[string]int) {
 	h.t.Helper()
-	for _, reason := range []string{ReleaseAppliedEventReason, ReleaseFailedEventReason, ReleaseBlockedEventReason} {
+	for _, reason := range []string{ReleaseAppliedEventReason, ReleaseFailedEventReason, ReleaseBlockedEventReason, ReleaseRolledBackEventReason, RollbackFailedEventReason, RollbackHaltedEventReason} {
 		if posted := h.api.postedEvents(reason); len(posted) != want[reason] {
 			h.t.Errorf("%d %s events, want %d: %v", len(posted), reason, want[reason], posted)
 		}
@@ -42,6 +42,7 @@ func (h *harness) wantMetrics(lines ...string) {
 func TestEachOutcomeIsReportedOnce(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
+	h.turnOffAutomaticRollback()
 	h.publishStuckWeb(unschedulablePod("Insufficient cpu"))
 	for range 3 {
 		h.wantBlocked(ReasonUnschedulable)

@@ -238,6 +238,7 @@ func TestABegunReleaseIsNeverFollowedByAnotherInTheSameTick(t *testing.T) {
 func TestAFailedReleaseIsNotReplacedByAnOlderOne(t *testing.T) {
 	t.Parallel()
 	h := newHarnessAt104(t)
+	h.turnOffAutomaticRollback()
 	h.publish("1.0.5", 5)
 	h.publish("1.1.0", 6)
 	h.api.jobState = "Failed"
@@ -272,6 +273,7 @@ func TestARefusedResumeTriesOnlyNewerReleases(t *testing.T) {
 func TestAPinnedOlderReleaseIsRefusedOverAHalfInstalledOne(t *testing.T) {
 	t.Parallel()
 	h := newHarnessAt104(t)
+	h.turnOffAutomaticRollback()
 	h.publish("1.0.5", 5)
 	h.publish("1.1.0", 6)
 	h.api.jobState = "Failed"

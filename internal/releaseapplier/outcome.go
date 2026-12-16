@@ -38,9 +38,24 @@ const (
 	ReasonJobFailed     = "job_failed"
 	ReasonRolloutFailed = "rollout_failed"
 	ReasonUnhealthy     = "unhealthy"
+
+	ReasonPointOfNoReturn = "point_of_no_return"
+	ReasonOriginNotShown  = "origin_not_shown"
+	ReasonRolledBack      = "rolled_back"
+	ReasonRollbackFailed  = "rollback_failed"
+)
+
+type outcomeKind int
+
+const (
+	kindByPhase outcomeKind = iota
+	kindRolledBack
+	kindRollbackHalted
+	kindRollbackFailed
 )
 
 type outcome struct {
+	kind    outcomeKind
 	phase   Phase
 	reason  string
 	message string

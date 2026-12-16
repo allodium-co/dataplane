@@ -57,8 +57,8 @@ func loadStatusSchema(t *testing.T) *schemaNode {
 	if err := yaml.Unmarshal(chart, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if revision := doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"]; revision != "4" {
-		t.Errorf("schema-revision = %q, want 4", revision)
+	if revision := doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"]; revision != "5" {
+		t.Errorf("schema-revision = %q, want 5", revision)
 	}
 	version := doc.Spec.Versions[0]
 	if doc.Spec.Group+"/"+version.Name != releaseverifier.APIVersion || doc.Spec.Scope != "Namespaced" ||
@@ -139,6 +139,9 @@ func TestCRDMatchesTheGoTypes(t *testing.T) {
 	}
 	if got := status.Properties["phase"].Enum; !slices.Equal(got, []string{string(PhaseIdle), string(PhaseApplying), string(PhaseBlocked), string(PhaseFailed)}) {
 		t.Errorf("phases = %v", got)
+	}
+	if got := status.Properties["operation"].Properties["trigger"].Enum; !slices.Equal(got, []string{string(TriggerRelease), string(TriggerFacts), string(TriggerRollback)}) {
+		t.Errorf("triggers = %v", got)
 	}
 	for _, record := range []string{"applied", "previousApplied", "operation"} {
 		for _, channel := range []release.Channel{release.ChannelStable, release.ChannelBeta, release.ChannelDev} {

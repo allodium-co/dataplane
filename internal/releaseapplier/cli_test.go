@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -88,6 +89,43 @@ func TestCLIOnce(t *testing.T) {
 	h.api.fail(http.MethodGet, statePath, http.StatusInternalServerError)
 	if code, out, errOut = runCLI(t.Context(), env, "--once"); code != 1 || out != "" || !strings.Contains(errOut, "injected failure") {
 		t.Errorf("a failing run: code = %d, stdout = %q, stderr = %q", code, out, errOut)
+	}
+}
+
+func TestAutomaticRollbackIsOnUnlessTurnedOff(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		variable string
+		args     []string
+		want     bool
+	}{
+		"by default":          {want: true},
+		"by the environment":  {variable: "false"},
+		"by the flag":         {args: []string{"--automatic-rollback=false"}},
+		"the flag goes first": {variable: "false", args: []string{"--automatic-rollback"}, want: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			flags, err := parseFlags(tc.args, func(variable string) string {
+				if variable == "APPLIER_AUTOMATIC_ROLLBACK" {
+					return tc.variable
+				}
+				return ""
+			}, io.Discard)
+			if err != nil || flags.automaticRollback != tc.want {
+				t.Errorf("automatic rollback = %t, %v, want %t", flags.automaticRollback, err, tc.want)
+			}
+		})
+	}
+	_, env := newCLIHarness(t)
+	env["APPLIER_AUTOMATIC_ROLLBACK"] = "false"
+	flags, err := parseFlags([]string{"--feed-dir", env["FEED_DIR"]}, func(name string) string { return env[name] }, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applier, err := buildApplier(flags); err != nil || !applier.cfg.DisableAutomaticRollback {
+		t.Errorf("buildApplier = %v, want automatic rollback turned off", err)
 	}
 }
 

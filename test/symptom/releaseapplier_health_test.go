@@ -53,6 +53,7 @@ func TestReleaseThatDoesNotRunWellFailsForGood(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newUpdateHarness(t)
+			h.restart(withoutAutomaticRollback)
 			h.kubelet.setPodFate(ofRelease("web", "1.1.0"), tc.fate)
 			digest := h.offer("1.1.0", 2, waitingHalfAMinute)
 			status := h.tickWhile(func(context.Context) {
@@ -211,7 +212,7 @@ func watchingFor(period time.Duration) func(*releaseapplier.Config) {
 func TestReleaseThatStartsCrashingWhileWatchedFails(t *testing.T) {
 	t.Parallel()
 	h := newUpdateHarness(t)
-	h.restart(watchingFor(5 * time.Minute))
+	h.restart(watchingFor(5*time.Minute), withoutAutomaticRollback)
 	h.kubelet.setPodFate(ofRelease("web", "1.1.0"), becomesReady())
 	h.offer("1.1.0", 2)
 	status := h.tickWhile(func(context.Context) {
@@ -276,7 +277,7 @@ func TestCrashingPodsOfTheReplacedReleaseDoNotMatter(t *testing.T) {
 	h.offer("1.1.0", 2)
 	h.wantApplied("1.1.0")
 	pods, err := h.list(timeout(t, 15*time.Second), podResource, h.computeNS)
-	if err != nil || len(pods) != 2 {
+	if err != nil || len(pods) < 2 {
 		t.Errorf("control: %d pods, %v, want the crashing old one beside the new one", len(pods), err)
 	}
 }

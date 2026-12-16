@@ -14,6 +14,7 @@ import (
 
 var (
 	ErrStateConflict    = errors.New("platform state was changed by another writer")
+	ErrStateInvalid     = errors.New("platform state was refused as invalid")
 	ErrStateUndecodable = errors.New("platform state cannot be decoded")
 )
 
@@ -102,6 +103,9 @@ func (s *K8sStateStore) ReportPhase(ctx context.Context, phase Phase, reason, me
 func decodeState(action string, body []byte, status int) (PlatformState, error) {
 	if status == http.StatusConflict {
 		return PlatformState{}, fmt.Errorf("%s platform state: %w", action, ErrStateConflict)
+	}
+	if status == http.StatusUnprocessableEntity {
+		return PlatformState{}, fmt.Errorf("%s platform state: %w: %s", action, ErrStateInvalid, apiMessage(body))
 	}
 	if status < http.StatusOK || status >= http.StatusMultipleChoices {
 		return PlatformState{}, fmt.Errorf("%s platform state: HTTP %d: %s", action, status, apiMessage(body))
