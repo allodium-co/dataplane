@@ -43,10 +43,6 @@ func (op *Operation) isAt(index int, name string) bool {
 	return op.StepIndex == index && op.StepName == name && op.StepStartedAt != ""
 }
 
-func (op *Operation) stepKey() string {
-	return op.ID + "/" + op.StepName
-}
-
 func (s *session) enterStep(ctx context.Context, index int, name string) error {
 	op := s.state.Status.Operation
 	if !op.isAt(index, name) {
@@ -54,6 +50,7 @@ func (s *session) enterStep(ctx context.Context, index int, name string) error {
 		op.StepName = name
 		op.StepStartedAt = formatTime(s.cfg.Now())
 		op.BlockedReason = ""
+		op.LastBlockedUID = ""
 	}
 	return s.persist(ctx)
 }
@@ -112,6 +109,7 @@ func (s *session) trackBlock(ctx context.Context, progress waitProgress, restart
 	op := s.state.Status.Operation
 	if reason := progress.health.blocked; reason != "" {
 		op.BlockedReason = reason
+		op.LastBlockedUID = progress.health.blockedUID
 		if err := restartClock(ctx); err != nil {
 			return err
 		}
@@ -121,7 +119,6 @@ func (s *session) trackBlock(ctx context.Context, progress waitProgress, restart
 		return nil
 	}
 	op.BlockedReason = ""
-	s.unblockedStep = op.stepKey()
 	return restartClock(ctx)
 }
 
@@ -137,7 +134,7 @@ func (s *session) stepFailure(step release.Step, progress waitProgress) error {
 
 func (s *session) gaveUpDuringThisStep(progress waitProgress) bool {
 	op := s.state.Status.Operation
-	theDeadlineIncludesBlockedTime := op.BlockedReason != "" || s.unblockedStep == op.stepKey()
+	theDeadlineIncludesBlockedTime := op.LastBlockedUID != ""
 	if progress.stalled == "" || theDeadlineIncludesBlockedTime {
 		return false
 	}

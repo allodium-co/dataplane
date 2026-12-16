@@ -120,6 +120,36 @@ func TestContainerThatRecoveredBeforeTheWatchIsHealthy(t *testing.T) {
 	h.wantApplied("1.0.0")
 }
 
+func terminated(exitCode int, started, finished string) map[string]any {
+	return map[string]any{"terminated": map[string]any{"exitCode": exitCode, "startedAt": started, "finishedAt": finished}}
+}
+
+func TestContainerThatIsDownButDoesNotCrashLoopIsHealthy(t *testing.T) {
+	t.Parallel()
+	for name, pod := range map[string]func(h *harness) map[string]any{
+		"an init container that finished after three failures": func(h *harness) map[string]any {
+			pod, at := startedPod(), h.rfc3339(-5*time.Minute)
+			child(pod, "status")["initContainerStatuses"] = []any{map[string]any{
+				"name": "wait", "restartCount": 3, "state": terminated(0, at, at), "lastState": terminated(1, at, at),
+			}}
+			return pod
+		},
+		"one restart after weeks": func(h *harness) map[string]any {
+			pod := crashingPod(3, h.rfc3339(-500*time.Hour))
+			child(pod, "status")["containerStatuses"].([]any)[0].(map[string]any)["state"] = terminated(1, h.rfc3339(-499*time.Hour), h.rfc3339(0))
+			return pod
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, watchingFor(time.Minute))
+			h.publish("1.0.0", 1)
+			h.advanceEachPoll(20*time.Second, func(time.Duration) { h.webRuns(pod(h)) })
+			h.wantApplied("1.0.0")
+		})
+	}
+}
+
 func TestPlatformThatStaysUnhealthyFailsTheRelease(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, watchingFor(5*time.Minute))

@@ -1,6 +1,7 @@
 package podhealth
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"time"
@@ -37,8 +38,9 @@ type ContainerStatus struct {
 	Name         string `json:"name"`
 	RestartCount int    `json:"restartCount"`
 	State        struct {
-		Waiting *Waiting `json:"waiting"`
-		Running *Running `json:"running"`
+		Waiting    *Waiting    `json:"waiting"`
+		Running    *Running    `json:"running"`
+		Terminated *Terminated `json:"terminated"`
 	} `json:"state"`
 	LastState struct {
 		Terminated *Terminated `json:"terminated"`
@@ -66,16 +68,22 @@ func (p Pod) Containers() []ContainerStatus {
 
 func (c ContainerStatus) CrashLooping(now time.Time) bool {
 	return c.RestartCount >= CrashLoopRestarts &&
-		c.LastState.Terminated.shortRun() &&
+		!c.State.Terminated.succeeded() &&
+		c.latestEndedRun().shortRun() &&
 		!c.State.Running.longRunning(now)
+}
+
+func (c ContainerStatus) latestEndedRun() *Terminated {
+	return cmp.Or(c.State.Terminated, c.LastState.Terminated)
 }
 
 func (c ContainerStatus) CrashSummary() string {
 	summary := fmt.Sprintf("restarted %d times", c.RestartCount)
-	if c.LastState.Terminated == nil {
+	ended := c.latestEndedRun()
+	if ended == nil {
 		return summary
 	}
-	return summary + c.LastState.Terminated.lastExit()
+	return summary + ended.lastExit()
 }
 
 func (t *Terminated) lastExit() string {
@@ -83,6 +91,10 @@ func (t *Terminated) lastExit() string {
 		return fmt.Sprintf(", last exit code %d", t.ExitCode)
 	}
 	return fmt.Sprintf(", last exit %s (exit code %d)", t.Reason, t.ExitCode)
+}
+
+func (t *Terminated) succeeded() bool {
+	return t != nil && t.ExitCode == 0
 }
 
 func (t *Terminated) shortRun() bool {

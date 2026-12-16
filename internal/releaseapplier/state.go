@@ -116,6 +116,7 @@ type Operation struct {
 	StepName          string   `json:"stepName,omitempty"`
 	StepStartedAt     string   `json:"stepStartedAt,omitempty"`
 	BlockedReason     string   `json:"blockedReason,omitempty"`
+	LastBlockedUID    string   `json:"lastBlockedUID,omitempty"`
 	RunningCompute    []string `json:"runningCompute,omitempty"`
 	AgentReconciledAt string   `json:"agentReconciledAt,omitempty"`
 }

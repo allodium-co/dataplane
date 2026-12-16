@@ -281,7 +281,7 @@ func fullPlatformStatus() releaseapplier.PlatformStatus {
 		Operation: &releaseapplier.Operation{
 			ID: "op", Trigger: releaseapplier.TriggerRelease, Version: "1.0.2", Sequence: 3, Digest: digest, Channel: "stable",
 			RootFingerprint: digest, ConfigHash: digest, StartedAt: at, StepIndex: 2, StepName: "migrate-app", StepStartedAt: at,
-			BlockedReason: releaseapplier.ReasonUnschedulable, RunningCompute: []string{"wh-1"}, AgentReconciledAt: at,
+			BlockedReason: releaseapplier.ReasonUnschedulable, LastBlockedUID: "uid-1", RunningCompute: []string{"wh-1"}, AgentReconciledAt: at,
 		},
 		Failure:   &releaseapplier.Failure{Version: "1.0.2", Digest: digest, ConfigHash: digest, Step: "migrate-app", Reason: "job_failed", Message: "message", FailedAt: at, RetryToken: "1"},
 		Inventory: []releaseapplier.InventoryEntry{{Component: "app", APIVersion: "v1", Kind: "ConfigMap", Namespace: "ns", Name: "settings"}},

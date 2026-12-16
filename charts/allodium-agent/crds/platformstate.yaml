@@ -322,6 +322,9 @@ spec:
                     blockedReason:
                       type: string
                       description: Why the cluster did not let the current step run when it was last seen blocked. Empty once a pod of the step was seen that is not blocked.
+                    lastBlockedUID:
+                      type: string
+                      description: UID of the workload that the cluster last did not let run in the current step. Its own deadline includes time it was blocked, so passing that deadline does not fail the release.
                     runningCompute:
                       type: array
                       description: IDs of the warehouses and Spark clusters that ran before the operation. One of these in error after the last step fails the release.

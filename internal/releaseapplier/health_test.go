@@ -232,16 +232,16 @@ func TestProgressDeadlineCountsOnlyForThisStep(t *testing.T) {
 		stalled, at, blocked string
 		want                 bool
 	}{
-		"in this step":          {"stuck", formatTime(started), "", true},
-		"no time recorded":      {"stuck", "", "", true},
-		"before this step":      {"stuck", formatTime(started.Add(-time.Second)), "", false},
-		"while last seen block": {"stuck", formatTime(started), ReasonUnschedulable, false},
-		"not stuck":             {"", "", "", false},
+		"in this step":         {"stuck", formatTime(started), "", true},
+		"no time recorded":     {"stuck", "", "", true},
+		"before this step":     {"stuck", formatTime(started.Add(-time.Second)), "", false},
+		"blocked in this step": {"stuck", formatTime(started), "uid-1", false},
+		"not stuck":            {"", "", "", false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			s := &session{Applier: &Applier{}, state: PlatformState{Status: PlatformStatus{Operation: &Operation{StepStartedAt: formatTime(started), BlockedReason: tc.blocked}}}}
+			s := &session{Applier: &Applier{}, state: PlatformState{Status: PlatformStatus{Operation: &Operation{StepStartedAt: formatTime(started), LastBlockedUID: tc.blocked}}}}
 			if got := s.gaveUpDuringThisStep(waitProgress{stalled: tc.stalled, stalledAt: tc.at}); got != tc.want {
 				t.Errorf("gaveUpDuringThisStep = %t, want %t", got, tc.want)
 			}
@@ -463,37 +463,87 @@ func (h *harness) startMigrate(whenCreated func()) {
 	})
 }
 
+func (h *harness) atPoll(number int, polled string, act func()) {
+	polls := 0
+	h.api.onRequest(func(verb, path string) {
+		if verb == http.MethodGet && path == polled {
+			if polls++; polls == number {
+				act()
+			}
+		}
+	})
+}
+
+func TestDeadlineThatIncludesBlockedTimeDoesNotFailTheRelease(t *testing.T) {
+	t.Parallel()
+	blockedThenStarting := func(t *testing.T) *harness {
+		t.Helper()
+		h := newHarness(t)
+		h.publish("1.0.0", 1)
+		h.api.jobState = ""
+		h.startMigrate(func() { h.runOwned(migratePath, "migrate-x", unschedulablePod("Insufficient cpu")) })
+		h.wantBlocked(ReasonUnschedulable)
+		h.runOwned(migratePath, "migrate-x", waitingPod("ContainerCreating", ""))
+		return h
+	}
+	runOutOfTime := func(h *harness) { h.api.edit(migratePath, func(job map[string]any) { job["status"] = outOfTime(h) }) }
+	t.Run("a Job starts over", func(t *testing.T) {
+		t.Parallel()
+		h := blockedThenStarting(t)
+		h.atPoll(4, migratePath, func() {
+			runOutOfTime(h)
+			h.api.jobState = "Complete"
+		})
+		h.wantApplied("1.0.0")
+		h.wantWritten("DELETE "+migratePath, true)
+	})
+	t.Run("a Job starts over once", func(t *testing.T) {
+		t.Parallel()
+		h := blockedThenStarting(t)
+		blocked := h.uid(migratePath)
+		h.api.onRequest(func(verb, path string) {
+			job, exists := h.api.object(migratePath)
+			if !exists || verb != http.MethodGet || path != migratePath || h.status().Operation.BlockedReason != "" {
+				return
+			}
+			if text(job, "metadata", "uid") != blocked {
+				h.api.onRequest(nil)
+			}
+			runOutOfTime(h)
+		})
+		h.wantFailed(ReasonJobFailed)
+		if h.uid(migratePath) == blocked {
+			t.Error("the Job was not started over")
+		}
+	})
+	t.Run("a Deployment goes on after the applier restarted", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		h.publishStuckWeb(unschedulablePod("Insufficient cpu"))
+		h.wantBlocked(ReasonUnschedulable)
+		h.runOwned(replicaSetsPath+"/web-1", "web-1-a", startedPod())
+		h.atPoll(4, webPath, func() { h.api.fail(http.MethodGet, webPath, http.StatusServiceUnavailable) })
+		_ = h.tickError()
+		if op := h.status().Operation; op.BlockedReason != "" {
+			t.Fatalf("operation = %+v, want it seen unblocked before the restart", op)
+		}
+		h.api.heal()
+		h.restart()
+		h.clock.advance(5 * time.Second)
+		h.setWebStatus("1", h.deadlineExceeded(h.rfc3339(0)))
+		h.atPoll(4, webPath, func() { h.setWebStatus("1", rolledOut(1, 2)) })
+		h.wantApplied("1.0.0")
+	})
+}
+
 func TestJobThatRanOutOfTimeFails(t *testing.T) {
 	t.Parallel()
-	cases := map[string]func(h *harness){
-		"it was never blocked": func(h *harness) {
-			h.startMigrate(func() { h.api.edit(migratePath, func(job map[string]any) { job["status"] = outOfTime(h) }) })
-		},
-		"it ran after it was blocked": func(h *harness) {
-			h.startMigrate(func() { h.runOwned(migratePath, "migrate-x", waitingPod("ErrImagePull", "")) })
-			h.wantBlocked(ReasonImagePullFailed)
-			h.runOwned(migratePath, "migrate-x", startedPod())
-			polls := 0
-			h.api.onRequest(func(_, path string) {
-				if path == migratePath {
-					if polls++; polls == 4 {
-						h.api.edit(migratePath, func(job map[string]any) { job["status"] = outOfTime(h) })
-					}
-				}
-			})
-		},
-	}
-	for name, arrange := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			h := newHarness(t)
-			h.publish("1.0.0", 1)
-			h.api.jobState = ""
-			arrange(h)
-			h.wantFailed(ReasonJobFailed)
-			h.wantWritten("DELETE "+migratePath, false)
-		})
-	}
+	h := newHarness(t)
+	h.publish("1.0.0", 1)
+	h.api.jobState = ""
+	h.startMigrate(func() { h.api.edit(migratePath, func(job map[string]any) { job["status"] = outOfTime(h) }) })
+	h.wantFailed(ReasonJobFailed)
+	h.wantWritten("DELETE "+migratePath, false)
 }
 
 func TestJobWhosePodsAreRefusedIsBlocked(t *testing.T) {

@@ -25,6 +25,11 @@ func runningFor(status ContainerStatus, d time.Duration) ContainerStatus {
 	return status
 }
 
+func ended(status ContainerStatus, run *Terminated) ContainerStatus {
+	status.State.Terminated = run
+	return status
+}
+
 func waitingFor(reason string) ContainerStatus {
 	status := ContainerStatus{Name: "main"}
 	status.State.Waiting = &Waiting{Reason: reason}
@@ -49,6 +54,9 @@ func TestCrashLooping(t *testing.T) {
 		"a short run now":                                         {runningFor(container("main", 3, lastRun(time.Second)), time.Minute), true},
 		"a run as long as the kubelet's back-off reset":           {runningFor(container("main", 3, lastRun(time.Second)), CrashLoopWindow), false},
 		"restarts over weeks, each after a long run":              {container("main", 9, lastRun(CrashLoopWindow)), false},
+		"an init container that finished after short runs":        {ended(container("wait", 3, lastRun(time.Second)), &Terminated{Reason: "Completed"}), false},
+		"a long run that ended after short runs":                  {ended(container("main", 3, lastRun(time.Second)), lastRun(CrashLoopWindow)), false},
+		"a short run that just ended after a long one":            {ended(container("main", 3, lastRun(CrashLoopWindow)), lastRun(time.Second)), true},
 		"restarts with no recorded end":                           {container("main", 9, nil), false},
 		"a run that never started has the epoch as its start":     {container("main", 3, &Terminated{StartedAt: time.Unix(0, 0), FinishedAt: testNow}), true},
 		"a run that never started may have no start recorded":     {container("main", 3, &Terminated{FinishedAt: testNow}), true},
@@ -88,6 +96,7 @@ func TestCrashSummary(t *testing.T) {
 	for want, status := range map[string]ContainerStatus{
 		"restarted 3 times, last exit Error (exit code 1)": container("main", 3, lastRun(time.Second)),
 		"restarted 4 times, last exit code 2":              container("main", 4, &Terminated{ExitCode: 2}),
+		"restarted 5 times, last exit code 9":              ended(container("main", 5, lastRun(time.Second)), &Terminated{ExitCode: 9}),
 		"restarted 1 times":                                container("main", 1, nil),
 	} {
 		if got := status.CrashSummary(); got != want {

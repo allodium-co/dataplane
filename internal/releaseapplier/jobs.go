@@ -46,8 +46,8 @@ func (s *session) jobProgress(ctx context.Context, job releaseverifier.RenderedO
 		return waitProgress{done: true}, nil
 	case state == jobRunning:
 		return s.runningJobProgress(ctx, key, live, key.String()+" is still running")
-	case s.ranOutOfTimeWhileBlocked(live):
-		return s.retirePredecessor(ctx, key, live, state)
+	case s.deadlineIncludesBlockedTime(live):
+		return s.startJobOver(ctx, key, live)
 	default:
 		return waitProgress{}, stepFailed(ReasonJobFailed, "%s: %s", key, message)
 	}
@@ -58,8 +58,19 @@ func (s *session) runningJobProgress(ctx context.Context, key objectKey, live ma
 	return waitProgress{waiting: waiting, health: health}, err
 }
 
-func (s *session) ranOutOfTimeWhileBlocked(job map[string]any) bool {
-	return conditionThatHolds(job, "Failed", "DeadlineExceeded") != nil && s.state.Status.Operation.BlockedReason != ""
+func (s *session) deadlineIncludesBlockedTime(job map[string]any) bool {
+	op := s.state.Status.Operation
+	wasBlocked := op.BlockedReason != "" || (op.LastBlockedUID != "" && op.LastBlockedUID == text(job, "metadata", "uid"))
+	return wasBlocked && conditionThatHolds(job, "Failed", "DeadlineExceeded") != nil
+}
+
+func (s *session) startJobOver(ctx context.Context, key objectKey, live map[string]any) (waitProgress, error) {
+	if !isBeingDeleted(live) {
+		if err := s.restartStepClock(ctx); err != nil {
+			return waitProgress{}, err
+		}
+	}
+	return s.retirePredecessor(ctx, key, live, jobFailed)
 }
 
 func (s *session) createJob(ctx context.Context, key objectKey, job releaseverifier.RenderedObject) (waitProgress, error) {

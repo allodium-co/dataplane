@@ -385,7 +385,8 @@ try this release again, and it does not put the old release back.
 
 **Blocked** can mean that your cluster does not let the release run. Nothing is
 recorded as failed. The applier tries again by itself on every reconcile, and
-time spent blocked does not count toward the time a step may take.
+time spent blocked does not count toward the time a step may take. A Job that
+passes its own deadline because it was blocked is created again.
 
 | Reason | Meaning | What to do |
 |---|---|---|

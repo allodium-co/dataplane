@@ -28,6 +28,7 @@ var imagePullReasons = []string{
 type diagnosis struct {
 	crashLooping bool
 	blocked      string
+	blockedUID   string
 	detail       string
 	podsSeen     bool
 }
@@ -96,7 +97,11 @@ func (v *clusterView) diagnose(ctx context.Context, key objectKey, live map[stri
 	if err != nil {
 		return diagnosis{}, err
 	}
-	return classify(pods, refusal, v.now)
+	result, err := classify(pods, refusal, v.now)
+	if result.blocked != "" {
+		result.blockedUID = text(live, "metadata", "uid")
+	}
+	return result, err
 }
 
 func (v *clusterView) currentPods(ctx context.Context, key objectKey, live map[string]any) ([]map[string]any, error) {

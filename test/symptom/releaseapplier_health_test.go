@@ -178,6 +178,32 @@ func TestJobTheClusterDoesNotLetRunWaitsAndCompletesByItself(t *testing.T) {
 	})
 }
 
+func TestJobThatLostItsTimeToABlockStartsOver(t *testing.T) {
+	t.Parallel()
+	h := newUpdateHarness(t)
+	h.kubelet.setPodFate("migrate", cannotBeScheduled())
+	h.offer("1.1.0", 2)
+	h.wantRefused(releaseapplier.ReasonUnschedulable)
+	outOfTime := h.get(jobResource, h.computeNS, "migrate").Metadata.UID
+	h.kubelet.setPodFate("migrate", neverReady())
+	if err := h.kubelet.sync(timeout(t, 15*time.Second), h.computeNS); err != nil {
+		t.Fatal(err)
+	}
+	status := h.tickWhile(func(context.Context) {
+		eventually(t, "the Job's pod is seen running", func(context.Context) bool { return h.status().Operation.BlockedReason == "" })
+		h.passActiveDeadlineOfMigrate()
+		h.kubelet.forgetPodFate("migrate")
+	})
+	if status.Failure != nil {
+		t.Errorf("failure = %+v, want the release to complete by itself", status.Failure)
+	}
+	h.wantStillOn("1.1.0", status)
+	if h.get(jobResource, h.computeNS, "migrate").Metadata.UID == outOfTime {
+		t.Error("the Job that ran out of time counts as done")
+	}
+	h.wantOutcomeEvents(map[string]int{appliedEvent: 2, blockedEvent: 1})
+}
+
 func watchingFor(period time.Duration) func(*releaseapplier.Config) {
 	return func(cfg *releaseapplier.Config) { cfg.WatchPeriod = period }
 }

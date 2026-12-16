@@ -88,7 +88,6 @@ type Applier struct {
 	driftAttemptedAt time.Time
 	resetAnnounced   bool
 	lastReported     *reportedOutcome
-	unblockedStep    string
 }
 
 func NewApplier(cfg Config, deps Dependencies) (*Applier, error) {
