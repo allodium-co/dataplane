@@ -35,6 +35,7 @@ type fakeAPI struct {
 	rollout  bool
 	failures map[string]int
 	before   func(verb, path string)
+	onUpdate func(path string, object map[string]any)
 }
 
 func newFakeAPI(t *testing.T) *fakeAPI {
@@ -84,6 +85,10 @@ func (a *fakeAPI) serve(w http.ResponseWriter, req *http.Request) {
 	case http.MethodPost:
 		a.create(w, path+"/"+text(body, "metadata", "name"), body)
 	case dryRunVerb:
+		if req.Method == http.MethodPatch {
+			a.dryRunPatch(w, path, raw)
+			return
+		}
 		respond(w, http.StatusCreated, body)
 	case http.MethodPatch:
 		if req.Header.Get("Content-Type") == "application/json-patch+json" {
@@ -146,19 +151,12 @@ func (a *fakeAPI) apply(w http.ResponseWriter, path string, body map[string]any)
 }
 
 func (a *fakeAPI) patchMetadata(w http.ResponseWriter, path string, raw []byte) {
-	var operations []patchOperation
-	_ = json.Unmarshal(raw, &operations)
 	live, exists := a.objects[path]
 	if !exists {
 		respondStatus(w, http.StatusNotFound, "not found")
 		return
 	}
-	next := mergeObjects(nil, live)
-	for _, operation := range operations {
-		keys := strings.Split(strings.TrimPrefix(operation.Path, "/"), "/")
-		last := len(keys) - 1
-		child(next, keys[:last]...)[strings.ReplaceAll(keys[last], "~1", "/")] = operation.Value
-	}
+	next := patched(live, raw)
 	if text(live, "metadata", "resourceVersion") != text(next, "metadata", "resourceVersion") {
 		respondStatus(w, http.StatusConflict, "the object has been modified")
 		return

@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
+	"sigs.k8s.io/structured-merge-diff/v6/value"
 )
 
 const (
 	applyOperation          = "Apply"
+	scaleSubresource        = "scale"
 	restartedAtAnnotation   = "kubectl.kubernetes.io/restartedAt"
 	ownerLabelPointerSuffix = "allodium.io~1owner"
 )
@@ -59,6 +62,15 @@ func isTransferable(entry map[string]any, apiVersion string) bool {
 }
 
 func takeOverPatch(rendered, live map[string]any) ([]patchOperation, error) {
+	change, err := takeOverOperations(rendered, live)
+	if err != nil {
+		return nil, err
+	}
+	unchangedSinceRead := patchOperation{Op: "replace", Path: "/metadata/resourceVersion", Value: text(live, "metadata", "resourceVersion")}
+	return append([]patchOperation{unchangedSinceRead}, change...), nil
+}
+
+func takeOverOperations(rendered, live map[string]any) ([]patchOperation, error) {
 	payload, err := writePayload(rendered)
 	if err != nil {
 		return nil, err
@@ -68,7 +80,6 @@ func takeOverPatch(rendered, live map[string]any) ([]patchOperation, error) {
 		return nil, err
 	}
 	return []patchOperation{
-		{Op: "replace", Path: "/metadata/resourceVersion", Value: text(live, "metadata", "resourceVersion")},
 		{Op: "replace", Path: "/metadata/managedFields", Value: managedFields},
 		ownerLabelOperation(live),
 	}, nil
@@ -90,15 +101,11 @@ func transferOwnership(entries []map[string]any, apiVersion string, payload map[
 			out = append(out, entry)
 			continue
 		}
-		fields, err := readFields(entry)
+		moving, staying, err := splitFields(entry, rendered)
 		if err != nil {
 			return nil, err
 		}
-		staying := fieldpath.NewSet()
-		if !isOwnApplyEntry(entry) {
-			staying = fieldsLeftToTheirWriter(fields, rendered)
-		}
-		taken = taken.Union(fields.Difference(staying))
+		taken = taken.Union(moving)
 		if staying.Empty() {
 			continue
 		}
@@ -114,6 +121,18 @@ func transferOwnership(entries []map[string]any, apiVersion string, payload map[
 		"fieldsType": "FieldsV1",
 	}, taken)
 	return append(out, own), err
+}
+
+func splitFields(entry map[string]any, rendered *fieldpath.Set) (moving, staying *fieldpath.Set, err error) {
+	fields, err := readFields(entry)
+	if err != nil {
+		return nil, nil, err
+	}
+	staying = fieldpath.NewSet()
+	if !isOwnApplyEntry(entry) {
+		staying = fieldsLeftToTheirWriter(fields, rendered)
+	}
+	return fields.Difference(staying), staying, nil
 }
 
 func renderedMetadataFields(payload map[string]any) *fieldpath.Set {
@@ -167,4 +186,89 @@ func withFields(entry map[string]any, fields *fieldpath.Set) (map[string]any, er
 	out := maps.Clone(entry)
 	out["fieldsV1"] = json.RawMessage(raw)
 	return out, nil
+}
+
+func ownershipGaps(rendered, created, live map[string]any) ([]string, error) {
+	required, err := renderedLeaves(rendered, created)
+	if err != nil {
+		return nil, err
+	}
+	held, err := fieldsHeldAfterTakeOver(rendered, live)
+	if err != nil {
+		return nil, err
+	}
+	var lacking []string
+	for path := range required.Difference(held).All() {
+		lacking = append(lacking, strings.TrimPrefix(path.String(), "."))
+	}
+	if len(lacking) == 0 {
+		return nil, nil
+	}
+	return []string{fmt.Sprintf("its ownership record lacks %d field(s), such as %s", len(lacking), lacking[0])}, nil
+}
+
+func renderedLeaves(rendered, created map[string]any) (*fieldpath.Set, error) {
+	out := fieldpath.NewSet()
+	for _, entry := range items(created, "metadata", "managedFields") {
+		fields, err := readFields(entry)
+		if err != nil {
+			return nil, err
+		}
+		for path := range fields.Leaves().All() {
+			if hasPath(rendered, path) {
+				out.Insert(path.Copy())
+			}
+		}
+	}
+	return out, nil
+}
+
+func fieldsHeldAfterTakeOver(rendered, live map[string]any) (*fieldpath.Set, error) {
+	metadataFields := renderedMetadataFields(rendered)
+	held := fieldpath.NewSet()
+	for _, entry := range items(live, "metadata", "managedFields") {
+		fields, err := fieldsHeldThrough(entry, text(live, "apiVersion"), metadataFields)
+		if err != nil {
+			return nil, err
+		}
+		held = held.Union(fields)
+	}
+	return held, nil
+}
+
+func fieldsHeldThrough(entry map[string]any, apiVersion string, rendered *fieldpath.Set) (*fieldpath.Set, error) {
+	if text(entry, "subresource") == scaleSubresource {
+		return readFields(entry)
+	}
+	if !isTransferable(entry, apiVersion) {
+		return fieldpath.NewSet(), nil
+	}
+	moving, _, err := splitFields(entry, rendered)
+	return moving, err
+}
+
+func hasPath(node any, path fieldpath.Path) bool {
+	if len(path) == 0 {
+		return true
+	}
+	element, rest := path[0], path[1:]
+	switch {
+	case element.FieldName != nil:
+		fields, _ := node.(map[string]any)
+		next, found := fields[*element.FieldName]
+		return found && hasPath(next, rest)
+	case element.Key != nil:
+		entries, _ := node.([]any)
+		return slices.ContainsFunc(entries, func(entry any) bool { return matchesKey(entry, *element.Key) && hasPath(entry, rest) })
+	default:
+		return true
+	}
+}
+
+func matchesKey(entry any, key value.FieldList) bool {
+	fields, isObject := entry.(map[string]any)
+	return isObject && !slices.ContainsFunc(key, func(field value.Field) bool {
+		written, found := fields[field.Name]
+		return found && !value.Equals(value.NewValueInterface(written), field.Value)
+	})
 }

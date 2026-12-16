@@ -71,7 +71,7 @@ func TestWhatRunsMustMatchTheRelease(t *testing.T) {
 		change  func(h *harness)
 		message string
 	}{
-		{"changed value", func(h *harness) { h.editSettings("secret-value") }, "1 object(s) differ: ConfigMap tenant-compute/settings (data.domain)"},
+		{"changed value", func(h *harness) { h.editSettings("secret-value") }, "1 object(s) stand in the way: ConfigMap tenant-compute/settings (data.domain)"},
 		{"missing object", func(h *harness) { h.api.drop(networkRulePath) }, "NetworkPolicy tenant-compute/web (missing)"},
 		{"missing Job that does not expire", func(h *harness) { h.api.drop(migratePath) }, "Job tenant-compute/migrate (missing)"},
 		{"failed Job", func(h *harness) {
@@ -88,7 +88,7 @@ func TestWhatRunsMustMatchTheRelease(t *testing.T) {
 		{"added field", func(h *harness) {
 			h.api.edit(webPath, func(o map[string]any) { child(o, "spec")["paused"] = true })
 		}, "Deployment tenant-compute/web (spec.paused)"},
-		{"several objects", func(h *harness) { h.editSettings("x"); h.api.drop(claimPath) }, "2 object(s) differ"},
+		{"several objects", func(h *harness) { h.editSettings("x"); h.api.drop(claimPath) }, "2 object(s) stand in the way"},
 		{"object left behind", func(h *harness) { h.api.put(h.t, oldPath, leftover(helmMetadata("app"))) }, "ConfigMap tenant-compute/old (is installed by Helm but not rendered by the release)"},
 	}
 	for _, tc := range cases {
@@ -198,7 +198,10 @@ func TestAdoptionStopsOnAnUnreachableAPI(t *testing.T) {
 		"reading an object": {http.MethodGet, settingsPath},
 		"listing Jobs":      {http.MethodGet, jobsPath},
 		"listing leftovers": {http.MethodGet, inNamespace(claimPath)},
+		"listing pods":      {http.MethodGet, inNamespace(podPath)},
 		"dry-run":           {dryRunVerb, inNamespace(settingsPath)},
+		"dry-run takeover":  {dryRunVerb, webPath},
+		"dry-run of a Job":  {dryRunVerb, migratePath},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
