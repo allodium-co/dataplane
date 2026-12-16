@@ -58,7 +58,7 @@ func VerifyRepo(opts VerifyOptions) (VerifyResult, error) {
 	if err != nil {
 		return VerifyResult{}, err
 	}
-	revList, err := verifyRevocations(opts.RepoDir, &tm.Root.Signed, now)
+	revList, err := verifyRevocations(opts.RepoDir, tm, now)
 	if err != nil {
 		return VerifyResult{}, err
 	}
@@ -180,21 +180,6 @@ func classifyTUFError(role string, err error) error {
 	return fmt.Errorf("verify %s: %w", role, err)
 }
 
-func verifyRevocations(repoDir string, root *metadata.RootType, now time.Time) (*release.RevocationList, error) {
-	env, ok, err := loadRevocationsIfPresent(repoDir)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("%w: revocations.json is missing", ErrInvalidRevocation)
-	}
-	if err := VerifyRevocationEnvelope(env, root, now); err != nil {
-		return nil, err
-	}
-	rl := env.Signed
-	return &rl, nil
-}
-
 func verifyHoldsAndIndex(repoDir string, tm *trustedmetadata.TrustedMetadata, now time.Time) ([]Hold, error) {
 	idx, err := verifyHoldsIndexFile(repoDir, &tm.Snapshot.Signed)
 	if err != nil {
@@ -211,49 +196,57 @@ func verifyHoldsAndIndex(repoDir string, tm *trustedmetadata.TrustedMetadata, no
 }
 
 func verifyHoldsIndexFile(repoDir string, snap *metadata.SnapshotType) (HoldsIndex, error) {
-	meta, wantHash, err := extractHoldsIndexMeta(snap)
+	raw, err := readListedHoldsIndex(repoDir, snap)
 	if err != nil {
-		return HoldsIndex{}, err
-	}
-	raw, err := readAndVerifyHoldsIndexBytes(repoDir, meta, wantHash)
-	if err != nil {
-		return HoldsIndex{}, err
+		return HoldsIndex{}, fmt.Errorf("%w: %w", ErrInvalidHoldsIndex, err)
 	}
 	return ParseHoldsIndex(raw)
 }
 
-func extractHoldsIndexMeta(snap *metadata.SnapshotType) (*metadata.MetaFiles, []byte, error) {
-	meta := snap.Meta[HoldsIndexMetaKey]
-	if meta == nil {
-		return nil, nil, fmt.Errorf("%w: snapshot metadata missing %s entry", ErrInvalidHoldsIndex, HoldsIndexMetaKey)
+func readListedHoldsIndex(repoDir string, snap *metadata.SnapshotType) ([]byte, error) {
+	listed := snap.Meta[HoldsIndexMetaKey]
+	if err := checkMetaEntry(HoldsIndexMetaKey, listed); err != nil {
+		return nil, err
 	}
-	if meta.Version != snap.Version {
-		return nil, nil, fmt.Errorf("%w: %s version %d does not match snapshot version %d", ErrInvalidHoldsIndex, HoldsIndexMetaKey, meta.Version, snap.Version)
+	if listed.Version != snap.Version {
+		return nil, fmt.Errorf("%s version %d does not match snapshot version %d", HoldsIndexMetaKey, listed.Version, snap.Version)
 	}
-	if meta.Length <= 0 {
-		return nil, nil, fmt.Errorf("%w: %s length must be positive, got %d", ErrInvalidHoldsIndex, HoldsIndexMetaKey, meta.Length)
-	}
-	wantHash := meta.Hashes["sha256"]
-	if len(wantHash) != sha256.Size {
-		return nil, nil, fmt.Errorf("%w: %s missing valid sha256 hash", ErrInvalidHoldsIndex, HoldsIndexMetaKey)
-	}
-	return meta, wantHash, nil
+	return readListedFile(holdsIndexPath(repoDir, listed.Version), listed)
 }
 
-func readAndVerifyHoldsIndexBytes(repoDir string, meta *metadata.MetaFiles, wantHash []byte) ([]byte, error) {
-	path := holdsIndexPath(repoDir, meta.Version)
+func checkMetaEntry(key string, listed *metadata.MetaFiles) error {
+	if listed == nil {
+		return fmt.Errorf("snapshot metadata missing %s entry", key)
+	}
+	if listed.Length <= 0 {
+		return fmt.Errorf("%s length must be positive, got %d", key, listed.Length)
+	}
+	if len(listed.Hashes["sha256"]) != sha256.Size {
+		return fmt.Errorf("%s missing valid sha256 hash", key)
+	}
+	return nil
+}
+
+func readListedFile(path string, listed *metadata.MetaFiles) ([]byte, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read %s: %w", ErrInvalidHoldsIndex, filepath.Base(path), err)
+		return nil, fmt.Errorf("read %s: %w", filepath.Base(path), err)
 	}
-	if int64(len(raw)) != meta.Length {
-		return nil, fmt.Errorf("%w: %s length mismatch: got %d, want %d", ErrInvalidHoldsIndex, filepath.Base(path), len(raw), meta.Length)
-	}
-	sum := sha256.Sum256(raw)
-	if !bytes.Equal(sum[:], wantHash) {
-		return nil, fmt.Errorf("%w: %s sha256 mismatch", ErrInvalidHoldsIndex, filepath.Base(path))
+	if err := checkListedBytes(filepath.Base(path), raw, listed); err != nil {
+		return nil, err
 	}
 	return raw, nil
+}
+
+func checkListedBytes(name string, raw []byte, listed *metadata.MetaFiles) error {
+	if int64(len(raw)) != listed.Length {
+		return fmt.Errorf("%s length mismatch: got %d, want %d", name, len(raw), listed.Length)
+	}
+	sum := sha256.Sum256(raw)
+	if !bytes.Equal(sum[:], listed.Hashes["sha256"]) {
+		return fmt.Errorf("%s sha256 mismatch", name)
+	}
+	return nil
 }
 
 func extractVerifiedHolds(entries []verifiedHoldEntry) []Hold {

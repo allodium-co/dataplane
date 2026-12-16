@@ -2,8 +2,6 @@ package releasetrust
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,6 +14,13 @@ const (
 	HoldsIndexMetaKey              = "holds-index.json"
 	CurrentHoldsIndexSchemaVersion = 1
 )
+
+var listedHoldsIndex = snapshotListedFile{
+	metaKey:  HoldsIndexMetaKey,
+	name:     "holds index",
+	maxBytes: maxHoldsIndexBytes,
+	reason:   ReasonInvalidHoldsIndex,
+}
 
 type HoldsIndex struct {
 	Schema int                               `json:"schema"`
@@ -61,7 +66,7 @@ func loadHoldsIndex(ctx context.Context, repo Repository, snapshot *metadata.Met
 	if err != nil {
 		return HoldsIndex{}, classifyHoldsIndexFetchError(err)
 	}
-	if err := checkHoldsIndexBytes(raw, meta); err != nil {
+	if err := listedHoldsIndex.checkBytes(raw, meta); err != nil {
 		return HoldsIndex{}, err
 	}
 	idx, err := ParseHoldsIndex(raw)
@@ -72,20 +77,14 @@ func loadHoldsIndex(ctx context.Context, repo Repository, snapshot *metadata.Met
 }
 
 func holdsIndexMeta(snapshot *metadata.Metadata[metadata.SnapshotType]) (*metadata.MetaFiles, error) {
-	if snapshot == nil || snapshot.Signed.Meta[HoldsIndexMetaKey] == nil {
-		return nil, refuse(ReasonInvalidHoldsIndex, "snapshot does not list "+HoldsIndexMetaKey, nil)
+	meta, err := listedHoldsIndex.entry(snapshot)
+	if err != nil {
+		return nil, err
 	}
-	meta := snapshot.Signed.Meta[HoldsIndexMetaKey]
 	if meta.Version != snapshot.Signed.Version {
 		return nil, refuse(ReasonInvalidHoldsIndex, fmt.Sprintf("%s version %d does not match snapshot version %d", HoldsIndexMetaKey, meta.Version, snapshot.Signed.Version), nil)
 	}
-	if meta.Length <= 0 || meta.Length > maxHoldsIndexBytes {
-		return nil, refuse(ReasonInvalidHoldsIndex, fmt.Sprintf("%s length %d must be within 1..%d", HoldsIndexMetaKey, meta.Length, maxHoldsIndexBytes), nil)
-	}
-	if len(meta.Hashes[release.HashSHA256]) != sha256.Size {
-		return nil, refuse(ReasonInvalidHoldsIndex, "snapshot lists "+HoldsIndexMetaKey+" without a sha256 hash", nil)
-	}
-	return meta, nil
+	return meta, listedHoldsIndex.checkEntry(meta)
 }
 
 func classifyHoldsIndexFetchError(err error) error {
@@ -93,15 +92,4 @@ func classifyHoldsIndexFetchError(err error) error {
 		return refuse(ReasonInvalidHoldsIndex, "holds index listed in snapshot is missing or oversized", err)
 	}
 	return refuse(ReasonRepositoryUnavailable, "fetch holds index", err)
-}
-
-func checkHoldsIndexBytes(raw []byte, meta *metadata.MetaFiles) error {
-	if int64(len(raw)) != meta.Length {
-		return refuse(ReasonInvalidHoldsIndex, fmt.Sprintf("holds index length %d does not match snapshot length %d", len(raw), meta.Length), nil)
-	}
-	sum := sha256.Sum256(raw)
-	if subtle.ConstantTimeCompare(sum[:], meta.Hashes[release.HashSHA256]) != 1 {
-		return refuse(ReasonInvalidHoldsIndex, "holds index bytes do not match snapshot sha256", nil)
-	}
-	return nil
 }

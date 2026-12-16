@@ -71,6 +71,9 @@ type testReleaseRepo struct {
 	revocations release.RevocationList
 	listedHolds map[release.Digest]release.Digest
 	holdsIndex  holdsIndexPublication
+
+	revocationsRaw      []byte
+	omitRevocationsMeta bool
 }
 
 type holdsIndexPublication struct {
@@ -285,7 +288,16 @@ func (r *testReleaseRepo) writeRevocations(rl release.RevocationList, signers []
 		r.t.Fatalf("sign revocation list: %v", err)
 	}
 	r.revocations = rl
+	r.revocationsRaw = raw
 	r.files[releasetrust.RevocationsPath] = raw
+	r.files[revocationListCopy(rl.Version)] = raw
+	if r.snapVersion > 0 {
+		r.signSnapshotTimestamp(r.now.Add(30*24*time.Hour), r.now.Add(7*24*time.Hour))
+	}
+}
+
+func revocationListCopy(version int64) string {
+	return fmt.Sprintf("metadata/%d.revocations.json", version)
 }
 
 func sampleManifest(version string, seq int64, updaterVer int) release.Manifest {
@@ -396,6 +408,7 @@ func (r *testReleaseRepo) signSnapshotTimestamp(snapExp, tsExp time.Time) {
 	snap.Signed.Version = r.snapVersion
 	snap.Signed.Meta["targets.json"] = metadata.MetaFile(r.tgtVersion)
 	r.writeHoldsIndex(snap)
+	r.listRevocations(snap)
 	if _, err := snap.Sign(r.snapKey.signer); err != nil {
 		r.t.Fatalf("sign snapshot: %v", err)
 	}
@@ -437,6 +450,18 @@ func (r *testReleaseRepo) writeHoldsIndex(snap *metadata.Metadata[metadata.Snaps
 	snap.Signed.Meta[releasetrust.HoldsIndexMetaKey] = &metadata.MetaFiles{
 		Version: snap.Signed.Version,
 		Length:  int64(len(raw)),
+		Hashes:  metadata.Hashes{release.HashSHA256: sum[:]},
+	}
+}
+
+func (r *testReleaseRepo) listRevocations(snap *metadata.Metadata[metadata.SnapshotType]) {
+	if r.omitRevocationsMeta {
+		return
+	}
+	sum := sha256.Sum256(r.revocationsRaw)
+	snap.Signed.Meta[releasetrust.RevocationsPath] = &metadata.MetaFiles{
+		Version: r.revocations.Version,
+		Length:  int64(len(r.revocationsRaw)),
 		Hashes:  metadata.Hashes{release.HashSHA256: sum[:]},
 	}
 }
@@ -565,6 +590,9 @@ func (r *testReleaseRepo) clone() *testReleaseRepo {
 		revocations: r.revocations,
 		listedHolds: listedHolds,
 		holdsIndex:  r.holdsIndex,
+
+		revocationsRaw:      r.revocationsRaw,
+		omitRevocationsMeta: r.omitRevocationsMeta,
 	}
 }
 
@@ -1058,6 +1086,7 @@ func TestReleaseTrustHonoursRootConfiguredThresholdAndLogProofPolicy(t *testing.
 		snap.Signed.Version = smuggledInTargets.snapVersion
 		snap.Signed.Meta["targets.json"] = metadata.MetaFile(smuggledInTargets.tgtVersion)
 		smuggledInTargets.writeHoldsIndex(snap)
+		smuggledInTargets.listRevocations(snap)
 		if _, err := snap.Sign(smuggledInTargets.snapKey.signer); err != nil {
 			t.Fatalf("sign snapshot: %v", err)
 		}
@@ -1303,6 +1332,7 @@ func (h *cliFeedHarness) revoke(digest release.Digest, version string, seq, minR
 	}); err != nil {
 		h.t.Fatalf("RevokeRelease %s: %v", version, err)
 	}
+	signSymptomOnlineRoles(h.t, h)
 }
 
 func (h *cliFeedHarness) verifyRepo() {

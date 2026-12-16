@@ -186,7 +186,7 @@ func refreshTrustContext(ctx context.Context, repo Repository, vreq validatedReq
 	if err != nil {
 		return tc, err
 	}
-	revocations, err := loadRevocationList(ctx, repo, tc.root, vreq)
+	revocations, err := loadRevocationList(ctx, repo, tc, vreq)
 	if err != nil {
 		return tc, err
 	}
@@ -538,49 +538,6 @@ func classifyNonRootTUFError(err error) error {
 		return refuse(ReasonRollback, badVerErr.Msg, err)
 	}
 	return refuse(ReasonTampered, "TUF metadata verification failed", err)
-}
-
-func loadRevocationList(
-	ctx context.Context,
-	repo Repository,
-	root *metadata.Metadata[metadata.RootType],
-	vreq validatedRequest,
-) (release.RevocationList, error) {
-	raw, err := repo.Fetch(ctx, RevocationsPath, maxRevocationBytes)
-	if err != nil {
-		return release.RevocationList{}, classifyRevocationFetchError(err)
-	}
-	rl, err := ParseAndVerifyRevocationList(raw, root)
-	if err != nil {
-		return release.RevocationList{}, refuse(ReasonInvalidRevocationList, "verify revocation list", err)
-	}
-	if err := rl.CheckFresh(vreq.now); err != nil {
-		return release.RevocationList{}, refuse(ReasonStale, "revocation list is expired", err)
-	}
-	if err := checkRevocationsVersion(rl, highestRevocations(vreq.recorded())); err != nil {
-		return release.RevocationList{}, err
-	}
-	if err := checkRevocationsUpdate(rl, vreq.state.RevocationList); err != nil {
-		return release.RevocationList{}, err
-	}
-	return rl, nil
-}
-
-func checkRevocationsUpdate(list release.RevocationList, prev *release.RevocationList) error {
-	if prev == nil {
-		return nil
-	}
-	if err := list.CheckUpdate(*prev); err != nil {
-		return refuse(ReasonInvalidRevocationList, "revocation list replay or conflict", err)
-	}
-	return nil
-}
-
-func classifyRevocationFetchError(err error) error {
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errResponseTooLarge) {
-		return refuse(ReasonInvalidRevocationList, "revocation list missing or oversized", err)
-	}
-	return refuse(ReasonRepositoryUnavailable, "fetch revocation list", err)
 }
 
 func resolveSigsum(

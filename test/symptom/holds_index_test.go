@@ -157,13 +157,21 @@ func writeLegacySnapshotV1(t *testing.T, h *cliFeedHarness) {
 			t.Fatalf("write %s: %v", name, err)
 		}
 	}
-	if _, err := releasecli.SignRole(releasecli.SignRoleOptions{
-		RepoDir: h.repoDir,
-		Role:    metadata.TIMESTAMP,
-		Signer:  h.tsSigner,
-		Now:     h.now,
-	}); err != nil {
+	snapSum := sha256.Sum256(rawSnap)
+	ts := metadata.Timestamp(h.now.AddDate(0, 0, 7))
+	ts.Signed.Version = 1
+	ts.Signed.Meta["snapshot.json"] = &metadata.MetaFiles{
+		Version: 1,
+		Length:  int64(len(rawSnap)),
+		Hashes:  metadata.Hashes{"sha256": metadata.HexBytes(snapSum[:])},
+	}
+	tsSig, err := releasecli.SignCanonical(ts.Signed, h.tsSigner)
+	if err != nil {
 		t.Fatalf("sign timestamp for legacy snapshot: %v", err)
+	}
+	ts.Signatures = []metadata.Signature{tsSig}
+	if err := ts.ToFile(filepath.Join(h.repoDir, "metadata", "timestamp.json"), true); err != nil {
+		t.Fatalf("write timestamp for legacy snapshot: %v", err)
 	}
 }
 

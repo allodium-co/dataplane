@@ -721,11 +721,16 @@ func signSnapshotRole(opts SignRoleOptions) (SignRoleResult, error) {
 	if err := checkKeyAuthorized(root, metadata.SNAPSHOT, opts.Signer); err != nil {
 		return SignRoleResult{}, err
 	}
+	list, err := revocationsForNextSnapshot(opts, root.RootType)
+	if err != nil {
+		return SignRoleResult{}, err
+	}
 	snap, indexBytes, err := prepareNextSnapshot(opts, root.RootType)
 	if err != nil {
 		return SignRoleResult{}, err
 	}
-	return signAndWriteSnapshot(opts, root.RootType, snap, indexBytes)
+	snap.Signed.Meta[RevocationsMetaKey] = metaFilesForBytes(list.version(), list.raw)
+	return signAndWriteSnapshot(opts, root.RootType, snap, indexBytes, list)
 }
 
 func prepareNextSnapshot(opts SignRoleOptions, root *metadata.RootType) (*metadata.Metadata[metadata.SnapshotType], []byte, error) {
@@ -745,11 +750,14 @@ func prepareNextSnapshot(opts SignRoleOptions, root *metadata.RootType) (*metada
 	return buildNextSnapshot(opts, now, targets.Signed.Version, targetsBytes, indexBytes), indexBytes, nil
 }
 
-func signAndWriteSnapshot(opts SignRoleOptions, root *metadata.RootType, snap *metadata.Metadata[metadata.SnapshotType], indexBytes []byte) (SignRoleResult, error) {
+func signAndWriteSnapshot(opts SignRoleOptions, root *metadata.RootType, snap *metadata.Metadata[metadata.SnapshotType], indexBytes []byte, list revocationsFile) (SignRoleResult, error) {
 	if err := signMetadataWith(snap, opts.Signer); err != nil {
 		return SignRoleResult{}, err
 	}
 	if err := writeRepoFile(holdsIndexPath(opts.RepoDir, snap.Signed.Version), indexBytes); err != nil {
+		return SignRoleResult{}, err
+	}
+	if err := writeRepoFile(versionedRevocationsPath(opts.RepoDir, list.version()), list.raw); err != nil {
 		return SignRoleResult{}, err
 	}
 	path, _, err := writeVersionedMetadata(opts.RepoDir, metadata.SNAPSHOT, snap.Signed.Version, snap)
@@ -794,6 +802,9 @@ func signTimestampRole(opts SignRoleOptions) (SignRoleResult, error) {
 	}
 	snap, snapBytes, err := loadLatestSnapshotWithBytes(opts.RepoDir)
 	if err != nil {
+		return SignRoleResult{}, err
+	}
+	if err := requireLatestRevocationsCovered(opts.RepoDir, &snap.Signed); err != nil {
 		return SignRoleResult{}, err
 	}
 	ts := buildNextTimestamp(opts, snap.Signed.Version, snapBytes)
@@ -1347,7 +1358,22 @@ func writeRepoFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644) //nolint:gosec // G306: TUF repository metadata and targets are public artifacts
+	return replaceFile(path, data)
+}
+
+func replaceFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".new-*")
+	if err != nil {
+		return err
+	}
+	_, writeErr := tmp.Write(data)
+	if err := errors.Join(writeErr, tmp.Chmod(0o644), tmp.Close()); err != nil {
+		return errors.Join(err, os.Remove(tmp.Name()))
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return errors.Join(err, os.Remove(tmp.Name()))
+	}
+	return nil
 }
 
 func loadLatestRoot(repoDir string) (*metadata.Metadata[metadata.RootType], error) {
