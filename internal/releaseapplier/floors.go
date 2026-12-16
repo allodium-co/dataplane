@@ -24,21 +24,19 @@ type appliedHistory struct {
 
 func (s *session) history() appliedHistory {
 	status := s.state.Status
-	if floor, known := floorFor(status.Floors, s.pinned); known {
-		history := appliedHistory{floor: floor}
-		if appliedUnderRoot(status, s.pinned) {
-			history.applied = status.Applied
+	if s.pinnedRootIsForeign() && !s.resetInEffect() {
+		return appliedHistory{
+			floor:   highestFloor(status.Floors),
+			applied: status.Applied,
+			carried: versionsOfEvery(status.FeedRecords),
 		}
-		return history
 	}
-	if !s.pinnedRootIsForeign() || s.resetInEffect() {
-		return appliedHistory{}
+	floor, _ := floorFor(status.Floors, s.pinned)
+	history := appliedHistory{floor: floor}
+	if appliedUnderRoot(status, s.pinned) {
+		history.applied = status.Applied
 	}
-	return appliedHistory{
-		floor:   highestFloor(status.Floors),
-		applied: status.Applied,
-		carried: versionsOfEvery(status.FeedRecords),
-	}
+	return history
 }
 
 func highestFloor(floors []Floor) Floor {
@@ -114,12 +112,11 @@ func appliedUnderRoot(status PlatformStatus, pinned string) bool {
 
 func (s *session) pinnedRootIsForeign() bool {
 	status := s.state.Status
-	if _, known := floorFor(status.Floors, s.pinned); known {
+	if slices.ContainsFunc(status.Floors, func(floor Floor) bool { return floor.RootFingerprint == s.pinned }) {
 		return false
 	}
-	return len(status.Floors) > 0 || slices.ContainsFunc(status.FeedRecords, func(record FeedRecord) bool {
-		return !record.knows(s.pinned)
-	})
+	return slices.ContainsFunc(status.Floors, func(floor Floor) bool { return !floor.knows(s.pinned) }) ||
+		slices.ContainsFunc(status.FeedRecords, func(record FeedRecord) bool { return !record.knows(s.pinned) })
 }
 
 func (s *session) resetInEffect() bool {
@@ -137,7 +134,7 @@ func (s *session) foreignRootHint() string {
 	if !s.pinnedRootIsForeign() || s.resetInEffect() {
 		return ""
 	}
-	return fmt.Sprintf("no release was applied under the pinned root yet. If it is a rotation of an earlier root, the feed is serving older data and what was recorded must stay. Only for an unrelated root with its own releases, set %s=%s", ResetFloorVariable, s.pinned)
+	return fmt.Sprintf("no release was applied under the pinned root yet. If it is a rotation of an earlier root, what was recorded must stay: the feed is serving older data, or an unrelated root was pinned in between (see docs/RELEASE-SIGNING.md). Only for an unrelated root with its own releases, set %s=%s", ResetFloorVariable, s.pinned)
 }
 
 func liftedByReset(floor Floor) string {

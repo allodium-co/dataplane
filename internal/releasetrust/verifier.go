@@ -138,7 +138,7 @@ type trustContext struct {
 	holds       HoldsIndex
 }
 
-func (tc trustContext) refusedResult() Result {
+func (tc trustContext) withoutCandidates() Result {
 	return Result{Revocations: tc.revocations, State: tc.state, Versions: tc.versions}
 }
 
@@ -149,13 +149,22 @@ func Verify(ctx context.Context, repo Repository, req Request) (Result, error) {
 	}
 	tc, err := refreshTrustContext(ctx, repo, vreq)
 	if err != nil {
-		return tc.refusedResult(), err
+		return tc.withoutCandidates(), err
 	}
 	plan, err := selectTargets(tc.targets, vreq, tc.revocations)
 	if err != nil {
-		return tc.refusedResult(), err
+		return tc.withoutCandidates(), err
 	}
 	return verifyPlan(ctx, repo, tc, plan, vreq)
+}
+
+func Refresh(ctx context.Context, repo Repository, req Request) (Result, error) {
+	vreq, err := validateRequest(repo, req)
+	if err != nil {
+		return Result{State: req.State, Versions: req.Floor}, err
+	}
+	tc, err := refreshTrustContext(ctx, repo, vreq)
+	return tc.withoutCandidates(), err
 }
 
 func refreshTrustContext(ctx context.Context, repo Repository, vreq validatedRequest) (trustContext, error) {
@@ -221,7 +230,7 @@ func verifyPlan(
 ) (Result, error) {
 	verified, refusals, err := verifySelectedCandidates(ctx, repo, tc, plan, vreq)
 	if err != nil {
-		return tc.refusedResult(), err
+		return tc.withoutCandidates(), err
 	}
 	return buildResult(verified, refusals, tc, plan.installedRevoked), nil
 }

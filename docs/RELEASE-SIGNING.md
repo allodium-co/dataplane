@@ -249,41 +249,47 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
 
 ## Changing the root an install pins
 
-The release applier remembers, for every root it was ever pinned to, the
-highest feed metadata versions it accepted, whether or not it installed
-anything. The record is in the `PlatformState` status, so it survives a restart.
+The release applier remembers the highest feed metadata versions it accepted
+under each root it was pinned to. It reads the feed on every reconcile, also
+when there is nothing to install. The records are in `feedRecords` in the
+`PlatformState` status, so they survive a restart.
 
 Until a release has been applied under the pinned root, the feed must be at
 least as new as **every** record, and a release may not be below the highest
-sequence applied under any root. This also holds before the first install: a
-release that was revoked or held stays refused after the pin moves.
+sequence applied under any root. This also holds before the first install: once
+the applier has read a revocation or a hold, the release stays refused after
+the pin moves.
 
-- **Rotating to a newer root of the same repository** needs nothing extra. Its
-  feed is newer than what was recorded.
+- **Rotating to a newer root of the same repository** needs nothing extra. A
+  refusal means the feed is serving older data, or that an unrelated root was
+  pinned in between (see below).
 - **Moving to an unrelated root**, with its own releases and version numbers,
   is refused with `rollback` or `invalid_revocation_list` when its versions are
   lower. The status message then ends with the setting that allows it,
-  `APPLIER_RESET_FLOOR_FOR_ROOT=<fingerprint of the pinned root>`. Never set it
-  for a rotation: there, the refusal means the feed is serving older data.
+  `APPLIER_RESET_FLOOR_FOR_ROOT=<fingerprint of the pinned root>`.
 
 What the setting does:
 
 - **It lifts** the feed versions and the sequence floor recorded for other
   roots. The applier records a `FloorReset` warning event.
-- **It does not lift** what was recorded for the pinned root itself, or for the
-  root the feed has rotated it to.
+- **It does not lift** what was recorded for the pinned root itself, or for an
+  earlier root whose record names the pinned root as its active root.
 - **It ends** when the first release is applied under the pinned root. From then
   on the status says the setting is not needed and should be removed. It names
   one root, so it never carries over to the next one.
 
+**A rotation after an unrelated root was pinned** can be refused because of the
+unrelated root's versions. Do not set the reset right away, since that could
+also lift the records of the repository itself. First pin the earlier root of
+the repository again, and wait until its entry in `feedRecords` names the new
+root as `activeRootFingerprint`. Then pin the new root with the setting.
+
 **Known limit:** moving the pin back to a root that a release was already
 applied under needs no setting, so that an install can move between two
-unrelated roots and back. Such a root is checked against its own record only.
-If later roots, holds or revocations were seen only while another root was
-pinned, and the feed then withholds them, the applier does not notice. After
-moving a pin back to an older root of the same repository, check that the
-status reports the latest root version in `feedRecords`, or pin the newest root
-instead.
+unrelated roots and back. Such a root is checked mainly against its own record.
+What the applier saw only while another root was pinned, such as a later root,
+a hold or a revocation, may then not stop a feed that serves older data. Do not
+move a pin back to an older root of the same repository; pin its newest root.
 
 ## Dev releases
 

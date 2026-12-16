@@ -62,6 +62,7 @@ func TestOnlyARootWithoutAnAppliedReleaseAnswersForEveryRecord(t *testing.T) {
 	floorOf := func(root string) []Floor {
 		return []Floor{{RootFingerprint: fingerprint(root), ActiveRootFingerprint: fingerprint(root), Sequence: 7}}
 	}
+	rotatedFloor := []Floor{{RootFingerprint: fingerprint("ancestor"), ActiveRootFingerprint: fingerprint("pinned"), Sequence: 7}}
 	cases := map[string]struct {
 		status  PlatformStatus
 		reset   bool
@@ -76,6 +77,8 @@ func TestOnlyARootWithoutAnAppliedReleaseAnswersForEveryRecord(t *testing.T) {
 		"both recorded":                            {PlatformStatus{FeedRecords: []FeedRecord{other, seen}}, false, true, 2, 0},
 		"both recorded and told to reset":          {PlatformStatus{FeedRecords: []FeedRecord{other, seen}}, true, true, 0, 0},
 		"applied under another root":               {PlatformStatus{FeedRecords: []FeedRecord{other, seen}, Floors: floorOf("other")}, false, true, 2, 7},
+		"only an active root of what was applied":  {PlatformStatus{FeedRecords: []FeedRecord{other, ancestor}, Floors: rotatedFloor}, false, true, 2, 7},
+		"the same and told to reset":               {PlatformStatus{FeedRecords: []FeedRecord{other, ancestor}, Floors: rotatedFloor}, true, true, 0, 7},
 		"applied under it":                         {PlatformStatus{FeedRecords: []FeedRecord{other, seen}, Floors: floorOf("pinned")}, false, false, 0, 7},
 		"applied under it and still told to reset": {PlatformStatus{FeedRecords: []FeedRecord{other, seen}, Floors: floorOf("pinned")}, true, false, 0, 7},
 	}
@@ -182,6 +185,39 @@ func TestRefusedReleaseKeepsTheRevocationListInMemory(t *testing.T) {
 	h.feed.revoke()
 	h.wantBlocked(string(releasetrust.ReasonInvalidRevocationList))
 	h.wantNoPlatformWrites()
+}
+
+func TestIdleReadOfAnUnchangedFeedWritesNoExtraStatus(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.publish("1.0.0", 1)
+	applied := h.wantApplied("1.0.0")
+	h.tick()
+	countIdleWrites := func() int {
+		h.api.forgetWrites()
+		h.tick()
+		return h.api.countWrites(http.MethodPut, statePath+"/status")
+	}
+	unchanged := countIdleWrites()
+	h.publish("1.1.0", 2)
+	h.api.drop(releasePath("1.1.0"))
+	if changed := countIdleWrites(); unchanged != 1 || changed != 2 {
+		t.Errorf("status writes = %d on an unchanged feed and %d on a changed one, want 1 and 2", unchanged, changed)
+	}
+	if status := h.status(); !reflect.DeepEqual(status.Floors, applied.Floors) || !reflect.DeepEqual(status.Applied, applied.Applied) || status.FeedRecords[0].TargetsVersion != h.feed.tgtVersion {
+		t.Errorf("floors = %+v applied = %+v records = %+v, want only the record raised", status.Floors, status.Applied, status.FeedRecords)
+	}
+}
+
+func TestIdleReadThatCannotBeRecordedKeepsTheInstallIdle(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.publish("1.0.0", 1)
+	h.api.drop(releasePath("1.0.0"))
+	h.api.pruned = "feedRecords"
+	if status := h.tick(); status.Phase != PhaseIdle || !strings.Contains(status.Message, "upgrade the CRD") {
+		t.Errorf("status = %s %q, want Idle that names the CRD", status.Phase, status.Message)
+	}
 }
 
 func TestRequestThatNeverReachedTheFeedIsNotRecorded(t *testing.T) {
