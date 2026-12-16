@@ -812,11 +812,15 @@ jobs:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: bash scripts/check-install-config.sh
 
-      # The release workflow uses check-updater-image-pin.sh to refuse
-      # publishing while updater_image still defaults to the all-zeros
-      # placeholder digest. Same check as the tf section of gate.sh.
-      - name: Check updater_image release pin guard
-        run: bash scripts/check-updater-image-pin.sh --self-test
+      # The release workflow stamps the module with its version and updater
+      # image and checks the archive with module-release.sh. This runs both on
+      # the module here, and proves that each refuses what it exists to refuse.
+      # Same check as the tf section of gate.sh.
+      - name: Check the module release packing
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
+        run: bash scripts/module-release.sh --self-test
+
   python:
     name: python
     runs-on: ubuntu-latest

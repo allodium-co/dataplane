@@ -221,14 +221,22 @@ resource "kubernetes_config_map" "install_config" {
     }
   }
 
-  data = {
-    schema_version = tostring(local.install_config_schema_version)
-    handoff_ready  = "1"
-    "install.json" = jsonencode(local.install_config)
-    # The sum of the schema revisions of the CRDs the cluster has now, read
-    # from the cluster so it never states more than was applied. A release
-    # states the same sum over the CRDs it needs. It stays out of install.json
+  data = merge(
+    {
+      schema_version = tostring(local.install_config_schema_version)
+      handoff_ready  = "1"
+      "install.json" = jsonencode(local.install_config)
+      # The sum of the schema revisions of the CRDs the cluster has now, read
+      # from the cluster so it never states more than was applied. A release
+      # states the same sum over the CRDs it needs. It stays out of install.json
+      # because no chart renders from it.
+      crd_revision = tostring(sum(concat([0], values(local.installed_crd_revisions))))
+    },
+    # The release this module is, which a later release may require a minimum
+    # of. A copy that is not a release leaves the key out, which reads as
+    # unknown; chart_version can't stand in for it, since it names the charts
+    # and not the module that installs them. It stays out of install.json
     # because no chart renders from it.
-    crd_revision = tostring(sum(concat([0], values(local.installed_crd_revisions))))
-  }
+    local.module_release.version != null ? { module_version = local.module_release.version } : {},
+  )
 }

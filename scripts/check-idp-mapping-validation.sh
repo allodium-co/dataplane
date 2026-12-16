@@ -89,6 +89,7 @@ module "data_plane" {
   tools_domain           = "tools.example.net"
   workspace_origin       = "https://app.example.com"
   tls                    = { secret_name = "tls" }
+  updater_image          = "registry.example.com/updater@sha256:6666666666666666666666666666666666666666666666666666666666666666"
   idp_mapping            = var.idp_mapping
 }
 EOF

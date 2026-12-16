@@ -151,9 +151,9 @@ variable "issuer_image" {
 }
 
 variable "updater_image" {
-  description = "Digest-pinned image for the read-only release verifier (repository@sha256:<64 hex>). scripts/tenant-tf.sh resolves local kind builds to their digest ref."
+  description = "Digest-pinned image for the read-only release verifier (repository@sha256:<64 hex>). scripts/tenant-tf.sh resolves local kind builds to their digest ref. The module in this checkout names no image of its own, so a plan without one is refused."
   type        = string
-  default     = "ghcr.io/allodium-co/dataplane/release-verifier@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  default     = ""
   nullable    = false
 }
 

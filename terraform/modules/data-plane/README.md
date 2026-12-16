@@ -266,6 +266,24 @@ module "data_plane" {
 }
 ```
 
+Each release also publishes the module as an archive on its GitHub Release.
+Use that archive as the `source`, in place of the two `source` and `version`
+pairs above:
+
+```hcl
+module "crds" {
+  source = "https://github.com/allodium-co/dataplane/releases/download/vX.Y.Z/allodium-data-plane-module-X.Y.Z.tar.gz//modules/crds?checksum=sha256:<digest>"
+}
+
+module "data_plane" {
+  source = "https://github.com/allodium-co/dataplane/releases/download/vX.Y.Z/allodium-data-plane-module-X.Y.Z.tar.gz?checksum=sha256:<digest>"
+
+  # ... the inputs above ...
+}
+```
+
+See "Versioning" for the digest and the signature.
+
 This module does not configure the `helm` or `kubernetes` providers itself —
 configure both yourself, pointed at the cluster you want the data plane
 installed into, before calling the module. For example:
@@ -341,6 +359,11 @@ needs a higher one, or any at all while the key is missing, as `Blocked`. Its
 status names the requirement, what the release needs and what the install
 has. To unblock it, apply `modules/crds` and then this module again, both in
 the version that comes with the release.
+
+A released module also writes its own version there, as `module_version`. A
+signed release can require a minimum module version, and is `Blocked` in the
+same way while the install has a lower one or the key is missing. The key is
+missing when the module came from a git checkout rather than a release.
 
 The sum is read before the compute chart runs. If you let that chart install
 the CRDs instead of applying `modules/crds` first, the key is `0` after the
@@ -428,7 +451,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `allow_rules_without_network_policy_enforcement` | `false` | **Test clusters only.** The gateway refuses to create row filters and column masks while a canary pod that Polaris must not admit can reach it, since that means the cluster does not enforce NetworkPolicy and the rules could be read around. `true` accepts them anyway, for a cluster whose network plugin does not enforce NetworkPolicy (such as kind's kindnet); any pod in the compute namespace can then reach Polaris and every protected table's files. Never set it on a cluster that holds real data. See "Network policies" below. |
 | `image_registry_credentials` | `{}` | Pull credentials for registries that require authentication, as `{ <registry> = { username, password } }`, keyed by the registry host with an optional port exactly as it starts an image reference (`registry.example.com`, `registry.example.com:5000`), with no scheme, path or trailing slash. Used for every image the module installs, or the agent starts, from that registry. Stored in Terraform state and in a Secret `image-pull` in each namespace. Sensitive; username and password must not be empty. See "Using a private mirror" below. |
 | `updater_namespace` | `allodium-dataplane-updater` | Namespace created for the read-only release verifier, its `Release` CRs, its pinned TUF root ConfigMap, and its `ImageAllowList` resource. Must differ from `compute_namespace`, `storage_namespace`, and `issuer_namespace`. |
-| `updater_image` | Digest-pinned published image | Digest-pinned image reference (`repository@sha256:<64 hex>`) for the read-only release verifier. |
+| `updater_image` | `""` (the release's image) | Image for the read-only release verifier, as one digest-pinned reference (`repository@sha256:<64 hex>`), to pull from a mirror or run a local build. Empty uses the image built with this module's release. The module in a git checkout is not a release and has no such image, so there this is required: see "Versioning" below. |
 | `updater_pinned_root` | `""` (bundled staging root) | Optional JSON-encoded signed TUF root metadata (`signed._type == "root"`). Empty uses `files/staging-root.json`, the published staging root from `https://allodium-co.github.io/releases/staging/metadata/1.root.json`. See "Release verifier" below. |
 | `updater_min_sequence` | `1` | Minimum acceptable release sequence number for rollback protection. Whole number >= 1. |
 | `update_policy` | `manual` | Which verified releases are promoted: `manual` (only `release_version`), `approve` (every release needs a `ReleaseApproval`), `patch-auto` (a patch such as 1.2.5 to 1.2.6 promotes itself, any other release needs a `ReleaseApproval`), or `auto` (every release promotes itself). Under every policy, a release with an irreversible or contract migration that the install does not have yet needs a `ReleaseApproval`, a lower version than the installed one is never promoted, and a first install takes only `release_version`. The read-only verifier performs no cluster mutations regardless of mode. |
@@ -1769,6 +1792,37 @@ version number: module `0.1.0` is built and tested against charts `0.1.0`.
 Set `chart_version` to the same value as the module's `version`, and bump
 both together when you upgrade. Upgrade the cluster's `modules/crds` to the
 same version first (see "Cluster CRDs and upgrades").
+
+The released module is the archive
+`allodium-data-plane-module-X.Y.Z.tar.gz` on the GitHub Release `vX.Y.Z`. It
+states its own version and the digest of the release verifier image built with
+it, in `files/release.json`. The copy in git, at a tag too, is not a release:
+it states neither, and a plan of it is refused unless you set `updater_image`.
+
+### Verifying the module archive
+
+`terraform init` compares the archive with the `?checksum=sha256:` in its
+`source`, so the download can't change after you pinned it. It does not verify
+the signature. Do that once, when you pick a release, with
+[Cosign](https://docs.sigstore.dev/) 3:
+
+```bash
+VERSION="X.Y.Z"
+ARCHIVE="allodium-data-plane-module-$VERSION.tar.gz"
+URL="https://github.com/allodium-co/dataplane/releases/download/v$VERSION"
+
+curl -fsSLO "$URL/$ARCHIVE"
+curl -fsSLO "$URL/$ARCHIVE.sigstore.json"
+
+cosign verify-blob \
+  --bundle "$ARCHIVE.sigstore.json" \
+  --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+  --certificate-identity="https://github.com/allodium-co/dataplane/.github/workflows/publish-charts.yml@refs/tags/v$VERSION" \
+  "$ARCHIVE"
+
+# The digest for ?checksum=sha256:
+shasum -a 256 "$ARCHIVE"
+```
 
 Every container image a published release renders — Allodium's images
 (`allodium-agent`, `spark-connect`, `marimo`, `query-log`) and third-party
