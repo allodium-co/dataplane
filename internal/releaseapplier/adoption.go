@@ -21,6 +21,7 @@ const (
 	takeOverAttempts         = 5
 	shortestTruncatedJobName = 62
 	headlessClusterIP        = "None"
+	beingDeleted             = "is being deleted"
 )
 
 var helmRevisionSuffix = regexp.MustCompile(`-r([0-9]+)$`)
@@ -132,11 +133,15 @@ type adoptionProblem struct {
 }
 
 func (p adoptionProblem) String() string {
-	named := strings.Join(p.details[:min(len(p.details), maxNamedFields)], ", ")
-	if hidden := len(p.details) - maxNamedFields; hidden > 0 {
+	return fmt.Sprintf("%s (%s)", p.object, nameAFew(p.details))
+}
+
+func nameAFew(details []string) string {
+	named := strings.Join(details[:min(len(details), maxNamedFields)], ", ")
+	if hidden := len(details) - maxNamedFields; hidden > 0 {
 		named += fmt.Sprintf(" and %d more", hidden)
 	}
-	return fmt.Sprintf("%s (%s)", p.object, named)
+	return named
 }
 
 func notAdoptable(version string, problems []adoptionProblem) error {
@@ -147,21 +152,19 @@ func notAdoptable(version string, problems []adoptionProblem) error {
 	for _, problem := range problems {
 		named = append(named, problem.String())
 	}
-	return blocked(ReasonNotAdoptable, "release %s does not match what runs: %d object(s) differ: %s", version, len(problems), strings.Join(named, ", "))
+	return blocked(ReasonNotAdoptable, "release %s cannot take over what runs: %d object(s) stand in the way: %s", version, len(problems), strings.Join(named, ", "))
 }
 
 func (s *session) checkNothingDiffers(ctx context.Context, plan plannedRelease, live map[objectKey]map[string]any) error {
-	jobs, err := s.listJobs(ctx)
+	installed, err := s.readInstalled(ctx, live)
 	if err != nil {
 		return err
 	}
 	var problems []adoptionProblem
 	for _, obj := range plan.objects {
-		problem := jobProblem(obj, plan.helmReleases[obj.Component], jobs[obj.Namespace])
-		if obj.Kind != jobType.kind {
-			if problem, err = s.objectDifference(ctx, obj, live[renderedKey(obj)]); err != nil {
-				return err
-			}
+		problem, err := s.installedProblem(ctx, obj, plan.helmReleases[obj.Component], installed)
+		if err != nil {
+			return err
 		}
 		if len(problem.details) > 0 {
 			problems = append(problems, problem)
@@ -174,29 +177,100 @@ func (s *session) checkNothingDiffers(ctx context.Context, plan plannedRelease, 
 	return notAdoptable(plan.manifest.Version, append(problems, leftovers...))
 }
 
-func (s *session) objectDifference(ctx context.Context, obj releaseverifier.RenderedObject, live map[string]any) (adoptionProblem, error) {
-	key := renderedKey(obj)
-	problem := adoptionProblem{object: key}
-	if live == nil {
-		problem.details = []string{"missing"}
+type installedPlatform struct {
+	live map[objectKey]map[string]any
+	jobs map[string][]map[string]any
+	pods map[string][]map[string]any
+}
+
+func (s *session) readInstalled(ctx context.Context, live map[objectKey]map[string]any) (installedPlatform, error) {
+	jobs, err := s.listJobs(ctx)
+	if err != nil {
+		return installedPlatform{}, err
+	}
+	pods, err := s.listPods(ctx)
+	return installedPlatform{live: live, jobs: jobs, pods: pods}, err
+}
+
+func (s *session) installedProblem(ctx context.Context, obj releaseverifier.RenderedObject, owner helmRelease, installed installedPlatform) (adoptionProblem, error) {
+	live := installed.live[renderedKey(obj)]
+	if obj.Kind != jobType.kind {
+		return s.objectDifference(ctx, obj, live, installed.pods[obj.Namespace])
+	}
+	if problem := jobProblem(obj, owner, installed.jobs[obj.Namespace]); len(problem.details) > 0 || live == nil {
 		return problem, nil
 	}
+	return s.jobTakeOverProblem(ctx, obj, live)
+}
+
+func (s *session) jobTakeOverProblem(ctx context.Context, obj releaseverifier.RenderedObject, live map[string]any) (adoptionProblem, error) {
+	details, err := s.policyProblems(ctx, obj, live)
+	return adoptionProblem{object: renderedKey(obj), details: details}, err
+}
+
+func (s *session) objectDifference(ctx context.Context, obj releaseverifier.RenderedObject, live map[string]any, pods []map[string]any) (adoptionProblem, error) {
+	problem := adoptionProblem{object: renderedKey(obj)}
+	if gone := disappearance(live); gone != "" {
+		problem.details = []string{gone}
+		return problem, nil
+	}
+	created, err := s.probe(ctx, obj)
+	if err != nil {
+		return problem, err
+	}
+	if problem.details, err = contentProblems(obj, created, live); err != nil {
+		return problem, err
+	}
+	if len(problem.details) == 0 {
+		if problem.details, err = s.controlProblems(ctx, obj, created, live); err != nil {
+			return problem, err
+		}
+	}
+	images, err := s.imageProblems(ctx, obj, live, pods)
+	problem.details = append(problem.details, images...)
+	return problem, err
+}
+
+func disappearance(live map[string]any) string {
+	switch {
+	case live == nil:
+		return "missing"
+	case text(live, "metadata", "deletionTimestamp") != "":
+		return beingDeleted
+	default:
+		return ""
+	}
+}
+
+func (s *session) probe(ctx context.Context, obj releaseverifier.RenderedObject) (map[string]any, error) {
 	payload, err := writePayload(obj.Object)
 	if err != nil {
-		return problem, err
+		return nil, err
 	}
-	expected, err := s.deps.Cluster.Probe(ctx, key, payload)
-	if err != nil {
-		return problem, err
-	}
+	return s.deps.Cluster.Probe(ctx, renderedKey(obj), payload)
+}
+
+func contentProblems(obj releaseverifier.RenderedObject, created, live map[string]any) ([]string, error) {
+	expected := maps.Clone(created)
 	expected["metadata"] = obj.Object["metadata"]
-	if problem.details, err = differingFields(obj, expected, live); err != nil {
-		return problem, err
+	details, err := differingFields(obj, expected, live)
+	if unfinished := unfinishedRollout(renderedKey(obj), live); err == nil && len(details) == 0 && unfinished != "" {
+		details = []string{unfinished}
 	}
-	if unfinished := unfinishedRollout(key, live); len(problem.details) == 0 && unfinished != "" {
-		problem.details = []string{unfinished}
+	return details, err
+}
+
+func (s *session) controlProblems(ctx context.Context, obj releaseverifier.RenderedObject, created, live map[string]any) ([]string, error) {
+	applierNeverWritesIt := renderedKey(obj).resource() == claimType
+	if applierNeverWritesIt {
+		return nil, nil
 	}
-	return problem, nil
+	gaps, err := ownershipGaps(obj.Object, created, live)
+	if err != nil {
+		return nil, err
+	}
+	changes, err := s.policyProblems(ctx, obj, live)
+	return append(gaps, changes...), err
 }
 
 func differingFields(obj releaseverifier.RenderedObject, expected, live map[string]any) ([]string, error) {
@@ -302,6 +376,10 @@ func jobProblem(obj releaseverifier.RenderedObject, owner helmRelease, jobs []ma
 		return problem
 	}
 	problem.object.name = text(newest, "metadata", "name")
+	if disappearance(newest) == beingDeleted {
+		problem.details = []string{beingDeleted}
+		return problem
+	}
 	switch state, _ := readJobState(newest); state {
 	case jobRunning:
 		problem.details = []string{"is still running"}
@@ -441,12 +519,16 @@ func (s *session) checkStillAdoptable(ctx context.Context, plan plannedRelease, 
 	if live != nil && !plan.ownsDuringAdoption(obj, live) {
 		return notAdopted([]string{renderedKey(obj).String()})
 	}
-	if obj.Kind == jobType.kind {
-		return nil
-	}
-	problem, err := s.objectDifference(ctx, obj, live)
+	problem, err := s.takeOverProblem(ctx, obj, live)
 	if err != nil || len(problem.details) == 0 {
 		return err
 	}
 	return notAdoptable(plan.manifest.Version, []adoptionProblem{problem})
+}
+
+func (s *session) takeOverProblem(ctx context.Context, obj releaseverifier.RenderedObject, live map[string]any) (adoptionProblem, error) {
+	if obj.Kind == jobType.kind {
+		return s.jobTakeOverProblem(ctx, obj, live)
+	}
+	return s.objectDifference(ctx, obj, live, nil)
 }

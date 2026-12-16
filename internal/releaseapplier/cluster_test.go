@@ -1,6 +1,7 @@
 package releaseapplier
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -46,6 +47,18 @@ func TestClusterWritePaths(t *testing.T) {
 	if want := "PATCH /api/v1/namespaces/ns/configmaps/c?fieldManager=allodium-updater application/json-patch+json"; got != want {
 		t.Errorf("patch = %q, want %q", got, want)
 	}
+	if _, err := cluster.PatchDryRun(t.Context(), key, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := "PATCH /api/v1/namespaces/ns/configmaps/c?dryRun=All&fieldManager=allodium-updater application/json-patch+json"; got != want {
+		t.Errorf("dry-run patch = %q, want %q", got, want)
+	}
+	if _, err := cluster.ListPods(t.Context(), "ns"); err != nil {
+		t.Fatal(err)
+	}
+	if want := "GET /api/v1/namespaces/ns/pods "; got != want {
+		t.Errorf("list pods = %q, want %q", got, want)
+	}
 	if _, err := cluster.List(t.Context(), configMapType, "ns"); err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +74,7 @@ func TestClusterRefusesUnusableKeys(t *testing.T) {
 	unencodable := map[string]any{"f": func() {}}
 	for name, key := range map[string]objectKey{
 		"unmanaged kind": {apiVersion: "v1", kind: "Secret", namespace: "ns", name: "s"},
+		"a pod":          {apiVersion: "v1", kind: "Pod", namespace: "ns", name: "p"},
 		"no namespace":   {apiVersion: "v1", kind: "ConfigMap", name: "c"},
 		"no name":        {apiVersion: "v1", kind: "ConfigMap", namespace: "ns"},
 	} {
@@ -73,6 +87,9 @@ func TestClusterRefusesUnusableKeys(t *testing.T) {
 			if _, err := cluster.Probe(t.Context(), key, nil); err == nil || cluster.Patch(t.Context(), key, nil) == nil {
 				t.Error("an unusable key was probed or patched")
 			}
+			if _, err := cluster.PatchDryRun(t.Context(), key, nil); err == nil {
+				t.Error("an unusable key was patched in a dry run")
+			}
 		})
 	}
 	if cluster.Delete(t.Context(), good, "") == nil {
@@ -80,6 +97,9 @@ func TestClusterRefusesUnusableKeys(t *testing.T) {
 	}
 	if _, err := cluster.List(t.Context(), configMapType, ""); err == nil {
 		t.Error("a list without a namespace was accepted")
+	}
+	if _, err := cluster.ListPods(t.Context(), ""); err == nil {
+		t.Error("a pod list without a namespace was accepted")
 	}
 	unencodable["metadata"] = map[string]any{}
 	if _, err := cluster.Probe(t.Context(), good, unencodable); err == nil || cluster.Patch(t.Context(), good, []patchOperation{{Value: unencodable}}) == nil {
@@ -243,7 +263,7 @@ func TestNotAdoptedNamesAFewObjects(t *testing.T) {
 
 func TestRBACCoversOnlyWhatTheApplierWrites(t *testing.T) {
 	t.Parallel()
-	managed := make(map[string]bool)
+	managed := map[string]bool{"/pods": true}
 	for kind, plural := range writablePlurals {
 		group, _, grouped := strings.Cut(kind.apiVersion, "/")
 		if !grouped {
@@ -255,14 +275,11 @@ func TestRBACCoversOnlyWhatTheApplierWrites(t *testing.T) {
 		for _, resource := range rule.Resources {
 			id := rule.APIGroups[0] + "/" + resource
 			if !managed[id] {
-				t.Errorf("%s is granted but never written, or granted twice", id)
+				t.Errorf("%s is granted but never used, or granted twice", id)
 			}
 			delete(managed, id)
 			verbs := strings.Join(rule.Verbs, ",")
-			want := "get,list,create,patch,delete"
-			if resource == "persistentvolumeclaims" {
-				want = "get,list,create"
-			}
+			want := cmp.Or(map[string]string{"persistentvolumeclaims": "get,list,create", "pods": "list"}[resource], "get,list,create,patch,delete")
 			if verbs != want {
 				t.Errorf("%s verbs = %s, want %s", id, verbs, want)
 			}
