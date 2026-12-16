@@ -38,14 +38,17 @@ func TestFeedHoldsTheReleasesTheInstallMayMoveTo(t *testing.T) {
 			for _, target := range res.Feed.Releases() {
 				versions = append(versions, target.Custom.Version)
 			}
-			if want := []string{"1.0.4", "1.0.2"}; !slices.Equal(versions, want) {
+			if want := []string{"1.0.4", "1.0.3", "1.0.2"}; !slices.Equal(versions, want) {
 				t.Fatalf("releases = %v, want %v", versions, want)
 			}
 			cand, err := res.Feed.Verify(t.Context(), targets["1.0.2"])
 			if err != nil || cand.Manifest.Version != "1.0.2" || cand.Digest != targets["1.0.2"].Digest() {
 				t.Errorf("Verify(1.0.2) = %s %s, %v", cand.Manifest.Version, cand.Digest, err)
 			}
-			for _, version := range []string{"1.0.0", "1.0.1", "1.0.3"} {
+			if _, err := res.Feed.Verify(t.Context(), targets["1.0.3"]); !PassedOverBySignedData(err) {
+				t.Errorf("Verify(1.0.3) = %v, want it passed over as revoked", err)
+			}
+			for _, version := range []string{"1.0.0", "1.0.1"} {
 				if _, err := res.Feed.Verify(t.Context(), targets[version]); err == nil || PassedOverBySignedData(err) {
 					t.Errorf("Verify(%s) = %v, want a refusal", version, err)
 				}

@@ -261,6 +261,23 @@ func TestOnlySignedDataMakesTheVerifierOfferAnOlderNeededRelease(t *testing.T) {
 	}
 }
 
+func TestANeededReleaseRevokedAfterItWasOfferedIsShownAsRevoked(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarnessAt100(t)
+	digest := h.publish("1.0.1", 2)
+	h.publish("1.0.2", 3, needsVersion("1.0.1"))
+	h.verifierPoll()
+	h.wantPromoted("1.0.1")
+	h.changeFeed(func(repo *testReleaseRepo) { repo.revoke(digest) })
+	h.verifierPoll()
+	status := getReleaseFromEnvtest(t, h.updaterNS, releaseverifier.ReleaseObjectName("1.0.1")).Status
+	if status.Phase != releaseverifier.PhaseRefused || status.Reason != string(releasetrust.ReasonRevoked) || status.Verified {
+		t.Errorf("the verifier shows 1.0.1 as %s (%s), verified %t, want Refused as revoked", status.Phase, status.Reason, status.Verified)
+	}
+	h.wantReleaseBlocked("1.0.2", "1.0.1: revoked")
+	h.wantApplied("1.0.0")
+}
+
 func (h *applierHarness) withholdProof(version string) {
 	h.t.Helper()
 	path, err := release.SigsumProofPath(release.ChannelStable, version)

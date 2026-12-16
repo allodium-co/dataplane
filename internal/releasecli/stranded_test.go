@@ -60,30 +60,30 @@ func TestStrandedByRevoking(t *testing.T) {
 			want:   []string{"1.0.2"},
 		},
 		"a release behind a stranded one": {
-			listed: []listedRelease{chainRelease("1.0.3", 4, 3), chainRelease("1.0.2", 3, 2), chainRelease("1.0.1", 2, 0)},
+			listed: []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.3", 4, 3), chainRelease("1.0.2", 3, 2), chainRelease("1.0.1", 2, 0)},
 			revoke: "1.0.1",
 			want:   []string{"1.0.2", "1.0.3"},
 		},
 		"another release still leads there": {
-			listed: []listedRelease{chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 0), chainRelease("1.0.3", 4, 2)},
+			listed: []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 0), chainRelease("1.0.3", 4, 2)},
 			revoke: "1.0.1",
 		},
 		"a newer replacement takes installs past it": {
-			listed: []listedRelease{chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 2), chainRelease("1.0.3", 4, 0)},
+			listed: []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 2), chainRelease("1.0.3", 4, 0)},
 			revoke: "1.0.1",
 		},
 		"a replacement that needs the revoked release too": {
-			listed: []listedRelease{chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 2), chainRelease("1.0.3", 4, 2)},
+			listed: []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 2), chainRelease("1.0.3", 4, 2)},
 			revoke: "1.0.1",
 			want:   []string{"1.0.2", "1.0.3"},
 		},
 		"a later patch of an older minor is no replacement": {
-			listed: []listedRelease{chainRelease("1.0.1", 2, 0), chainRelease("1.1.0", 3, 2), chainRelease("1.0.2", 4, 0)},
+			listed: []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 0), chainRelease("1.1.0", 3, 2), chainRelease("1.0.2", 4, 0)},
 			revoke: "1.0.1",
 			want:   []string{"1.1.0"},
 		},
 		"a newer release on another channel is no replacement": {
-			listed: []listedRelease{chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 2), onBeta(chainRelease("1.0.3", 4, 0))},
+			listed: []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 2), onBeta(chainRelease("1.0.3", 4, 0))},
 			revoke: "1.0.1",
 			want:   []string{"1.0.2"},
 		},
@@ -93,23 +93,37 @@ func TestStrandedByRevoking(t *testing.T) {
 			revoke:         "1.0.0",
 		},
 		"the other path was revoked before": {
-			listed:         []listedRelease{chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 0), chainRelease("1.0.3", 4, 2)},
+			listed:         []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 0), chainRelease("1.0.3", 4, 2)},
 			revokedEarlier: []string{"1.0.2"},
 			revoke:         "1.0.1",
 			want:           []string{"1.0.3"},
 		},
 		"the dependent is revoked": {
-			listed:         []listedRelease{chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 2)},
+			listed:         []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 2)},
 			revokedEarlier: []string{"1.0.2"},
 			revoke:         "1.0.1",
 		},
 		"another channel does not lead there": {
-			listed: []listedRelease{chainRelease("1.0.1", 2, 0), onBeta(chainRelease("1.0.2", 3, 0)), chainRelease("1.0.3", 4, 2)},
+			listed: []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 0), onBeta(chainRelease("1.0.2", 3, 0)), chainRelease("1.0.3", 4, 2)},
 			revoke: "1.0.1",
 			want:   []string{"1.0.3"},
 		},
 		"another channel is not stranded": {
 			listed: []listedRelease{onBeta(chainRelease("1.0.0", 1, 0)), chainRelease("1.0.1", 2, 0), onBeta(chainRelease("1.0.2", 3, 1))},
+			revoke: "1.0.1",
+		},
+		"the oldest release, which every install already has or is past": {
+			listed: []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 1), chainRelease("1.0.2", 3, 2)},
+			revoke: "1.0.0",
+		},
+		"installs on a release revoked before still need it": {
+			listed:         []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 2)},
+			revokedEarlier: []string{"1.0.0"},
+			revoke:         "1.0.1",
+			want:           []string{"1.0.2"},
+		},
+		"a release that needs less still leads there": {
+			listed: []listedRelease{chainRelease("1.0.0", 1, 0), chainRelease("1.0.1", 2, 0), chainRelease("1.0.2", 3, 1), chainRelease("1.0.3", 4, 2)},
 			revoke: "1.0.1",
 		},
 		"a digest that is not listed": {

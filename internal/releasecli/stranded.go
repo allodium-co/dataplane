@@ -104,26 +104,56 @@ func readListedReleases(repoDir string, targets map[string]*metadata.TargetFiles
 }
 
 func strandedByRevoking(digest release.Digest, listed []listedRelease, next release.RevocationList) []listedRelease {
+	revoked := slices.IndexFunc(listed, func(r listedRelease) bool { return r.digest == digest })
+	if revoked < 0 {
+		return nil
+	}
 	revokedEarlier := func(d release.Digest) bool { return d != digest && next.IsRevoked(d) }
-	after := releasesWithPath(listed, next.IsRevoked)
-	return slices.DeleteFunc(releasesWithPath(listed, revokedEarlier), func(r listedRelease) bool {
-		return r.digest == digest || slices.ContainsFunc(after, r.isOrIsReplacedBy)
-	})
+	var stranded []listedRelease
+	for _, installed := range listed {
+		if !installed.isOlderOnChannelOf(listed[revoked]) {
+			continue
+		}
+		after := reachableFrom(installed, listed, next.IsRevoked)
+		for _, r := range reachableFrom(installed, listed, revokedEarlier) {
+			if r.digest != digest && !slices.ContainsFunc(after, r.isOrIsReplacedBy) {
+				stranded = append(stranded, r)
+			}
+		}
+	}
+	return uniqueInOrder(stranded)
+}
+
+func reachableFrom(installed listedRelease, listed []listedRelease, isRevoked func(release.Digest) bool) []listedRelease {
+	newer := slices.DeleteFunc(slices.Clone(listed), func(r listedRelease) bool { return !installed.isOlderOnChannelOf(r) })
+	return extendPath([]listedRelease{installed}, newer, isRevoked)[1:]
+}
+
+func uniqueInOrder(releases []listedRelease) []listedRelease {
+	slices.SortFunc(releases, bySequence)
+	return slices.CompactFunc(releases, func(a, b listedRelease) bool { return a.digest == b.digest })
+}
+
+func bySequence(a, b listedRelease) int {
+	return cmp.Compare(a.manifest.Sequence, b.manifest.Sequence)
+}
+
+func (r listedRelease) isOlderOnChannelOf(other listedRelease) bool {
+	return r.manifest.Channel == other.manifest.Channel && r.manifest.Sequence < other.manifest.Sequence
 }
 
 func (r listedRelease) isOrIsReplacedBy(reachable listedRelease) bool {
-	newer := reachable.manifest.Channel == r.manifest.Channel &&
-		reachable.manifest.Sequence > r.manifest.Sequence &&
+	newer := r.isOlderOnChannelOf(reachable) &&
 		releasetrust.VersionMeets(reachable.manifest.Version, r.manifest.Version)
 	return reachable.digest == r.digest || newer
 }
 
 func releasesWithPath(listed []listedRelease, isRevoked func(release.Digest) bool) []listedRelease {
-	ascending := slices.SortedFunc(slices.Values(listed), func(a, b listedRelease) int {
-		return cmp.Compare(a.manifest.Sequence, b.manifest.Sequence)
-	})
-	var reached []listedRelease
-	for _, r := range ascending {
+	return extendPath(nil, listed, isRevoked)
+}
+
+func extendPath(reached, listed []listedRelease, isRevoked func(release.Digest) bool) []listedRelease {
+	for _, r := range slices.SortedFunc(slices.Values(listed), bySequence) {
 		if !isRevoked(r.digest) && hasPath(r.manifest, reached) {
 			reached = append(reached, r)
 		}
