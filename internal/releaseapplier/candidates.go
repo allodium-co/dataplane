@@ -3,6 +3,7 @@ package releaseapplier
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/allodium-co/dataplane/internal/releasetrust"
@@ -82,23 +83,24 @@ func (s *session) earlierReplacements(sel selection) []work {
 }
 
 func (s *session) installEarlierReplacement(ctx context.Context, sel selection) (outcome, bool, error) {
-	replacements := s.earlierReplacements(sel)
+	replacements := slices.DeleteFunc(s.earlierReplacements(sel), func(w work) bool {
+		return s.refusedAsRollback(ctx, w)
+	})
 	if len(replacements) == 0 {
 		return outcome{}, false, nil
 	}
-	result, err := s.tryInOrder(ctx, replacements)
-	if err != nil || result.phase != PhaseBlocked {
-		return result, true, err
-	}
-	if result.reason == string(releasetrust.ReasonRollback) {
-		return outcome{}, false, nil
-	}
-	result, err = s.applyFactsBehind(ctx, result)
+	result, err := s.installPromoted(ctx, replacements)
 	return result, true, err
 }
 
+func (s *session) refusedAsRollback(ctx context.Context, w work) bool {
+	_, err := s.verify(ctx, w)
+	var refusal *blockedError
+	return errors.As(err, &refusal) && refusal.reason == string(releasetrust.ReasonRollback)
+}
+
 func (s *session) replacementsFor(unfinished work, sel selection) []work {
-	return slices.DeleteFunc(s.candidates(sel), func(w work) bool {
+	return slices.DeleteFunc(slices.Concat(s.candidates(sel), s.earlierReplacements(sel)), func(w work) bool {
 		return w.sequence <= unfinished.sequence || s.guardHalfInstalled(w) != nil
 	})
 }

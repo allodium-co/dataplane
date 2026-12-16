@@ -365,3 +365,33 @@ func TestRevokedReleaseGivesWayToTheReplacementItsRevocationAllows(t *testing.T)
 	h.revokeDigest(digest)
 	h.wantApplied("1.1.1")
 }
+
+func harnessOnRevokedRelease(t *testing.T, minReplacement int64) *harness {
+	t.Helper()
+	h := newHarness(t, installing("1.1.0"))
+	digest := h.publish("1.1.0", 99)
+	h.wantApplied("1.1.0")
+	h.feed.revoke(release.Revocation{Digest: release.Digest(digest), MinReplacementSequence: minReplacement, Reason: "bad", RevokedAt: h.clock.Now().Format(time.RFC3339)})
+	return h
+}
+
+func TestHeldReplacementForARevokedReleaseGivesWayToTheNext(t *testing.T) {
+	t.Parallel()
+	h := harnessOnRevokedRelease(t, 5)
+	digest := h.publish("1.1.1", 13)
+	h.crashOn(http.MethodPatch, webPath)
+	h.feed.writeHold(release.Digest(digest))
+	h.wantBlocked(string(releasetrust.ReasonHeld))
+	h.publish("1.1.2", 14)
+	h.wantApplied("1.1.2")
+}
+
+func TestReplacementBelowTheRevocationsFloorHidesNoOther(t *testing.T) {
+	t.Parallel()
+	h := harnessOnRevokedRelease(t, 11)
+	h.publish("1.3.0", 10)
+	digest := h.publish("1.1.1", 11, withManifest(irreversible))
+	h.wantBlocked(ReasonApprovalMissing)
+	h.approve(digest)
+	h.wantApplied("1.1.1")
+}
