@@ -62,6 +62,9 @@ func (s *session) enterStep(ctx context.Context, index int, name string) error {
 		op.BlockedReason = ""
 		op.LastBlockedUID = ""
 	}
+	if s.stepAge() < 0 {
+		op.StepStartedAt = formatTime(s.cfg.Now())
+	}
 	return s.persist(ctx)
 }
 

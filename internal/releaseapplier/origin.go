@@ -9,14 +9,6 @@ import (
 
 const OriginAnnotation = "allodium.io/updated-from"
 
-func (s *session) updateStartedFromApplied(running runningVersions, verified verifiedRelease) bool {
-	if len(running.origins) == 0 {
-		return s.appliedIsConfirmed(running, verified)
-	}
-	applied := s.state.Status.Applied
-	return applied != nil && verified.installedManifest != nil && running.onlyOrigin() == applied.Digest
-}
-
 func (s *session) appliedIsConfirmed(running runningVersions, verified verifiedRelease) bool {
 	applied, signed := s.state.Status.Applied, verified.installedManifest
 	return applied != nil && signed != nil && signed.Version == applied.Version && running.isOnly(applied.Version)
@@ -44,6 +36,18 @@ func (v runningVersions) describeOrigins() string {
 		return fmt.Sprintf("no workload carries the annotation %s, and %s", OriginAnnotation, v)
 	}
 	return fmt.Sprintf("the workloads carry the annotation %s with %s", OriginAnnotation, strings.Join(v.origins, ", "))
+}
+
+func (s *session) finishUpdateLeftOpen(ctx context.Context, sel selection) (outcome, bool, error) {
+	if s.state.Status.Applied == nil || s.state.Status.Operation != nil {
+		return outcome{}, false, nil
+	}
+	running, err := s.runningVersions(ctx)
+	if err != nil || len(running.origins) == 0 {
+		return outcome{}, false, err
+	}
+	result, err := s.resume(ctx, s.appliedWork(), sel)
+	return result, true, err
 }
 
 func (s *session) removeOrigins(ctx context.Context) error {

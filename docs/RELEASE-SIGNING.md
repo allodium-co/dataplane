@@ -345,7 +345,8 @@ What the setting does:
 - **It does not lift** what was recorded for the pinned root itself, or for an
   earlier root whose record names the pinned root as its active root.
 - **It never allows a downgrade.** A release with a lower version than the applied
-  one stays refused under every root.
+  one stays refused under every root. The same version with another digest needs an
+  approval under `manual` (see "What the mark decides" below).
 - **It ends** when the first release is applied under the pinned root. From then
   on the status says the setting is not needed and should be removed. It names
   one root, so it never carries over to the next one.
@@ -500,7 +501,7 @@ release.
 
 | Reason | Meaning | What to do |
 |---|---|---|
-| `point_of_no_return` | The update started a migration that cannot be undone. | Install a newer release, or fix the cause and try the failed one again. |
+| `point_of_no_return` | The update started a migration that cannot be undone, or a mark shows that another release than the recorded one was installed here. | Install a newer release, or fix the cause and try the failed one again. |
 | `origin_not_shown` | The cluster does not prove which release the update started from. | The same. Once a rollback has started and is `Blocked` with this reason, only a newer release helps. |
 | `revoked`, `held` | The old release may not be installed. | Wait for a newer release, or until the hold ends. |
 | `cosignature_missing` | No `ReleaseApproval` with a valid cosignature exists for the old release. | Create it again. The rollback then goes on by itself. |
@@ -525,9 +526,16 @@ From then on the update is not rolled back, also when the Job did not start or
 failed.
 
 A migration that the old release already had does not count. The applier relies
-on that only when the workloads and the signed feed confirm which release the
-update started from. Otherwise, and on a first install, every migration of these
-classes counts.
+on that only when the platform carries marks, every mark names exactly the
+release in `status.applied`, and the signed feed has that release. Otherwise,
+and on a first install, every migration of these classes counts.
+
+**No way back after a completed update.** Each time a release completes, also
+after a change of settings or a rollback, the applier marks every Deployment and
+StatefulSet with that release, whether it had a migration or not. An install
+taken over from Helm is marked while it is taken over. So once an update has
+completed, the cluster itself shows that older releases are no longer allowed,
+and an edited `PlatformState` does not change that.
 
 **The annotations.**
 
@@ -536,8 +544,9 @@ classes counts.
   started from, `sha256:` and 64 lowercase hex digits. It is never on the pods,
   so adding or removing it restarts nothing. The applier removes it before it
   records a release as applied.
-- `allodium.io/no-return-from` on the Deployments, StatefulSets and Jobs of the
-  platform: the release whose migration cannot be undone, as
+- `allodium.io/no-return-from` on the Deployments and StatefulSets of the
+  platform, and on Jobs with a migration that cannot be undone: the release that
+  was installed here last, or that started such a migration, as
   `<version>@<manifest digest>`. Before the applier removes what a release no
   longer has, it copies the marks to every Deployment and StatefulSet. If they
   name different releases, each gets all the names, with commas between them.
@@ -548,14 +557,22 @@ classes counts.
 
 - A rollback needs every mark to name exactly the release to go back to.
 - Anything else the applier installs, also a change of settings, must for every
-  mark be the release it names or have a higher version. A rebuild of the same
-  version with another digest is refused. The reason is `point_of_no_return`.
+  mark be the release it names or have a higher version. The reason is
+  `point_of_no_return`.
+- The same version with another digest is refused too, also when it was signed
+  again under a new root. To install it, set the policy to `manual` and
+  `release_version` to that version, and create a `ReleaseApproval` for exactly
+  that release. A higher version needs none of this.
 - A mark that does not name a release stops every install and every rollback. An
   administrator has to remove the annotation.
 
-Each time a release completes, the applier rewrites the marks that exist to that
-release. It does so only when that version is the only one that runs. A
-completion never adds a mark where there was none.
+A completed release replaces the marks of earlier ones, also on Jobs that have
+one. The applier writes them only when that version is the only one that runs.
+
+**An update that the record does not know.** When workloads still carry
+`allodium.io/updated-from` but the `PlatformState` shows no unfinished update,
+the applier installs the release in `status.applied` again, with all its steps
+and the watch period. Only then does it remove the annotation.
 
 **An older release by hand.** When the `PlatformState` is intact, the applier
 never installs a release with a lower version than the applied one, also not
@@ -573,20 +590,28 @@ one, unless the policy is `manual`, `release_version` names it, and a
   workload without it goes unnoticed when no workload carries
   `allodium.io/updated-from`. When no workload shows a version and none carries
   that annotation, there is no rollback.
-- Once an administrator names the older release under `manual` and it has an
-  approval, also one from before the migration, an edited `PlatformState` can
-  make the applier install it over the migration.
-- The marks rely on the rule that only the applier writes the status of the
+- Under `manual`, an administrator can still name an older release. When that
+  release has an approval, also one from before a migration, an edited
+  `PlatformState` can make the applier install it over the newer one.
+- The applier relies on the rule that only it writes the status of the
   `PlatformState` (see "Repairing the applier's record" below). Whoever gets
-  around that rule can make a migration run without a mark. An older release that
-  still has a `ReleaseApproval` can then be installed over it. Delete approvals
-  of releases you no longer want to go back to. With cosign keys configured, also
-  a rollback needs the approval of the old release.
-- A mark can stop a rollback that would have been safe: when only some workloads
-  were marked and the migration never ran, when the applier stopped between the
-  mark and the Job, or when the marks were not rewritten because another version
-  still ran. It never allows a wrong one. To go on, install a release with a
-  higher version, or let an administrator remove the annotation.
+  around that rule can keep an update open, by editing the record again and
+  again or by claiming that the update is unfinished or failed. While it is
+  open, they can force the old release back, but never past a mark: not once a
+  migration that cannot be undone has started, and not once the update has
+  completed. The status does not stay `Idle` while an update is held open.
+- A completion writes no mark when no workload shows a version, or when another
+  version still runs. An older mark then stays. It can stop a later rollback that
+  would have been safe.
+- A mark can also stop a safe rollback when only some workloads were marked and
+  the migration never ran, or when the applier stopped between the mark and the
+  Job. It never allows a wrong one. To go on, install a release with a higher
+  version, or let an administrator remove the annotation.
+- Run one replica of the applier. The lock that keeps a second one out is part of
+  the `PlatformState`. If someone forges it and two appliers run at once, one may
+  overwrite a mark of the other. This case is not tested.
+- Delete approvals of releases you no longer want to go back to. With cosign keys
+  configured, also a rollback needs the approval of the old release.
 
 ## Repairing the applier's record
 
@@ -672,8 +697,9 @@ The applier then forgets every floor and feed record. Until it has read the feed
 again, it no longer notices a feed that serves older data or an older release
 list. That is why a backup is better.
 
-Without a record, a release older than the one that runs always needs a
-`ReleaseApproval`. A newer one needs it when it has a migration that cannot be
+Without a record, the marks still refuse a release older than the one that runs,
+unless the policy is `manual`, `release_version` names it, and it has a
+`ReleaseApproval`. A newer one needs an approval when it has a migration that cannot be
 undone, and always under the `approve` and `patch-auto` policies.
 
 ### Limits

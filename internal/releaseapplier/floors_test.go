@@ -269,6 +269,10 @@ func TestUnrelatedRootMaySignTheAppliedVersionAgainOnlyWhenTold(t *testing.T) {
 	h.wantNoPlatformWrites()
 
 	h.resetFloorForPinnedRoot()
+	h.wantBlocked(ReasonPointOfNoReturn)
+	h.wantNoPlatformWrites()
+
+	h.approveAs("1.1.0", reissued)
 	if status := h.wantApplied("1.1.0"); status.Applied.Digest != reissued || status.Applied.RootFingerprint != h.applier.pinned {
 		t.Errorf("applied = %+v, want the release the new root signed", status.Applied)
 	}

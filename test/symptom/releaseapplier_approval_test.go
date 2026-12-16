@@ -227,7 +227,7 @@ func TestAnEmptiedStatusDoesNotLeadBackToAnOlderRelease(t *testing.T) {
 				*status = releaseapplier.PlatformStatus{Phase: releaseapplier.PhaseIdle}
 			})
 			h.restart(installing("1.0.0"))
-			if status := h.wantRefused(releaseapplier.ReasonApprovalMissing); status.Applied != nil || !strings.Contains(status.Message, "1.1.0") {
+			if status := h.wantRefused(releaseapplier.ReasonPointOfNoReturn); status.Applied != nil || !strings.Contains(status.Message, "1.1.0") {
 				t.Errorf("applied = %+v message = %q, want nothing applied and what runs named", status.Applied, status.Message)
 			}
 			h.wantPlatform(before)

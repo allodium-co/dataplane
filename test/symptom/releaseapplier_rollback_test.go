@@ -37,6 +37,7 @@ type apiCall struct {
 	contentType string
 	name        string
 	body        string
+	dryRun      bool
 }
 
 func (c apiCall) writesPlatform() bool {
@@ -82,7 +83,7 @@ func (h *applierHarness) refuseCalls(refuse func(call apiCall) bool) {
 		req.Body = io.NopCloser(bytes.NewReader(raw))
 		var object kubeObject
 		_ = json.Unmarshal(raw, &object)
-		if refuse(apiCall{verb: req.Method, path: req.URL.Path, contentType: req.Header.Get("Content-Type"), name: object.Metadata.Name, body: string(raw)}) {
+		if refuse(apiCall{verb: req.Method, path: req.URL.Path, contentType: req.Header.Get("Content-Type"), name: object.Metadata.Name, body: string(raw), dryRun: req.URL.Query().Has("dryRun")}) {
 			http.Error(w, `{"message":"the API server went away"}`, http.StatusServiceUnavailable)
 			return
 		}
@@ -187,10 +188,8 @@ func (h *applierHarness) workloads() []kubeObject {
 
 func (h *applierHarness) wantWorkloadsOf(version string) {
 	h.t.Helper()
+	h.wantWorkloadsLabelled(version)
 	for _, workload := range h.workloads() {
-		if label := workload.Metadata.Labels["helm.sh/chart"]; label != "app-"+version {
-			h.t.Errorf("Deployment %s carries %q, want app-%s", workload.Metadata.Name, label, version)
-		}
 		if origin, marked := workload.Metadata.Annotations[releaseapplier.OriginAnnotation]; marked {
 			h.t.Errorf("Deployment %s still carries origin %s", workload.Metadata.Name, origin)
 		}
@@ -275,6 +274,7 @@ func TestUpdateThatNeverBecomesReadyIsRolledBackOnce(t *testing.T) {
 func TestUpdateThatFailsBeforeItChangesAnythingIsRolledBack(t *testing.T) {
 	t.Parallel()
 	h := newUpdateHarness(t)
+	h.observeWorkloads()
 	web := h.get(deploymentResource, h.computeNS, "web").Metadata
 	h.offer("1.1.0", 2, migratingFirst)
 	h.failMigrate()
@@ -441,7 +441,7 @@ func TestEditedRecordDoesNotRollBackToAnotherRelease(t *testing.T) {
 		h, older := setUp(t)
 		h.failUpdate("1.1.0", 3)
 		claimOlder(h, older)
-		h.wantHalted(releaseapplier.ReasonOriginNotShown, h.platform())
+		h.wantHalted(releaseapplier.ReasonPointOfNoReturn, h.platform())
 	})
 	t.Run("edited before the update started", func(t *testing.T) {
 		t.Parallel()
@@ -449,7 +449,7 @@ func TestEditedRecordDoesNotRollBackToAnotherRelease(t *testing.T) {
 		h.offer("1.1.0", 3)
 		claimOlder(h, older)
 		h.failMigrate()
-		h.wantHalted(releaseapplier.ReasonOriginNotShown, h.platform())
+		h.wantHalted(releaseapplier.ReasonPointOfNoReturn, h.platform())
 	})
 	t.Run("edited before an update that fails before it changes anything", func(t *testing.T) {
 		t.Parallel()
@@ -457,7 +457,7 @@ func TestEditedRecordDoesNotRollBackToAnotherRelease(t *testing.T) {
 		h.offer("1.1.0", 3, migratingFirst)
 		claimOlder(h, older)
 		h.failMigrate()
-		h.wantHalted(releaseapplier.ReasonOriginNotShown, h.platform())
+		h.wantHalted(releaseapplier.ReasonPointOfNoReturn, h.platform())
 	})
 	onlyDigest := func(h *applierHarness, older releaseapplier.AppliedRelease) {
 		h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Digest = older.Digest })
@@ -469,7 +469,7 @@ func TestEditedRecordDoesNotRollBackToAnotherRelease(t *testing.T) {
 		onlyDigest(h, older)
 		h.failMigrate()
 		claimOlder(h, older)
-		h.wantHalted(releaseapplier.ReasonOriginNotShown, h.platform())
+		h.wantHalted(releaseapplier.ReasonPointOfNoReturn, h.platform())
 	})
 	t.Run("edited so that the running release counts as an update", func(t *testing.T) {
 		t.Parallel()
@@ -484,7 +484,7 @@ func TestEditedRecordDoesNotRollBackToAnotherRelease(t *testing.T) {
 			t.Fatalf("control: operation = %+v, want 1.0.1 installed over itself", op)
 		}
 		claimOlder(h, older)
-		h.wantHalted(releaseapplier.ReasonOriginNotShown, h.platform())
+		h.wantHalted(releaseapplier.ReasonPointOfNoReturn, h.platform())
 	})
 	t.Run("control: the genuine record", func(t *testing.T) {
 		t.Parallel()
@@ -858,8 +858,8 @@ func TestMarkerOfAMigrationOutlivesALaterApplyOfTheWorkload(t *testing.T) {
 	h := newUpdateHarness(t)
 	genuine := *h.status().Applied
 	before := h.get(deploymentResource, h.computeNS, "web").Metadata
-	if len(before.Annotations) != 0 {
-		t.Fatalf("control: web carries %v, want no annotations to add to", before.Annotations)
+	if mark := before.Annotations[releaseapplier.NoReturnAnnotation]; len(before.Annotations) != 1 || mark != "1.0.0@"+genuine.Digest {
+		t.Fatalf("control: web carries %v, want only the mark of 1.0.0", before.Annotations)
 	}
 	digest := h.offer("1.1.0", 2, contracting, migratingFirst)
 	h.approve("1.1.0", digest, "")

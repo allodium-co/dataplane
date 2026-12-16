@@ -129,6 +129,7 @@ func (k *fakeKubelet) playDeployment(ctx context.Context, deployment kubeObject,
 	if k.hasPlayed(key, fate) {
 		return nil
 	}
+	delete(k.running, deployment.Metadata.UID)
 	if err := k.startRevision(ctx, deployment, revision); err != nil {
 		return err
 	}

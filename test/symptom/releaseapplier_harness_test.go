@@ -197,6 +197,7 @@ type fakeKubelet struct {
 	namespaces   []string
 	rolloutDelay time.Duration
 	firstSeen    map[string]time.Time
+	running      map[string]string
 	now          func() time.Time
 	played       map[string]string
 
@@ -317,6 +318,13 @@ func (k *fakeKubelet) rollOut(ctx context.Context, resource kubeResource, worklo
 	if workload.Status.ObservedGeneration == workload.Metadata.Generation && workload.Status.AvailableReplicas == replicas {
 		return nil
 	}
+	template, err := k.podTemplate(ctx, resource, workload)
+	if err != nil {
+		return err
+	}
+	if k.running[workload.Metadata.UID] == template && workload.Status.AvailableReplicas == replicas {
+		return k.patchStatus(ctx, resource, workload, map[string]any{"observedGeneration": workload.Metadata.Generation})
+	}
 	revision := fmt.Sprintf("%s@%d", workload.Metadata.UID, workload.Metadata.Generation)
 	if _, seen := k.firstSeen[revision]; !seen {
 		k.firstSeen[revision] = time.Now()
@@ -327,6 +335,7 @@ func (k *fakeKubelet) rollOut(ctx context.Context, resource kubeResource, worklo
 	if err := k.record(ctx, resource.kind+"/"+workload.Metadata.Name, workload.Metadata.Namespace); err != nil {
 		return err
 	}
+	k.running[workload.Metadata.UID] = template
 	return k.patchStatus(ctx, resource, workload, map[string]any{
 		"observedGeneration": workload.Metadata.Generation,
 		"replicas":           replicas,
@@ -334,6 +343,19 @@ func (k *fakeKubelet) rollOut(ctx context.Context, resource kubeResource, worklo
 		"readyReplicas":      replicas,
 		"availableReplicas":  replicas,
 	})
+}
+
+func (k *fakeKubelet) podTemplate(ctx context.Context, resource kubeResource, workload kubeObject) (string, error) {
+	body, st, err := k.cluster.admin.Get(ctx, resource.item(workload.Metadata.Namespace, workload.Metadata.Name))
+	if err != nil || st != http.StatusOK {
+		return "", fmt.Errorf("get %s %s: HTTP %d, %w", resource.kind, workload.Metadata.Name, st, err)
+	}
+	var live map[string]any
+	if err := json.Unmarshal(body, &live); err != nil {
+		return "", err
+	}
+	template, err := json.Marshal(at(live, "spec", "template"))
+	return string(template), err
 }
 
 func (k *fakeKubelet) patchStatus(ctx context.Context, resource kubeResource, object kubeObject, status map[string]any) error {
@@ -413,7 +435,7 @@ func newApplierHarnessOnRoot(t *testing.T, mode releasetrust.LogProofMode, confi
 	upsertInstallConfigMap(t, h.updaterNS, h.facts, true)
 
 	h.serveNewRoot(mode)
-	h.kubelet = &fakeKubelet{cluster: h.cluster, namespaces: h.platformNamespaces(), firstSeen: map[string]time.Time{}, migrateFate: "Complete", now: h.clock.Now, played: map[string]string{}, podFates: map[string]podFate{}}
+	h.kubelet = &fakeKubelet{cluster: h.cluster, namespaces: h.platformNamespaces(), firstSeen: map[string]time.Time{}, running: map[string]string{}, migrateFate: "Complete", now: h.clock.Now, played: map[string]string{}, podFates: map[string]podFate{}}
 
 	h.cfg = releaseapplier.Config{
 		PinnedRoot:       h.repo.pinnedRoot,
@@ -899,8 +921,32 @@ func (h *applierHarness) wantEnded(phase releaseapplier.Phase, reason string) re
 	return status
 }
 
+func (h *applierHarness) observeWorkloads() {
+	h.t.Helper()
+	for _, ns := range h.platformNamespaces() {
+		for _, resource := range []kubeResource{deploymentResource, statefulResource} {
+			eventually(h.t, "every "+resource.kind+" in "+ns+" observed", func(ctx context.Context) bool {
+				workloads, err := h.list(ctx, resource, ns)
+				if err != nil {
+					h.t.Fatal(err)
+				}
+				pending := slices.DeleteFunc(workloads, func(workload kubeObject) bool {
+					return workload.Status.ObservedGeneration == workload.Metadata.Generation
+				})
+				for _, workload := range pending {
+					if err := h.kubelet.rollOut(ctx, resource, workload); err != nil {
+						h.t.Fatal(err)
+					}
+				}
+				return len(pending) == 0
+			})
+		}
+	}
+}
+
 func (h *applierHarness) platform() map[string]string {
 	h.t.Helper()
+	h.observeWorkloads()
 	return h.versions(h.platformNamespaces()...)
 }
 

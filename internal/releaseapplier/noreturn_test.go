@@ -107,38 +107,36 @@ func TestMigrationsWithoutReturn(t *testing.T) {
 		{ID: "0003", Class: release.MigrationIrreversible},
 	}}
 	signed := &release.Manifest{Version: "1.0.0", Migrations: manifest.Migrations[:2]}
-	applied := &AppliedRelease{Version: "1.0.0", Digest: "old"}
-	runs := func(origin string, versions ...string) runningVersions {
-		if origin == "" {
-			return runningVersions{ascending: versions}
-		}
-		return runningVersions{ascending: versions, origins: []string{origin}}
-	}
+	old, other := digestOf("a"), digestOf("e")
+	applied := &AppliedRelease{Version: "1.0.0", Digest: old}
 	all, pending := []string{"0002", "0003"}, []string{"0003"}
 	cases := map[string]struct {
 		applied *AppliedRelease
 		signed  *release.Manifest
-		running runningVersions
+		markers []string
 		want    []string
 	}{
-		"the only release that runs":                                        {applied, signed, runs("", "1.0.0"), pending},
-		"the release the workloads name":                                    {applied, signed, runs("old", "1.0.0", "1.1.0"), pending},
-		"a first install":                                                   {nil, nil, runs(""), all},
-		"an emptied record":                                                 {nil, nil, runs("old", "1.0.0"), all},
-		"a digest the feed does not have":                                   {applied, nil, runs("", "1.0.0"), all},
-		"a version with another's digest":                                   {&AppliedRelease{Version: "1.0.1", Digest: "old"}, signed, runs("", "1.0.1"), all},
-		"another release runs":                                              {applied, signed, runs("", "1.0.1"), all},
-		"another release runs too":                                          {applied, signed, runs("", "1.0.0", "1.0.1"), all},
-		"the workloads name another origin":                                 {applied, signed, runs("other", "1.0.1"), all},
-		"an origin without a signed record":                                 {applied, nil, runs("old", "1.0.0"), all},
-		"the workloads name another origin than the only release that runs": {applied, signed, runs("other", "1.0.0"), all},
+		"every marker names the applied release": {applied, signed, []string{markerOf("1.0.0", old), markerOf("1.0.0", old)}, pending},
+		"no marker":                              {applied, signed, nil, all},
+		"a marker of another release":            {applied, signed, []string{markerOf("1.1.0", other)}, all},
+		"one marker of another release":          {applied, signed, []string{markerOf("1.0.0", old), markerOf("1.1.0", other)}, all},
+		"a marker that names both":               {applied, signed, []string{markerOf("1.0.0", old) + "," + markerOf("1.1.0", other)}, all},
+		"a marker that cannot be read":           {applied, signed, []string{markerOf("1.0.0", old), "x"}, all},
+		"a rebuild of the same version":          {applied, signed, []string{markerOf("1.0.0", other)}, all},
+		"a digest the feed does not have":        {applied, nil, []string{markerOf("1.0.0", old)}, all},
+		"an emptied record":                      {nil, nil, []string{markerOf("1.0.0", old)}, all},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			s := &session{state: PlatformState{Status: PlatformStatus{Applied: tc.applied}}}
+			var markers []noReturnMarker
+			for _, marker := range tc.markers {
+				read, _ := readNoReturnMarker(ownedObject{live: map[string]any{"metadata": map[string]any{"annotations": map[string]any{NoReturnAnnotation: marker}}}})
+				markers = append(markers, read)
+			}
 			var got []string
-			for _, migration := range migrationsWithoutReturn(manifest, s.installedBefore(tc.running, verifiedRelease{installedManifest: tc.signed})) {
+			for _, migration := range migrationsWithoutReturn(manifest, s.installedBefore(markers, verifiedRelease{installedManifest: tc.signed})) {
 				got = append(got, migration.ID)
 			}
 			if !slices.Equal(got, tc.want) {
@@ -371,7 +369,7 @@ func TestRecordEditedToShowTheUpdateAsFinishedStillMarksItsMigration(t *testing.
 	u := newContractingUpdate(t)
 	u.approveAs("1.0.0", u.old)
 	u.crashOn(http.MethodDelete, migratePath)
-	u.wantMarkers(map[string]string{webPath: "", migratePath: ""})
+	u.wantMarkers(map[string]string{webPath: markerOf("1.0.0", u.old), migratePath: ""})
 	u.wantStillRunning("1.1.0")
 	u.editStatus(func(status *PlatformStatus) {
 		finished := *u.before.Applied
@@ -487,7 +485,7 @@ func TestDifferentMarkersAreCopiedTogether(t *testing.T) {
 	h.wantMarkers(map[string]string{webPath: both, deploymentsPath + "/api": both, deploymentsPath + "/worker": both})
 }
 
-func TestCompletionRewritesOnlyMarkersThatExist(t *testing.T) {
+func TestCompletionMarksEveryWorkloadAndTheJobsThatWereMarked(t *testing.T) {
 	t.Parallel()
 	t.Run("an update, a settings change and a later update", func(t *testing.T) {
 		t.Parallel()
@@ -502,15 +500,15 @@ func TestCompletionRewritesOnlyMarkersThatExist(t *testing.T) {
 		u.wantApplied("1.2.0")
 		u.wantMarkers(map[string]string{webPath: markerOf("1.2.0", digest), migratePath: ""})
 	})
-	t.Run("none without one", func(t *testing.T) {
+	t.Run("without a migration", func(t *testing.T) {
 		t.Parallel()
 		h := newHarness(t)
-		h.publish("1.0.0", 1)
+		first := h.publish("1.0.0", 1)
 		h.wantApplied("1.0.0")
-		h.wantMarkers(map[string]string{webPath: "", migratePath: ""})
-		h.publish("1.1.0", 2)
+		h.wantMarkers(map[string]string{webPath: markerOf("1.0.0", first), migratePath: ""})
+		second := h.publish("1.1.0", 2)
 		h.wantApplied("1.1.0")
-		h.wantMarkers(map[string]string{webPath: "", migratePath: ""})
+		h.wantMarkers(map[string]string{webPath: markerOf("1.1.0", second), migratePath: ""})
 	})
 	t.Run("an adoption", func(t *testing.T) {
 		t.Parallel()

@@ -276,7 +276,14 @@ func (s *session) show(result outcome) {
 	status.Target = result.target
 }
 
+func (s *session) forgetFailureOfNothing() {
+	if s.state.Status.Operation == nil {
+		s.state.Status.Failure = nil
+	}
+}
+
 func (s *session) reconcile(ctx context.Context) (outcome, error) {
+	s.forgetFailureOfNothing()
 	if err := cmp.Or(checkTrustRecord(s.state.Status), checkRollbackRecord(s.state.Status)); err != nil {
 		return blockedOutcome(err, nil)
 	}
@@ -309,6 +316,9 @@ func (s *session) reconcileReleases(ctx context.Context) (outcome, error) {
 func (s *session) reconcileOffers(ctx context.Context, filter releaseFilter, sel selection) (outcome, error) {
 	if resumed, ok := s.resumableOperation(); ok {
 		return s.resume(ctx, resumed, sel)
+	}
+	if result, settled, err := s.finishUpdateLeftOpen(ctx, sel); settled || err != nil {
+		return result, err
 	}
 	if candidates := s.candidates(sel); len(candidates) > 0 {
 		return s.installPromoted(ctx, candidates)
@@ -467,7 +477,7 @@ func (s *session) install(ctx context.Context, plan plannedRelease) error {
 	if err := s.removeOrigins(ctx); err != nil {
 		return err
 	}
-	return s.rewriteMarkersTo(ctx, plan)
+	return s.markCompleted(ctx, plan)
 }
 
 func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
@@ -499,11 +509,15 @@ func (s *session) plan(ctx context.Context, verified verifiedRelease) (plannedRe
 	if err != nil {
 		return plannedRelease{}, err
 	}
+	markers, err := s.noReturnMarkers(ctx)
+	if err != nil {
+		return plannedRelease{}, err
+	}
 	plan := plannedRelease{
 		verifiedRelease: verified,
 		objects:         objects,
 		origin:          s.originToWrite(running, verified),
-		withoutReturn:   migrationsWithoutReturn(verified.manifest, s.installedBefore(running, verified)),
+		withoutReturn:   migrationsWithoutReturn(verified.manifest, s.installedBefore(markers, verified)),
 	}
 	return plan, s.preflight(ctx, &plan)
 }

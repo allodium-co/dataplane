@@ -512,7 +512,14 @@ func (s *session) tryTakeOver(ctx context.Context, plan plannedRelease, obj rele
 	if err != nil {
 		return fmt.Errorf("take over %s: %w", key, err)
 	}
-	return s.deps.Cluster.Patch(ctx, key, patch)
+	return s.deps.Cluster.Patch(ctx, key, append(patch, markTakenOver(key, live, plan)...))
+}
+
+func markTakenOver(key objectKey, live map[string]any, plan plannedRelease) []patchOperation {
+	if !isScalable(key) {
+		return nil
+	}
+	return addAnnotation(live, NoReturnAnnotation, plan.marker())
 }
 
 func (s *session) checkStillAdoptable(ctx context.Context, plan plannedRelease, obj releaseverifier.RenderedObject, live map[string]any) error {

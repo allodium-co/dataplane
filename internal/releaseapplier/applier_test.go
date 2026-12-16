@@ -30,8 +30,8 @@ func TestFirstReleaseIsApplied(t *testing.T) {
 		"PATCH " + webPath,
 	}
 	writes := h.api.platformWrites()
-	if len(writes) != len(want) || writes[len(writes)-1] != "POST "+jobsPath {
-		t.Errorf("writes = %v, want the applies followed by the Job", writes)
+	if len(writes) != len(want)+1 || !slices.Equal(writes[len(want)-1:], []string{"POST " + jobsPath, "PATCH " + webPath}) {
+		t.Errorf("writes = %v, want the applies, the Job and then the mark", writes)
 	}
 	for _, write := range want {
 		h.wantWritten(write, true)
@@ -48,7 +48,7 @@ func TestFirstReleaseIsApplied(t *testing.T) {
 	if len(status.Floors) != 1 || status.Floors[0].Digest != digest || status.Floors[0].Sequence != 1 {
 		t.Errorf("floors = %+v", status.Floors)
 	}
-	web := h.api.lastBody(http.MethodPatch, webPath)
+	web := h.api.applies(webPath)[0]
 	if text(web, "metadata", "labels", releaseverifier.OwnerLabelKey) != releaseverifier.OwnerLabelValue {
 		t.Errorf("object metadata = %v, want the owner label", web["metadata"])
 	}

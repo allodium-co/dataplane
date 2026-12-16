@@ -164,12 +164,12 @@ func (s *session) factsWork() (work, bool) {
 	if status.Applied == nil || (status.Applied.ConfigHash == s.facts.Hash && status.Operation == nil) {
 		return work{}, false
 	}
-	return work{
-		trigger:  TriggerFacts,
-		version:  status.Applied.Version,
-		sequence: status.Applied.Sequence,
-		digest:   status.Applied.Digest,
-	}, true
+	return s.appliedWork(), true
+}
+
+func (s *session) appliedWork() work {
+	applied := s.state.Status.Applied
+	return work{trigger: TriggerFacts, version: applied.Version, sequence: applied.Sequence, digest: applied.Digest}
 }
 
 func (s *session) appliedSequence() int64 {
