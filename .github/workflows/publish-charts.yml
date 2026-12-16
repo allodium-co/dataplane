@@ -1385,8 +1385,10 @@ jobs:
           commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_REF_NAME}" | jq -r .sha)"
           [ "$commit" = "$GITHUB_SHA" ] || fail "${GITHUB_REF_NAME} names commit ${commit}, and this module was built from ${GITHUB_SHA}"
 
-          gh api -X PATCH "${api}/${id}" \
-            -F draft=false -F prerelease="$prerelease" -f make_latest="$make_latest" >/dev/null
+          published="$(gh api -X PATCH "${api}/${id}" -f tag_name="$GITHUB_REF_NAME" \
+            -F draft=false -F prerelease="$prerelease" -f make_latest="$make_latest")"
+          jq -e --arg tag "$GITHUB_REF_NAME" '.draft == false and .tag_name == $tag' <<<"$published" >/dev/null ||
+            fail "GitHub did not publish the release of ${GITHUB_REF_NAME}: $(jq -c '{draft, tag_name}' <<<"$published")"
           echo "published ${archive} on the GitHub Release of ${GITHUB_REF_NAME}"
           warn_unless_immutable "$id"
 
