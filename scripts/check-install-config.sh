@@ -6,7 +6,9 @@
 #   - zero secret values (raw or base64-encoded) anywhere in the ConfigMap;
 #   - zero image references anywhere in the ConfigMap;
 #   - crd_revision = the sum of the schema revisions of the cluster's CRDs,
-#     here stand-in revisions, since the plan has no cluster to read.
+#     here stand-in revisions, since the plan has no cluster to read;
+#   - no module_version, since the module in git is not a release.
+#     scripts/module-release.sh checks the key on a released module.
 #
 # Usage:
 #   scripts/check-install-config.sh
@@ -40,6 +42,7 @@ SENTINEL_QL_IMG="registry.example.com/sentinel-query-log@sha256:2222222222222222
 SENTINEL_AGENT_REPO="registry.example.com/sentinel-agent"
 SENTINEL_SPARK_REPO="registry.example.com/sentinel-spark"
 SENTINEL_MARIMO_IMG="registry.example.com/sentinel-marimo@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+SENTINEL_UPDATER_IMG="registry.example.com/sentinel-updater@sha256:6666666666666666666666666666666666666666666666666666666666666666"
 
 module="$root/module"
 mkdir "$module"
@@ -106,6 +109,7 @@ module "data_plane" {
   agent_image            = { repository = "$SENTINEL_AGENT_REPO", digest = "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
   spark_image            = { repository = "$SENTINEL_SPARK_REPO", digest = "sha256:5555555555555555555555555555555555555555555555555555555555555555" }
   tool_images            = { marimo = "$SENTINEL_MARIMO_IMG" }
+  updater_image          = "$SENTINEL_UPDATER_IMG"
   image_registry_credentials = {
     "registry.example.com" = {
       username = "$SENTINEL_REG_USER"
@@ -193,6 +197,9 @@ check "handoff_ready marker is 1" \
 check "crd_revision is the sum of the cluster's schema revisions" \
   jq -e '.data.crd_revision == "11"' <<<"$cm_json"
 
+check "no module_version from a module that is not a release" \
+  jq -e '.data | has("module_version") | not' <<<"$cm_json"
+
 install_json="$(jq -er '.data["install.json"]' <<<"$cm_json")"
 
 check "install.json parses and has schemaVersion 1" \
@@ -236,7 +243,8 @@ for img in \
   "$SENTINEL_QL_IMG" \
   "$SENTINEL_AGENT_REPO" \
   "$SENTINEL_SPARK_REPO" \
-  "$SENTINEL_MARIMO_IMG"; do
+  "$SENTINEL_MARIMO_IMG" \
+  "$SENTINEL_UPDATER_IMG"; do
   if grep -Fq "$img" <<<"$cm_json"; then
     printf 'check-install-config: FAIL  image reference leaked into install-config (%s)\n' "$img" >&2
     img_leaked=1

@@ -46,6 +46,9 @@ CHARTS_DIR="$(cd "$1" && pwd)"
 MANIFEST="$(cd "$2" && pwd)/release-manifest.json"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODULE_DIR="$(cd "${MODULE_DIR:-$REPO/terraform/modules/data-plane}" && pwd)"
+# The module in git names no updater image and refuses to plan without one. No
+# chart renders from it, so any digest will do.
+UPDATER_IMAGE="registry.example.com/updater@sha256:6666666666666666666666666666666666666666666666666666666666666666"
 FIRST_PARTY_REGISTRY="${FIRST_PARTY_REGISTRY:-ghcr.io/allodium-co/dataplane}"
 RELEASE_COUNT=3
 
@@ -173,7 +176,7 @@ provider "helm" {
 }
 EOF
 
-# Only the inputs without a default.
+# Only the inputs without a default, and the updater image.
 write_defaults() {
   cat <<EOF
 module "data_plane" {
@@ -196,6 +199,7 @@ module "data_plane" {
   tools_domain           = "tools.example.net"
   workspace_origin       = "https://app.example.com"
   tls                    = { secret_name = "wildcard-tls" }
+  updater_image          = "$UPDATER_IMAGE"
 }
 EOF
 }
@@ -324,6 +328,7 @@ module "data_plane" {
   tool_images     = { marimo = "$FIRST_PARTY_REGISTRY/marimo@$marimo_digest" }
   query_log_image = "$FIRST_PARTY_REGISTRY/query-log@$query_log_digest"
   issuer_image    = "$FIRST_PARTY_REGISTRY/issuer@$issuer_digest"
+  updater_image   = "$UPDATER_IMAGE"
 }
 EOF
 }

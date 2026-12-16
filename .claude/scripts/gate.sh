@@ -566,11 +566,12 @@ run_tf() {
   step "check-install-config"
   scripts/check-install-config.sh || fail "check-install-config"
 
-  # The release workflow uses check-updater-image-pin.sh to refuse publishing
-  # while updater_image still defaults to the all-zeros placeholder digest.
-  # Same as ci.yml.
-  step "check-updater-image-pin --self-test"
-  scripts/check-updater-image-pin.sh --self-test || fail "check-updater-image-pin --self-test"
+  # The release workflow stamps the module with its version and updater image
+  # and checks the archive with module-release.sh. This runs both on the module
+  # here, and proves that each refuses what it exists to refuse. Same as ci.yml.
+  step "module-release --self-test"
+  scripts/module-release.sh --self-test || fail "module-release --self-test"
+
   while IFS= read -r dir; do
     rel="${dir#"$tmp"/terraform/}"
     skip=""

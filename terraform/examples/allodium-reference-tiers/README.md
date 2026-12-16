@@ -84,6 +84,7 @@ short version:
 | --- | --- | --- |
 | `kube_context` | yes | selects this tier's cluster |
 | `chart_version` | yes | dev floats on the newest pre-release build; uat pins the release candidate; prd pins the shipped release |
+| `updater_image` | yes | the release-verifier image built with `chart_version`, by digest; required here because the module in a checkout is not a release and names no image of its own |
 | `s3_endpoint`, `s3_access_key`, `s3_secret_key`, `s3_bucket` | yes | each tier has its own bucket/credentials so data never mixes across tiers |
 | `object_store_cidrs` | yes | follows each tier's `s3_endpoint` |
 | `postgres_password` | yes | per-tier credential |
@@ -105,3 +106,7 @@ short version:
 Same as the customer path: the agent container image is pinned to the chart you
 install — `allodium-agent`'s `appVersion` matches its `chart_version`, so the agent image
 tag tracks the chart automatically. No image tag is set by hand in any tier.
+
+The release verifier's image is the exception. A released module names it, but this root
+sources the module from the checkout, which does not, so each tier sets `updater_image` to
+the digest published with its `chart_version`.

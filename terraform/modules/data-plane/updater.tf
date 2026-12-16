@@ -5,7 +5,19 @@ locals {
   }
 
   updater_pinned_root_json = var.updater_pinned_root != "" ? var.updater_pinned_root : file("${path.module}/files/staging-root.json")
-  updater_image_digest     = regex("@(sha256:[0-9a-f]{64})$", var.updater_image)[0]
+
+  # Which published release this copy of the module is, and the updater image
+  # built with it. Both are null in git: the image's digest exists only once
+  # the tagged commit is built, so the release workflow fills them in, in the
+  # archive it publishes.
+  module_release = jsondecode(file("${path.module}/files/release.json"))
+  updater_image = (
+    var.updater_image != "" ? var.updater_image :
+    local.module_release.updater_image != null ? local.module_release.updater_image : ""
+  )
+  # Empty without an image, so that the plan fails on the precondition that
+  # says what to do rather than on this expression.
+  updater_image_digest = try(regex("@(sha256:[0-9a-f]{64})$", local.updater_image)[0], "")
 
   # The verifier checks only releases newer than the version it is told runs.
   # A dev feed offers the very release Helm installs, as 0.0.0-dev.<sequence>,
@@ -67,6 +79,18 @@ resource "kubernetes_namespace" "pl_updater" {
     precondition {
       condition     = var.updater_namespace != var.issuer_namespace
       error_message = "updater_namespace and issuer_namespace must differ. The release verifier must run in its own isolated namespace."
+    }
+
+    # Every updater object and install-config depend on this namespace, so a
+    # plan of any of them fails here before anything is created.
+    precondition {
+      condition     = local.updater_image != ""
+      error_message = "This copy of the module is not a published release, so it names no updater image. Use the release archive https://github.com/allodium-co/dataplane/releases/download/v<version>/allodium-data-plane-module-<version>.tar.gz as the module's source, or set updater_image."
+    }
+
+    precondition {
+      condition     = (local.module_release.version == null) == (local.module_release.updater_image == null)
+      error_message = "files/release.json must set version and updater_image together, or neither. This copy of the module was changed after it was released: use the release archive as published."
     }
   }
 }
@@ -591,7 +615,7 @@ resource "kubernetes_deployment" "updater" {
 
         container {
           name              = "release-verifier"
-          image             = var.updater_image
+          image             = local.updater_image
           image_pull_policy = "IfNotPresent"
           args              = ["run"]
 

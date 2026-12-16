@@ -43,7 +43,7 @@ the Terraform module with it:
 
 ```hcl
 module "allodium_data_plane" {
-  source = "github.com/allodium-co/dataplane//terraform/modules/data-plane?ref=v0.1.0"
+  source = "https://github.com/allodium-co/dataplane/releases/download/vX.Y.Z/allodium-data-plane-module-X.Y.Z.tar.gz"
   # control_plane_url, tenant_id, enrollment_token, object-store config, chart version …
 }
 ```
@@ -57,8 +57,14 @@ charts and images, so nothing is built from source.
 Each release is a `vX.Y.Z` tag. It publishes the `allodium-agent`,
 `spark-connect`, `marimo`, and `query-log` images to
 `ghcr.io/allodium-co/dataplane` and the charts to
-`oci://ghcr.io/allodium-co/dataplane/charts`, all under the same version. Every
-image a published chart renders — both Allodium's images and upstream images
+`oci://ghcr.io/allodium-co/dataplane/charts`, all under the same version. It
+also publishes the Terraform module, as a signed archive on its GitHub Release;
+the module's [README](terraform/modules/data-plane/README.md#verifying-the-module-archive)
+says how to pin and verify it. Releases up to `v0.3.0` have no module archive.
+The module in this repository is not a release: it refuses to plan until you set
+`updater_image`.
+
+Every image a published chart renders — both Allodium's images and upstream images
 (Trino, Polaris, Postgres, Envoy, Valkey, OPA, OpenTelemetry Collector,
 alpine/curl, busybox) — is pinned by `sha256` digest. The releases so far are
 release candidates for the pilot.

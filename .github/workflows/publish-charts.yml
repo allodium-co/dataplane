@@ -3,8 +3,9 @@ name: Publish data-plane release
 # Builds, signs, attests, and publishes every data-plane container image
 # (allodium-agent, spark-connect, marimo, query-log, issuer, release-verifier)
 # and the public data-plane Helm charts (compute + storage umbrellas and their
-# subcharts) to GHCR on every semver tag. Control-plane charts are never
-# published — see scripts/publish-charts.sh for the exact chart list.
+# subcharts) to GHCR on every semver tag, and the Terraform module to the tag's
+# GitHub Release. Control-plane charts are never published — see
+# scripts/publish-charts.sh for the exact chart list.
 #
 # The release-manifest-preflight job runs first; see its comment.
 #
@@ -16,13 +17,27 @@ name: Publish data-plane release
 # release the exact same OIDC signing identity:
 #   https://github.com/allodium-co/dataplane/.github/workflows/publish-charts.yml@refs/tags/v<VERSION>
 #
-# release-verifier-image runs independently of the Terraform digest pin check so
-# a first release tag can push the image and emit its real digest. The
-# updater-image-pin job then verifies via scripts/check-updater-image-pin.sh
-# that terraform/modules/data-plane/variables.tf pins updater_image to a real
-# sha256 digest (not the all-zeros placeholder) before publish runs.
+# The Terraform module names the release-verifier image by digest, and that
+# digest exists only once the tag is built. So the module in git names no
+# version and no image, and the module job writes both into a copy of the
+# tag's module and archives it (scripts/module-release.sh). Each later step is
+# a job of its own, so that no job can both make the archive and vouch for it:
+#   module-check        compares the archive with the tag and the image build,
+#                       and plans it; every later job compares the archive with
+#                       the sha256 found here;
+#   module-sign         signs it keyless, with the same identity as the images;
+#   module-publish      puts the archive and its signature bundle on the tag's
+#                       GitHub Release and publishes that, after every image
+#                       and chart of the release has been pulled anonymously;
+#   module-public-pull  downloads, verifies and installs it with no
+#                       credentials.
 #
-# The publish job waits for all six image jobs and updater-image-pin, and stamps
+# A published release is never changed. If a person wrote a draft release for
+# the tag, its notes are kept and the module is added to it; publishing it by
+# hand before this workflow does fails the run. GitHub locks a release when it
+# is published, so everything is uploaded to the draft first.
+#
+# The publish job waits for all six image jobs and module-check, and stamps
 # the chart image digests via scripts/publish-charts.sh, so every published
 # chart references every first-party and third-party image by sha256 digest
 # (enforced by scripts/check-digest-pins.sh in the smoke tests and on every PR).
@@ -35,7 +50,11 @@ name: Publish data-plane release
 # still private or missing a valid signature/attestation fails the release.
 # A package pushed from a private repo starts private; once a human flips it
 # public in GHCR settings, "Re-run failed jobs" re-runs only the pull jobs
-# without rebuilding or re-pushing.
+# without rebuilding or re-pushing, then publishes the module.
+#
+# "Re-run all jobs" on a tag whose release is published is refused by the
+# preflight: it would build new images and push charts again for a version that
+# is already out.
 on:
   push:
     tags:
@@ -61,7 +80,9 @@ jobs:
   # charts render being nameable) on charts packaged with
   # stand-in first-party digests. Every image job waits for it, so a refused
   # release pushes no image and moves no tag. The publish job checks again
-  # with the real digests before pushing the charts.
+  # with the real digests before pushing the charts. It also refuses a tag that
+  # is no release version, a module stamped in git, and a tag whose GitHub
+  # Release is already published.
   release-manifest-preflight:
     runs-on: ubuntu-latest
     permissions:
@@ -70,6 +91,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+
+      - name: Check the tag's version and the module in git
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}" scripts/module-release.sh check-version
+          scripts/module-release.sh check-unstamped
+
+      # A published release is never changed, so this run could not add the
+      # module to it, and would first replace the images and charts of a version
+      # that is out.
+      - name: Refuse a tag whose GitHub Release is already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # This endpoint returns published releases only, not drafts.
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" >/dev/null 2>"${RUNNER_TEMP}/release.err"; then
+            echo "::error::the GitHub Release of ${GITHUB_REF_NAME} is already published. To finish a run that failed, use \"Re-run failed jobs\". Otherwise release the next patch version, and leave publishing its release to this workflow (a draft with notes is fine)." >&2
+            exit 1
+          elif ! grep -q 'HTTP 404' "${RUNNER_TEMP}/release.err"; then
+            cat "${RUNNER_TEMP}/release.err" >&2
+            echo "::error::cannot tell whether ${GITHUB_REF_NAME} is already published" >&2
+            exit 1
+          fi
 
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
@@ -623,8 +668,8 @@ jobs:
           SYFT_CMD: ${{ steps.syft.outputs.cmd }}
         run: scripts/sign-image.sh
 
-  updater-image-pin:
-    name: verify updater_image digest pin
+  module:
+    name: stamp and archive the Terraform module
     needs: release-verifier-image
     runs-on: ubuntu-latest
     permissions:
@@ -632,13 +677,123 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Verify updater_image default is not the placeholder digest
+      - name: Derive version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Pack the tag's module with its version and updater image
         env:
-          BUILT_IMAGE: ${{ env.RELEASE_VERIFIER_REPOSITORY }}@${{ needs.release-verifier-image.outputs.digest }}
-        run: scripts/check-updater-image-pin.sh
+          VERSION: ${{ steps.version.outputs.version }}
+          UPDATER_IMAGE: ${{ env.RELEASE_VERIFIER_REPOSITORY }}@${{ needs.release-verifier-image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          scripts/module-release.sh pack "$GITHUB_SHA" "dist/allodium-data-plane-module-${VERSION}.tar.gz"
+
+      # The archive's bytes depend only on the tag and the image, so replacing
+      # the artifact of an earlier attempt changes nothing.
+      - name: Upload the module archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: module-${{ steps.version.outputs.version }}
+          path: dist/allodium-data-plane-module-${{ steps.version.outputs.version }}.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  module-check:
+    name: check the Terraform module archive
+    needs: [release-verifier-image, module]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.check.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4
+        with:
+          terraform_version: "1.5.7"
+          terraform_wrapper: false
+
+      - name: Derive version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the module archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: module-${{ steps.version.outputs.version }}
+          path: dist
+
+      # The version comes from the tag and the digest from the image build, not
+      # from what the module job wrote.
+      - name: Check the archive against the tag and the image build
+        id: check
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          UPDATER_IMAGE: ${{ env.RELEASE_VERIFIER_REPOSITORY }}@${{ needs.release-verifier-image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          scripts/module-release.sh check "dist/allodium-data-plane-module-${VERSION}.tar.gz" "$GITHUB_SHA" |
+            tee "${RUNNER_TEMP}/check.txt"
+          digest="$(tail -n1 "${RUNNER_TEMP}/check.txt")"
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::scripts/module-release.sh check printed no digest" >&2
+            exit 1
+          fi
+          echo "sha256=${digest#sha256:}" >> "$GITHUB_OUTPUT"
+
+  # Holds the release's signing identity, so it runs nothing from the
+  # repository.
+  module-sign:
+    name: sign the Terraform module archive
+    needs: module-check
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Derive version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the module archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: module-${{ steps.version.outputs.version }}
+          path: dist
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Sign the checked archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA256: ${{ needs.module-check.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cd dist
+          archive="allodium-data-plane-module-${VERSION}.tar.gz"
+          echo "${SHA256}  ${archive}" | sha256sum -c -
+          cosign sign-blob --yes --bundle "${archive}.sigstore.json" "$archive" >/dev/null
+          cosign verify-blob \
+            --bundle "${archive}.sigstore.json" \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish-charts.yml@${GITHUB_REF}" \
+            "$archive"
+
+      - name: Upload the signature bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: module-signature-${{ steps.version.outputs.version }}
+          path: dist/allodium-data-plane-module-${{ steps.version.outputs.version }}.tar.gz.sigstore.json
+          if-no-files-found: error
+          overwrite: true
 
   publish:
-    needs: [agent-image, spark-connect-image, marimo-image, query-log-image, issuer-image, release-verifier-image, updater-image-pin]
+    needs: [agent-image, spark-connect-image, marimo-image, query-log-image, issuer-image, release-verifier-image, module-check]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1104,3 +1259,207 @@ jobs:
             fi
           done <<< "$list"
           exit "$failed"
+
+  # The only job that can write to the repository, so it runs nothing from it
+  # and builds nothing. It waits for every anonymous pull, because the module
+  # names charts and images that a customer must be able to pull.
+  module-publish:
+    name: publish the Terraform module
+    needs:
+      - publish
+      - public-pull
+      - agent-public-pull
+      - spark-connect-public-pull
+      - marimo-public-pull
+      - query-log-public-pull
+      - issuer-public-pull
+      - release-verifier-public-pull
+      - module-check
+      - module-sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Derive version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the module archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: module-${{ steps.version.outputs.version }}
+          path: dist
+
+      - name: Download the signature bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: module-signature-${{ steps.version.outputs.version }}
+          path: dist
+
+      - name: Publish the archive on the tag's GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA256: ${{ needs.module-check.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          archive="allodium-data-plane-module-${VERSION}.tar.gz"
+          bundle="${archive}.sigstore.json"
+          api="repos/${GITHUB_REPOSITORY}/releases"
+          prerelease=false
+          make_latest=legacy
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=true
+            make_latest=false
+          fi
+
+          fail() {
+            echo "::error::$*" >&2
+            exit 1
+          }
+
+          # The by-tag endpoint hides drafts; the list shows them.
+          tag_releases() {
+            gh api --paginate "${api}?per_page=100" |
+              jq -s --arg tag "$GITHUB_REF_NAME" '[.[][] | select(.tag_name == $tag)]'
+          }
+
+          # asset_matches <release id> <name>: the release has that file, with
+          # the bytes of the one in dist/.
+          asset_matches() {
+            local id
+            id="$(gh api "${api}/$1" | jq -r --arg name "$2" '.assets[] | select(.name == $name) | .id')" ||
+              fail "cannot read release $1"
+            [ -n "$id" ] || return 1
+            gh api -H 'Accept: application/octet-stream' "${api}/assets/${id}" >"${RUNNER_TEMP}/asset" ||
+              fail "cannot download $2 from release $1"
+            cmp "${RUNNER_TEMP}/asset" "dist/$2"
+          }
+
+          # Without the repository's immutable releases setting, anyone who can
+          # write to the repository can replace a published module. Only an
+          # admin can read that setting, so this looks at what it does: GitHub
+          # marks the release immutable when it is published. One that is not
+          # goes back to a draft, which customers can't download.
+          require_immutable() {
+            local state=""
+            for _ in 1 2 3 4 5; do
+              state="$(gh api "${api}/$1" | jq -r .immutable)" || state=""
+              [ "$state" != true ] || return 0
+              sleep 3
+            done
+            [ "$state" = false ] ||
+              fail "cannot tell whether the GitHub Release of ${GITHUB_REF_NAME} is immutable. It is published and was left alone: use \"Re-run failed jobs\"."
+            gh api -X PATCH "${api}/$1" -f tag_name="$GITHUB_REF_NAME" -F draft=true >/dev/null ||
+              fail "the GitHub Release of ${GITHUB_REF_NAME} is published and not immutable, and could not be put back to a draft. Put it back by hand, turn on immutable releases in the repository's settings, then use \"Re-run failed jobs\"."
+            fail "immutable releases are off, so the GitHub Release of ${GITHUB_REF_NAME} is back to a draft. Turn them on in the repository's settings, then use \"Re-run failed jobs\"."
+          }
+
+          (cd dist && echo "${SHA256}  ${archive}" | sha256sum -c -)
+          [ -s "dist/${bundle}" ] || fail "no signature bundle ${bundle}"
+
+          releases="$(tag_releases)"
+          count="$(jq length <<<"$releases")"
+          [ "$count" -le 1 ] || fail "${count} GitHub Releases name ${GITHUB_REF_NAME}. Delete the drafts that are not wanted, then re-run this job."
+
+          if [ "$(jq -r '.[0].draft' <<<"$releases")" = false ]; then
+            id="$(jq -r '.[0].id' <<<"$releases")"
+            # Signing again gives another valid bundle, so the published one
+            # may differ from this run's; module-public-pull verifies it.
+            if jq -e --arg name "$bundle" 'any(.[0].assets[]; .name == $name)' <<<"$releases" >/dev/null &&
+              asset_matches "$id" "$archive"; then
+              echo "${GITHUB_REF_NAME} is already published with this module"
+              require_immutable "$id"
+              exit 0
+            fi
+            fail "the GitHub Release of ${GITHUB_REF_NAME} is already published, without this module: a person published it, or its module differs from this one. A published release is never changed, so release the next patch version, and leave publishing a tag's release to this workflow (a draft with notes is fine)."
+          fi
+
+          if [ "$count" -eq 0 ]; then
+            flags=(--draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME")
+            [ "$prerelease" = false ] || flags+=(--prerelease)
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+            # A new draft can take a moment to show up in the list.
+            for _ in 1 2 3 4 5; do
+              releases="$(tag_releases)"
+              [ "$(jq length <<<"$releases")" -eq 0 ] || break
+              sleep 3
+            done
+            [ "$(jq length <<<"$releases")" -eq 1 ] || fail "cannot find the draft release just created for ${GITHUB_REF_NAME}"
+          fi
+          id="$(jq -r '.[0].id' <<<"$releases")"
+
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "dist/${archive}" "dist/${bundle}"
+          for file in "$archive" "$bundle"; do
+            asset_matches "$id" "$file" || fail "${file} on the draft release is not the file that was uploaded"
+          done
+
+          # Publishing a draft whose tag is gone creates the tag again, on
+          # another commit.
+          commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_REF_NAME}" | jq -r .sha)"
+          [ "$commit" = "$GITHUB_SHA" ] || fail "${GITHUB_REF_NAME} names commit ${commit}, and this module was built from ${GITHUB_SHA}"
+
+          published="$(gh api -X PATCH "${api}/${id}" -f tag_name="$GITHUB_REF_NAME" \
+            -F draft=false -F prerelease="$prerelease" -f make_latest="$make_latest")"
+          jq -e --arg tag "$GITHUB_REF_NAME" '.draft == false and .tag_name == $tag' <<<"$published" >/dev/null ||
+            fail "GitHub did not publish the release of ${GITHUB_REF_NAME}: $(jq -c '{draft, tag_name}' <<<"$published")"
+          require_immutable "$id"
+          echo "published ${archive} on the GitHub Release of ${GITHUB_REF_NAME}"
+
+  # What a customer does, on a fresh runner with no credentials.
+  module-public-pull:
+    name: anonymous pull + verify (Terraform module)
+    needs: [module-publish, module-check]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4
+        with:
+          terraform_version: "1.5.7"
+          terraform_wrapper: false
+
+      - name: Download, verify and install with no credentials
+        env:
+          SHA256: ${{ needs.module-check.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          archive="allodium-data-plane-module-${version}.tar.gz"
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${archive}"
+          dir="$(mktemp -d)"
+          cd "$dir"
+          for file in "$archive" "${archive}.sigstore.json"; do
+            curl -fsSL --retry 5 --retry-all-errors -o "$file" "${url%/*}/${file}"
+          done
+          echo "${SHA256}  ${archive}" | sha256sum -c -
+          cosign verify-blob \
+            --bundle "${archive}.sigstore.json" \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish-charts.yml@${GITHUB_REF}" \
+            "$archive"
+
+          mkdir data-plane crds
+          cat >data-plane/main.tf <<EOF
+          module "release" {
+            source = "${url}?checksum=sha256:${SHA256}"
+          }
+          EOF
+          cat >crds/main.tf <<EOF
+          module "release" {
+            source = "${url}//modules/crds?checksum=sha256:${SHA256}"
+          }
+          EOF
+          for root in data-plane crds; do
+            terraform -chdir="$root" init -backend=false -input=false -no-color
+          done
+
+          stated="$(jq -r .version data-plane/.terraform/modules/release/files/release.json)"
+          if [ "$stated" != "$version" ]; then
+            echo "::error::the published module states version ${stated}, not ${version}" >&2
+            exit 1
+          fi

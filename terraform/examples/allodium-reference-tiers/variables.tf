@@ -31,6 +31,11 @@ variable "chart_version" {
   type        = string
 }
 
+variable "updater_image" {
+  description = "[tier-specific] Digest-pinned release-verifier image of the same release as chart_version, e.g. ghcr.io/allodium-co/dataplane/release-verifier@sha256:<64 hex>. Required because this root sources the module from the checkout, and only a released module names its own image. Find the digest with `docker buildx imagetools inspect ghcr.io/allodium-co/dataplane/release-verifier:<chart_version>`."
+  type        = string
+}
+
 # Object store -------------------------------------------------------------------
 
 variable "s3_endpoint" {

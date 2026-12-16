@@ -1172,14 +1172,19 @@ variable "updater_namespace" {
 }
 
 variable "updater_image" {
-  description = "Digest-pinned image reference for the read-only release verifier (repository@sha256:<64 lowercase hex>). The updater namespace admission policy permits pods running only this digest."
+  description = "Digest-pinned image reference for the read-only release verifier (repository@sha256:<64 lowercase hex>), to pull it from a mirror or run a local build. Empty (the default) uses the image built with this module's release; a copy of the module that is not a published release has none, and refuses to plan until this is set. The updater namespace admission policy permits pods running only this digest."
   type        = string
-  default     = "ghcr.io/allodium-co/dataplane/release-verifier@sha256:e50f59a79b8e89709831be5783b0bd8063649e61ae732bc20928492db22e2203"
+  default     = ""
   nullable    = false
 
   validation {
-    condition     = can(regex("^[^@\\s]+@sha256:[0-9a-f]{64}$", var.updater_image))
-    error_message = "updater_image must be pinned by a lowercase sha256 digest (repository@sha256:<64 hex>)."
+    condition     = var.updater_image == "" || can(regex("^[^@\\s]+@sha256:[0-9a-f]{64}$", var.updater_image))
+    error_message = "updater_image must be empty or pinned by a lowercase sha256 digest (repository@sha256:<64 hex>)."
+  }
+
+  validation {
+    condition     = !can(regex("@sha256:0{64}$", var.updater_image))
+    error_message = "updater_image must name a real digest. The all-zeros digest is a placeholder that no registry can serve."
   }
 }
 

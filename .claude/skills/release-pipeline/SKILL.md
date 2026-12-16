@@ -17,11 +17,46 @@ including its Go source and history. Customers get:
 | marimo tool image | `ghcr.io/allodium-co/dataplane/marimo:<ver>` (also `:latest`); the agent chart pins it as `marimo@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `marimo-image`, before `publish` |
 | query-log image | `ghcr.io/allodium-co/dataplane/query-log:<ver>` (also `:latest`); `allodium-dataplane-postgres` (`setup.image`: setup Job, retention CronJob, reader) and the compute umbrella (`queryLog.service.image`: the query-log service) pin it as `query-log@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `query-log-image`, before `publish` |
 | Charts (3 standalone + 2 umbrellas) | `oci://ghcr.io/allodium-co/dataplane/charts/<chart>` | `.github/workflows/publish-charts.yml` → `scripts/publish-charts.sh` |
-| Terraform module | public mirror `allodium-co/terraform-kubernetes-allodium-dataplane`, then the Registry as `allodium-co/allodium-dataplane/kubernetes` | Release workflow to be added (ALL-158) |
+| Terraform module | `allodium-data-plane-module-<ver>.tar.gz` and its `.sigstore.json` on the tag's GitHub Release (the mirror `allodium-co/terraform-kubernetes-allodium-dataplane` and the Registry address are still to come) | `.github/workflows/publish-charts.yml`, jobs `module` → `module-check` → `module-sign` → `module-publish` → `module-public-pull`, with `scripts/module-release.sh` |
 
 The background is on ALL-140 (decision comment). The chain is ALL-156 (real
 coordinates + registry-shaped module) → ALL-157 (first tag, packages public) →
 ALL-158 (mirror) → ALL-159 (Registry).
+
+## Making a release (a person does this)
+
+Once, before the first tag that publishes the module: turn on **immutable
+releases** in the repository's settings (General → Releases). Check it as an
+admin; the workflow can't read it:
+
+```bash
+gh api repos/allodium-co/dataplane/immutable-releases   # "enabled": true
+```
+
+For each release:
+
+1. Optional: write the notes in a **draft** GitHub Release for the tag. The
+   workflow keeps them. **Never publish the release yourself**: GitHub locks it
+   as it is, and the module can't be added any more.
+2. Push the tag `vX.Y.Z` (or `vX.Y.Z-rc.N`) on a commit of `main`. Nothing has
+   to be pinned or stamped first.
+3. Wait for the run. It ends by putting the module archive and its signature on
+   the draft, publishing it, and installing the module as a customer would.
+
+When a run does not finish:
+
+| State | What to do |
+|---|---|
+| A job failed before `module-publish`, or `module-publish` left a draft | If the cause is outside the repository, fix it, then "Re-run failed jobs". It replaces the files on the draft and publishes it. If the cause is in the tagged commit, a re-run fails the same way: fix it on `main` and release the next patch version. |
+| `module-publish` says immutable releases are off | The release is back to a draft. Turn the setting on, then "Re-run failed jobs". |
+| `module-publish` says the release is published, not immutable, and could not be put back | Turn the setting on, then "Re-run failed jobs". The first re-run may only put it back to a draft and fail; the next one publishes it. |
+| `module-publish` published the release, and something after that failed | "Re-run failed jobs". It finds the same module there and changes nothing. |
+| The preflight or `module-publish` says the release is already published | That version is finished, or a person published it. Release the next patch version. |
+| The published version is wrong | Release the next patch version. A published release can't be changed, and its tag name can't be used again, even after deleting it. |
+
+Prefer "Re-run failed jobs" to "Re-run all jobs", which builds new images and
+pushes them and the charts again under the same version. The preflight refuses
+it once the release is published.
 
 ## One tag, one version
 
@@ -70,6 +105,15 @@ A `v*.*.*` tag triggers everything. The version is the tag without its `v`.
   empty. Third-party images must be in
   `thirdPartyImages` (`internal/releasemanifest/images.go`), named as the
   charts' `images:` keys. The helm job of CI and gate.sh dry-run it on every PR.
+- The module names the release-verifier image by digest, which exists only once
+  the tag is built. So `files/release.json` in git is null/null, and
+  `module-release.sh pack` stamps the version and the digest into an archive of
+  the tag's module. `module-release.sh check` compares that with the tag and
+  plans it, in a job of its own. Never commit a stamp: the preflight and the
+  gate (`module-release.sh --self-test`) refuse it. `module-publish` adds the
+  archive to a draft release (its own, or one a person wrote) and publishes it;
+  it never changes a published release. GitHub locks a release when it is
+  published, so everything is uploaded to the draft first.
 - The module's `chart_version` input is that same version, so module and chart
   releases share one number.
 - **Ordering:** the mirror push has to run after the image and charts are
@@ -137,7 +181,8 @@ overwritten at release. Don't hand-bump them in a feature PR.
 
 ## Human-only steps (always hand back as a checklist)
 
-- Push the release tag.
+- Turn on immutable releases, push the release tag, and leave publishing its
+  GitHub Release to the workflow: see "Making a release".
 - Flip each new GHCR package to public, and allow public packages in the org.
 - Create the mirror repo, its LICENSE, and its settings (PRs/issues disabled).
 - Create the deploy key and add it as a dataplane secret.

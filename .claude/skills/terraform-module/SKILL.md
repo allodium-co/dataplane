@@ -22,6 +22,20 @@ variables (`scripts/up-tenant.sh`). A chart change reaches a
 Terraform user only after a release, so the module and the charts share one
 version (see `release-pipeline`).
 
+## Version and updater image
+
+The module in git is not a release. `files/release.json` holds
+`{"version": null, "updater_image": null}`, and the release workflow fills both
+in, in the archive it publishes (`scripts/module-release.sh`; see
+`release-pipeline`). Never commit values there. Without an image, a precondition
+on `kubernetes_namespace.pl_updater` refuses the plan, so any root or check
+that plans the module from a checkout must pass `updater_image`. A stamped
+module writes its version to ConfigMap `install-config` as `module_version`; an
+unstamped one leaves the key out.
+
+`variables.tf` must stay valid on its own, without the module's locals: another
+repo plans that file alone.
+
 ## Values flow
 
 A customer-settable knob goes through this chain:
