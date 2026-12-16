@@ -211,7 +211,8 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
   ```
 
   A timestamp or snapshot key that a root dropped can never return to that
-  role: `root rotate` refuses it and `verify` fails, so use a new key.
+  role, so use a new key: `root rotate` refuses the old one, and a repository
+  whose signed roots brought one back fails `verify` for good.
 
 - **Root environment:** mark a root that has no environment yet, or tighten a
   marked one (`dev` to `staging` to `production`), then sign the new root as
