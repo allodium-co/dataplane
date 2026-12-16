@@ -7,6 +7,13 @@ import (
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
+func (s *session) pruneKeepingMarkers(ctx context.Context, rendered []releaseverifier.RenderedObject) error {
+	if err := s.copyMarkersToEveryWorkload(ctx); err != nil {
+		return err
+	}
+	return s.prune(ctx, rendered)
+}
+
 func (s *session) prune(ctx context.Context, rendered []releaseverifier.RenderedObject) error {
 	keep := inventoryKeys(inventoryOf(rendered))
 	for _, entry := range s.state.Status.Inventory {

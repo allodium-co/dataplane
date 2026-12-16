@@ -36,6 +36,7 @@ type apiCall struct {
 	path        string
 	contentType string
 	name        string
+	body        string
 }
 
 func (c apiCall) writesPlatform() bool {
@@ -43,11 +44,15 @@ func (c apiCall) writesPlatform() bool {
 }
 
 func (c apiCall) appliesWorkload() bool {
-	return c.verb == http.MethodPatch && strings.Contains(c.path, "/deployments/") && !c.removesOrigin()
+	return c.verb == http.MethodPatch && strings.Contains(c.path, "/deployments/") && !c.isJSONPatch()
+}
+
+func (c apiCall) isJSONPatch() bool {
+	return c.contentType == "application/json-patch+json"
 }
 
 func (c apiCall) removesOrigin() bool {
-	return c.contentType == "application/json-patch+json"
+	return c.isJSONPatch() && strings.Contains(c.body, `"remove"`)
 }
 
 func (c apiCall) writesState() bool {
@@ -77,7 +82,7 @@ func (h *applierHarness) refuseCalls(refuse func(call apiCall) bool) {
 		req.Body = io.NopCloser(bytes.NewReader(raw))
 		var object kubeObject
 		_ = json.Unmarshal(raw, &object)
-		if refuse(apiCall{verb: req.Method, path: req.URL.Path, contentType: req.Header.Get("Content-Type"), name: object.Metadata.Name}) {
+		if refuse(apiCall{verb: req.Method, path: req.URL.Path, contentType: req.Header.Get("Content-Type"), name: object.Metadata.Name, body: string(raw)}) {
 			http.Error(w, `{"message":"the API server went away"}`, http.StatusServiceUnavailable)
 			return
 		}
@@ -114,6 +119,10 @@ func withOwnObjects(r *testRelease) {
 	r.templates["extra-web"] = deploymentYAML("extra-web", appImage(r.manifest.Components[0].Images[0].Digest.String()))
 }
 
+func contracting(r *testRelease) {
+	r.addMigration(release.Migration{Class: release.MigrationContract})
+}
+
 func migratingFirst(r *testRelease) {
 	steps := r.manifest.Steps
 	last := len(steps) - 1
@@ -131,6 +140,24 @@ func (h *applierHarness) failMigrate() {
 	h.kubelet.setMigrateFate("Failed")
 	h.wantEnded(releaseapplier.PhaseFailed, releaseapplier.ReasonJobFailed)
 	h.kubelet.setMigrateFate("Complete")
+	h.settleWorkloads()
+}
+
+func (h *applierHarness) settleWorkloads() {
+	h.t.Helper()
+	h.withKubelet(func(context.Context) {
+		eventually(h.t, "every workload observed", func(context.Context) bool {
+			for _, workload := range h.workloads() {
+				live := h.raw(deploymentResource, h.computeNS, workload.Metadata.Name)
+				status, _ := live["status"].(map[string]any)
+				metadata, _ := live["metadata"].(map[string]any)
+				if status["observedGeneration"] != metadata["generation"] {
+					return false
+				}
+			}
+			return true
+		})
+	})
 }
 
 func (h *applierHarness) wantRolledBack(from, to string) releaseapplier.PlatformStatus {
@@ -330,7 +357,6 @@ func TestRevokedReleaseIsNotRolledBackTo(t *testing.T) {
 
 func TestUpdatePastAMigrationThatCannotBeUndoneIsNotRolledBack(t *testing.T) {
 	t.Parallel()
-	contracting := func(r *testRelease) { r.addMigration(release.Migration{Class: release.MigrationContract}) }
 	steps := map[string]func(*testRelease){"after workloads changed": func(*testRelease) {}, "before any workload changed": migratingFirst}
 	for name, order := range steps {
 		t.Run(name, func(t *testing.T) {
@@ -356,13 +382,12 @@ func TestUpdatePastAMigrationThatCannotBeUndoneIsNotRolledBack(t *testing.T) {
 			h.wantHalted(releaseapplier.ReasonPointOfNoReturn, before)
 
 			job := h.get(jobResource, h.computeNS, "migrate")
-			if job.Metadata.Annotations[releaseapplier.NoReturnAnnotation] != h.status().Applied.Digest {
-				t.Errorf("Job annotations = %v, want the release that can no longer be returned to", job.Metadata.Annotations)
+			if job.Metadata.Annotations[releaseapplier.NoReturnAnnotation] != "1.1.0@"+string(digest) {
+				t.Errorf("Job annotations = %v, want the release whose migration it is", job.Metadata.Annotations)
 			}
 			h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Operation.PointOfNoReturn = "" })
 			h.wantHalted(releaseapplier.ReasonPointOfNoReturn, before)
 
-			h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Operation.PointOfNoReturn = "0001-app" })
 			h.expireJob("migrate")
 			h.wantHalted(releaseapplier.ReasonPointOfNoReturn, h.platform())
 			if events := h.haltedEvents(); events != 1 {
@@ -432,6 +457,33 @@ func TestEditedRecordDoesNotRollBackToAnotherRelease(t *testing.T) {
 		h.offer("1.1.0", 3, migratingFirst)
 		claimOlder(h, older)
 		h.failMigrate()
+		h.wantHalted(releaseapplier.ReasonOriginNotShown, h.platform())
+	})
+	onlyDigest := func(h *applierHarness, older releaseapplier.AppliedRelease) {
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Digest = older.Digest })
+	}
+	t.Run("only the digest edited before the update, the rest after it failed", func(t *testing.T) {
+		t.Parallel()
+		h, older := setUp(t)
+		h.offer("1.1.0", 3)
+		onlyDigest(h, older)
+		h.failMigrate()
+		claimOlder(h, older)
+		h.wantHalted(releaseapplier.ReasonOriginNotShown, h.platform())
+	})
+	t.Run("edited so that the running release counts as an update", func(t *testing.T) {
+		t.Parallel()
+		h, older := setUp(t)
+		h.editStatus(func(status *releaseapplier.PlatformStatus) {
+			claimed := older
+			claimed.Version = status.Applied.Version
+			claimInstalled(status, claimed)
+		})
+		h.failMigrate()
+		if op := h.status().Operation; op == nil || op.Version != "1.0.1" {
+			t.Fatalf("control: operation = %+v, want 1.0.1 installed over itself", op)
+		}
+		claimOlder(h, older)
 		h.wantHalted(releaseapplier.ReasonOriginNotShown, h.platform())
 	})
 	t.Run("control: the genuine record", func(t *testing.T) {
@@ -673,4 +725,271 @@ func TestSecondUpdateOverAHalfInstalledOneGoesBackToTheOldRelease(t *testing.T) 
 	if status := h.wantRolledBack("1.1.1", "1.0.0"); status.Floors[0].Sequence != 3 {
 		t.Errorf("floors = %+v", status.Floors)
 	}
+}
+
+func TestEditedRecordDoesNotHideAMigrationThatCannotBeUndone(t *testing.T) {
+	t.Parallel()
+	record := func(h *applierHarness, applied releaseapplier.AppliedRelease) {
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied = &applied })
+	}
+	wantNoWayBack := func(h *applierHarness, genuine releaseapplier.AppliedRelease) {
+		h.t.Helper()
+		record(h, genuine)
+		before := h.platform()
+		h.wantHalted(releaseapplier.ReasonPointOfNoReturn, before)
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Operation.PointOfNoReturn = "" })
+		h.wantHalted(releaseapplier.ReasonPointOfNoReturn, before)
+	}
+	t.Run("names a release that already has the migration", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdateHarness(t)
+		genuine := *h.status().Applied
+		claimed := genuine
+		claimed.Version, claimed.Sequence = "1.0.1", 2
+		claimed.Digest = string(h.offer("1.0.1", 2, contracting))
+		h.approve("1.1.0", h.offer("1.1.0", 3, contracting, migratingFirst), "")
+		record(h, claimed)
+		h.failMigrate()
+		wantNoWayBack(h, genuine)
+	})
+	t.Run("has the digest of an older release", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdateHarness(t)
+		older := h.status().Applied.Digest
+		h.offer("1.0.1", 2)
+		genuine := *h.wantApplied("1.0.1").Applied
+		h.approve("1.1.0", h.offer("1.1.0", 3, contracting, migratingFirst), "")
+		claimed := genuine
+		claimed.Digest = older
+		record(h, claimed)
+		h.failMigrate()
+		wantNoWayBack(h, genuine)
+	})
+	claimUpdate := func(genuine releaseapplier.AppliedRelease, digest release.Digest) releaseapplier.AppliedRelease {
+		genuine.Version, genuine.Sequence, genuine.Digest = "1.1.0", 2, string(digest)
+		return genuine
+	}
+	t.Run("names the update itself before it starts", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdateHarness(t)
+		genuine := *h.status().Applied
+		digest := h.offer("1.1.0", 2, contracting, migratingFirst)
+		h.approve("1.1.0", digest, "")
+		claimed := claimUpdate(genuine, digest)
+		claimed.ConfigHash = string(release.DigestBytes([]byte("other settings")))
+		record(h, claimed)
+		h.failMigrate()
+		wantNoWayBack(h, genuine)
+	})
+	t.Run("names the update itself once the workloads are changed", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdateHarness(t)
+		genuine := *h.status().Applied
+		digest := h.offer("1.1.0", 2, contracting)
+		h.approve("1.1.0", digest, "")
+		var away atomic.Bool
+		away.Store(true)
+		h.refuseCalls(func(call apiCall) bool {
+			return away.Load() && call.verb == http.MethodDelete && strings.HasSuffix(call.path, "/jobs/migrate")
+		})
+		h.tickThatCrashes()
+		if op := h.status().Operation; op == nil || op.PointOfNoReturn != "" {
+			t.Fatalf("control: operation = %+v, want it cut short before the migration", op)
+		}
+		if origin := h.get(deploymentResource, h.computeNS, "web").Metadata.Annotations[releaseapplier.OriginAnnotation]; origin != genuine.Digest {
+			t.Fatalf("control: web carries origin %q, want %s", origin, genuine.Digest)
+		}
+		record(h, claimUpdate(genuine, digest))
+		away.Store(false)
+		h.failMigrate()
+		wantNoWayBack(h, genuine)
+	})
+}
+
+func TestMigrationOfTheOldReleaseItselfDoesNotStopTheRollback(t *testing.T) {
+	t.Parallel()
+	wantReturnTo := func(h *applierHarness, version string, digest release.Digest, next int64) {
+		h.t.Helper()
+		h.kubelet.setPodFate(ofRelease("web", "1.1.0"), neverReady())
+		h.offer("1.1.0", next, contracting, waitingHalfAMinute)
+		if status := h.tickWhile(func(context.Context) {
+			h.waitForStep("wait-app")
+			eventually(h.t, "a release that is never ready", func(context.Context) bool { return h.kubelet.anyPlayed(neverReady()) })
+			h.clock.advance(time.Minute)
+		}); status.Reason != releaseapplier.ReasonStepTimeout {
+			h.t.Fatalf("status = %s/%s %q", status.Phase, status.Reason, status.Message)
+		}
+		if marker := h.get(jobResource, h.computeNS, "migrate").Metadata.Annotations[releaseapplier.NoReturnAnnotation]; marker != version+"@"+string(digest) {
+			h.t.Fatalf("control: the Job of %s carries %q", version, marker)
+		}
+		h.wantRolledBack("1.1.0", version)
+	}
+	t.Run("run by a first install", func(t *testing.T) {
+		t.Parallel()
+		h := newApplierHarness(t)
+		digest := h.offer("1.0.0", 1, contracting)
+		h.wantApplied("1.0.0")
+		wantReturnTo(h, "1.0.0", digest, 2)
+	})
+	t.Run("run by an update whose start was not proven", func(t *testing.T) {
+		t.Parallel()
+		h := newApplierHarness(t)
+		h.offer("1.0.0", 1, contracting)
+		h.wantApplied("1.0.0")
+		digest := h.offer("1.0.1", 2, contracting)
+		h.approve("1.0.1", digest, "")
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Digest = unapprovedDigest })
+		h.wantApplied("1.0.1")
+		wantReturnTo(h, "1.0.1", digest, 3)
+	})
+}
+
+func (h *applierHarness) wantMarked(version string, digest release.Digest) {
+	h.t.Helper()
+	for _, workload := range h.workloads() {
+		if got := workload.Metadata.Annotations[releaseapplier.NoReturnAnnotation]; got != version+"@"+string(digest) {
+			h.t.Errorf("Deployment %s carries marker %q, want %s@%s", workload.Metadata.Name, got, version, digest)
+		}
+	}
+}
+
+func TestMarkerOfAMigrationOutlivesALaterApplyOfTheWorkload(t *testing.T) {
+	t.Parallel()
+	h := newUpdateHarness(t)
+	genuine := *h.status().Applied
+	before := h.get(deploymentResource, h.computeNS, "web").Metadata
+	if len(before.Annotations) != 0 {
+		t.Fatalf("control: web carries %v, want no annotations to add to", before.Annotations)
+	}
+	digest := h.offer("1.1.0", 2, contracting, migratingFirst)
+	h.approve("1.1.0", digest, "")
+	var applied atomic.Bool
+	h.refuseCalls(func(call apiCall) bool {
+		if call.appliesWorkload() {
+			applied.Store(true)
+			return false
+		}
+		return applied.Load() && call.writesState()
+	})
+	h.tickThatCrashes()
+	applied.Store(false)
+	web := h.get(deploymentResource, h.computeNS, "web").Metadata
+	if web.Labels["helm.sh/chart"] != "app-1.1.0" || web.Annotations[releaseapplier.OriginAnnotation] != genuine.Digest {
+		t.Fatalf("control: web = %+v, want 1.1.0 applied over the marker", web)
+	}
+	h.wantMarked("1.1.0", digest)
+	if _, marked := h.get(deploymentResource, h.computeNS, "web").Spec.Template.Metadata.Annotations[releaseapplier.NoReturnAnnotation]; marked {
+		t.Error("the pods of web carry the marker, so writing it restarts them")
+	}
+
+	h.expireJob("migrate")
+	h.editStatus(func(status *releaseapplier.PlatformStatus) {
+		status.Operation.PointOfNoReturn = ""
+		status.Failure = &releaseapplier.Failure{Version: "1.1.0", Digest: string(digest), ConfigHash: status.Operation.ConfigHash, Reason: releaseapplier.ReasonJobFailed, Message: "edited", FailedAt: genuine.AppliedAt}
+	})
+	h.settleWorkloads()
+	h.wantHalted(releaseapplier.ReasonPointOfNoReturn, h.platform())
+}
+
+func TestEditedOperationCannotGetRidOfTheMarker(t *testing.T) {
+	t.Parallel()
+	h := newUpdateHarness(t)
+	h.approve("1.1.0", h.offer("1.1.0", 2, contracting), "")
+	h.failMigrate()
+	h.wantEnded(releaseapplier.PhaseFailed, releaseapplier.ReasonPointOfNoReturn)
+	failure := *h.status().Failure
+	h.editStatus(func(status *releaseapplier.PlatformStatus) {
+		status.Operation.ID, status.Operation.PointOfNoReturn, status.Failure = "other", "", nil
+	})
+	var deleted, edited atomic.Bool
+	h.refuseCalls(func(call apiCall) bool {
+		if !strings.HasSuffix(call.path, "/jobs/migrate") {
+			return false
+		}
+		if call.verb == http.MethodDelete {
+			deleted.Store(true)
+			return false
+		}
+		if deleted.Load() && edited.CompareAndSwap(false, true) {
+			h.editStatus(func(status *releaseapplier.PlatformStatus) {
+				status.Operation.PointOfNoReturn, status.Failure = "", &failure
+			})
+		}
+		return false
+	})
+	h.tickThatCrashes()
+	if _, found := h.find(jobResource, h.computeNS, "migrate"); found || !edited.Load() {
+		t.Fatalf("control: edited = %t, Job exists = %t, want the marked Job gone", edited.Load(), found)
+	}
+	h.settleWorkloads()
+	h.wantHalted(releaseapplier.ReasonPointOfNoReturn, h.platform())
+}
+
+func TestEditedRecordDoesNotResumeTheOldReleaseOverAMigration(t *testing.T) {
+	t.Parallel()
+	resumed := func(genuine releaseapplier.AppliedRelease) func(*releaseapplier.PlatformStatus) {
+		return func(status *releaseapplier.PlatformStatus) {
+			status.Failure = nil
+			claimInstalled(status, genuine)
+			claimBegun(releaseapplier.TriggerFacts)(status, genuine)
+		}
+	}
+	emptied := func(releaseapplier.AppliedRelease) func(*releaseapplier.PlatformStatus) {
+		return func(status *releaseapplier.PlatformStatus) {
+			*status = releaseapplier.PlatformStatus{Phase: releaseapplier.PhaseIdle}
+		}
+	}
+	cases := map[string]struct {
+		edit   func(releaseapplier.AppliedRelease) func(*releaseapplier.PlatformStatus)
+		failed bool
+		order  func(*testRelease)
+	}{
+		"resumed after the update failed before any workload changed": {resumed, true, migratingFirst},
+		"resumed after the update completed":                          {resumed, false, func(*testRelease) {}},
+		"emptied after the update completed":                          {emptied, false, func(*testRelease) {}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newUpdateHarness(t)
+			genuine := *h.status().Applied
+			h.approve("1.0.0", release.Digest(genuine.Digest), "")
+			digest := h.offer("1.1.0", 2, contracting, tc.order)
+			h.approve("1.1.0", digest, "")
+			if tc.failed {
+				h.failMigrate()
+			} else {
+				h.wantApplied("1.1.0")
+			}
+			h.remove(h.releasePath("1.1.0"))
+			h.editStatus(tc.edit(genuine))
+			h.settleWorkloads()
+			before := h.platform()
+			for range 2 {
+				h.wantRefused(releaseapplier.ReasonPointOfNoReturn)
+			}
+			h.wantPlatform(before)
+			h.wantMarked("1.1.0", digest)
+		})
+	}
+}
+
+func TestMarkerOutlivesAChangeOfThePinnedRoot(t *testing.T) {
+	t.Parallel()
+	h := newUpdateHarness(t)
+	digest := h.offer("1.1.0", 2, contracting)
+	h.approve("1.1.0", digest, "")
+	h.wantApplied("1.1.0")
+	h.switchPinnedRoot()
+	h.resetFloorForPinnedRoot()
+	rebuilt := h.offer("1.1.0", 1, contracting, withAnotherImage)
+	h.approve("1.1.0", rebuilt, "")
+	h.settleWorkloads()
+	before := h.platform()
+	h.wantRefused(releaseapplier.ReasonPointOfNoReturn)
+	h.wantPlatform(before)
+	next := h.offer("1.1.1", 2, contracting)
+	h.approve("1.1.1", next, "")
+	h.wantApplied("1.1.1")
+	h.wantMarked("1.1.1", next)
 }

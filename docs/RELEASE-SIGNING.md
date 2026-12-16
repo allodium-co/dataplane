@@ -501,7 +501,7 @@ release.
 | Reason | Meaning | What to do |
 |---|---|---|
 | `point_of_no_return` | The update started a migration that cannot be undone. | Install a newer release, or fix the cause and try the failed one again. |
-| `origin_not_shown` | The cluster does not prove which release the update started from. | The same. |
+| `origin_not_shown` | The cluster does not prove which release the update started from. | The same. Once a rollback has started and is `Blocked` with this reason, only a newer release helps. |
 | `revoked`, `held` | The old release may not be installed. | Wait for a newer release, or until the hold ends. |
 | `cosignature_missing` | No `ReleaseApproval` with a valid cosignature exists for the old release. | Create it again. The rollback then goes on by itself. |
 | `rollback` | The signed feed does not have the recorded release under that version and digest, or serves older data. | Check the feed and the `PlatformState`. |
@@ -518,30 +518,69 @@ like an update.
 
 **The point of no return.** Some migrations cannot be undone: those of class
 `contract` or `irreversible`. Right before the applier creates the Job of such a
-migration, it records the migration in `status.operation.pointOfNoReturn`. From
-then on the update is not rolled back, also when the Job did not start or failed.
-A migration that the old release already had does not count.
+migration, it marks every Deployment and StatefulSet of the platform with the
+release, records the migration in `status.operation.pointOfNoReturn`, and then
+creates the Job with the same mark. If a mark cannot be written, there is no Job.
+From then on the update is not rolled back, also when the Job did not start or
+failed.
 
-**The annotations.** Both hold a manifest digest, `sha256:` and 64 lowercase hex
-digits:
+A migration that the old release already had does not count. The applier relies
+on that only when the workloads and the signed feed confirm which release the
+update started from. Otherwise, and on a first install, every migration of these
+classes counts.
+
+**The annotations.**
 
 - `allodium.io/updated-from` on a Deployment or StatefulSet, only while an update
-  or a rollback runs: the release the update started from. It is never on the
-  pods, so adding or removing it restarts nothing. The applier removes it before
-  it records a release as applied.
-- `allodium.io/no-return-to` on a Job: the release that the update can no longer
-  go back to.
+  or a rollback is unfinished: the manifest digest of the release the update
+  started from, `sha256:` and 64 lowercase hex digits. It is never on the pods,
+  so adding or removing it restarts nothing. The applier removes it before it
+  records a release as applied.
+- `allodium.io/no-return-from` on the Deployments, StatefulSets and Jobs of the
+  platform: the release whose migration cannot be undone, as
+  `<version>@<manifest digest>`. Before the applier removes what a release no
+  longer has, it copies the marks to every Deployment and StatefulSet. If they
+  name different releases, each gets all the names, with commas between them.
+  Like the other annotation, it is never on the pods and restarts nothing.
+
+**What the mark decides.** The applier reads it from the cluster, so an edited
+`PlatformState` does not change the answer:
+
+- A rollback needs every mark to name exactly the release to go back to.
+- Anything else the applier installs, also a change of settings, must for every
+  mark be the release it names or have a higher version. A rebuild of the same
+  version with another digest is refused. The reason is `point_of_no_return`.
+- A mark that does not name a release stops every install and every rollback. An
+  administrator has to remove the annotation.
+
+Each time a release completes, the applier rewrites the marks that exist to that
+release. It does so only when that version is the only one that runs. A
+completion never adds a mark where there was none.
+
+**An older release by hand.** When the `PlatformState` is intact, the applier
+never installs a release with a lower version than the applied one, also not
+under `manual` with an approval. It is refused with the reason `rollback`. When
+the record no longer shows the newer release, the mark still refuses the older
+one, unless the policy is `manual`, `release_version` names it, and a
+`ReleaseApproval` for exactly that release exists under the pinned root.
 
 **Limits.**
 
 - Whoever may edit the workloads or Jobs in the platform namespaces can forge
-  this proof. Give that right only to people who may also choose the release.
+  this proof, and remove or forge the marks. Give that right only to people who
+  may also choose the release.
 - Only workloads with the version label `helm.sh/chart` show a version. A changed
   workload without it goes unnoticed when no workload carries
   `allodium.io/updated-from`. When no workload shows a version and none carries
   that annotation, there is no rollback.
-- Finished Jobs expire after a day. After that, the `PlatformState` is the only
-  marker of the point of no return.
+- Once an administrator names the older release under `manual` and it has an
+  approval, also one from before the migration, an edited `PlatformState` can
+  make the applier install it over the migration.
+- A mark can stop a rollback that would have been safe: when only some workloads
+  were marked and the migration never ran, when the applier stopped between the
+  mark and the Job, or when the marks were not rewritten because another version
+  still ran. It never allows a wrong one. To go on, install a release with a
+  higher version, or let an administrator remove the annotation.
 
 ## Repairing the applier's record
 

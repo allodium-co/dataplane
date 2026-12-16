@@ -24,7 +24,6 @@ type plannedRelease struct {
 	adopting     bool
 
 	origin        string
-	left          string
 	withoutReturn []release.Migration
 }
 

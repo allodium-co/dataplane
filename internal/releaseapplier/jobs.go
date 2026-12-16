@@ -78,11 +78,10 @@ func (s *session) createJob(ctx context.Context, key objectKey, plan plannedRele
 	if err != nil {
 		return waitProgress{}, err
 	}
-	if err := s.passPointOfNoReturn(ctx, plan, job); err != nil {
+	if err := s.passPointOfNoReturn(ctx, plan, job, child(payload, "metadata")); err != nil {
 		return waitProgress{}, err
 	}
 	setMetadataEntry(child(payload, "metadata"), "annotations", OperationAnnotation, s.state.Status.Operation.ID)
-	s.markNoReturn(child(payload, "metadata"), plan.left)
 	if err := s.renewIfDue(ctx); err != nil {
 		return waitProgress{}, err
 	}

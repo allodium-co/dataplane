@@ -16,6 +16,7 @@ var reasonsAboutOneRelease = []string{
 	ReasonRequirementsUnmet,
 	ReasonRequiresVersion,
 	ReasonOperationIncomplete,
+	ReasonPointOfNoReturn,
 	string(releasetrust.ReasonHeld),
 	string(releasetrust.ReasonRevoked),
 	string(releasetrust.ReasonUpdaterTooOld),

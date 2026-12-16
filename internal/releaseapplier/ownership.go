@@ -66,8 +66,11 @@ func takeOverPatch(rendered, live map[string]any) ([]patchOperation, error) {
 	if err != nil {
 		return nil, err
 	}
-	unchangedSinceRead := patchOperation{Op: "replace", Path: "/metadata/resourceVersion", Value: text(live, "metadata", "resourceVersion")}
-	return append([]patchOperation{unchangedSinceRead}, change...), nil
+	return append([]patchOperation{unchangedSinceRead(live)}, change...), nil
+}
+
+func unchangedSinceRead(live map[string]any) patchOperation {
+	return patchOperation{Op: "replace", Path: "/metadata/resourceVersion", Value: text(live, "metadata", "resourceVersion")}
 }
 
 func takeOverOperations(rendered, live map[string]any) ([]patchOperation, error) {

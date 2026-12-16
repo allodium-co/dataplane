@@ -26,7 +26,7 @@ func (s *session) runSteps(ctx context.Context, plan plannedRelease) error {
 		if err := s.enterStep(ctx, pruneIndex, pruneStepName); err != nil {
 			return err
 		}
-		if err := s.prune(ctx, plan.objects); err != nil {
+		if err := s.pruneKeepingMarkers(ctx, plan.objects); err != nil {
 			return err
 		}
 	}

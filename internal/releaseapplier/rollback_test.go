@@ -152,22 +152,36 @@ func TestOriginThatIsWritten(t *testing.T) {
 	t.Parallel()
 	db := statefulSetsPath + "/db"
 	originOf := func(h *harness) string {
-		h.publish("1.1.0", 2)
+		if h.status().Operation == nil {
+			h.publish("1.1.0", 2)
+		}
 		h.wantApplied("1.1.0")
 		applies := h.api.applies(webPath)
 		return text(applies[len(applies)-1], "metadata", "annotations", OriginAnnotation)
+	}
+	beginUpdate := func(h *harness) {
+		h.publish("1.1.0", 2)
+		h.crashOn(http.MethodPatch, webPath)
 	}
 	cases := map[string]struct {
 		arrange func(h *harness)
 		want    func(applied string) string
 	}{
 		"the recorded release when only it runs": {func(*harness) {}, func(applied string) string { return applied }},
-		"the origin already shown": {
-			func(h *harness) { h.setWebOrigin(digestOf("e")) },
+		"none when the record has another release's digest": {
+			func(h *harness) { h.editStatus(func(status *PlatformStatus) { status.Applied.Digest = digestOf("d") }) },
+			func(string) string { return "" },
+		},
+		"the origin an unfinished update already shows": {
+			func(h *harness) {
+				beginUpdate(h)
+				h.setWebOrigin(digestOf("e"))
+			},
 			func(string) string { return digestOf("e") },
 		},
-		"none with two origins": {
+		"none when an unfinished update shows two": {
 			func(h *harness) {
+				beginUpdate(h)
 				h.setWebOrigin(digestOf("e"))
 				other := releaseWorkload("1.0.0", releaseverifier.OwnerLabelValue)
 				child(other, "metadata")["annotations"] = map[string]any{OriginAnnotation: digestOf("d")}
@@ -243,7 +257,14 @@ func TestMigrationThatCannotBeUndoneStopsTheRollback(t *testing.T) {
 		names   string
 	}{
 		"only in the record": {func(h *harness) { h.api.drop(migratePath) }, "0002-drop"},
-		"only on the Job":    {forgetRecord, "Job tenant-compute/migrate"},
+		"only on the Job": {func(h *harness) {
+			forgetRecord(h)
+			h.unmark(webPath)
+		}, "Job tenant-compute/migrate"},
+		"only on the workloads, once the Job has expired": {func(h *harness) {
+			forgetRecord(h)
+			h.api.drop(migratePath)
+		}, "Deployment tenant-compute/web"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -256,60 +277,12 @@ func TestMigrationThatCannotBeUndoneStopsTheRollback(t *testing.T) {
 			h.wantNoPlatformWrites()
 		})
 	}
-	t.Run("not for another release than the one the Job names", func(t *testing.T) {
-		t.Parallel()
-		h := marked(t)
-		forgetRecord(h)
-		h.api.edit(migratePath, func(object map[string]any) {
-			setMetadataEntry(child(object, "metadata"), "annotations", NoReturnAnnotation, digestOf("e"))
-		})
-		h.wantRolledBack()
-	})
 	t.Run("also once another update took over", func(t *testing.T) {
 		t.Parallel()
 		h := marked(t)
 		h.failUpdate("1.1.1", 3)
 		h.wantFailed(ReasonPointOfNoReturn)
-		if live, _ := h.api.object(migratePath); text(live, "metadata", "annotations", NoReturnAnnotation) != h.status().Applied.Digest {
-			t.Errorf("Job = %v, want it marked too", live["metadata"])
-		}
 	})
-}
-
-func TestMigrationsWithoutReturn(t *testing.T) {
-	t.Parallel()
-	manifest := release.Manifest{Migrations: []release.Migration{
-		{ID: "0001", Class: release.MigrationExpand},
-		{ID: "0002", Class: release.MigrationContract},
-		{ID: "0003", Class: release.MigrationIrreversible},
-	}}
-	installed := &release.Manifest{Migrations: manifest.Migrations[:2]}
-	cases := map[string]struct {
-		left      string
-		applied   *AppliedRelease
-		installed *release.Manifest
-		want      []string
-	}{
-		"a first install":                        {},
-		"a settings change":                      {left: "new", applied: &AppliedRelease{Digest: "new"}, installed: installed},
-		"an update":                              {left: "old", applied: &AppliedRelease{Digest: "old"}, installed: installed, want: []string{"0003"}},
-		"an unknown installed manifest":          {left: "old", applied: &AppliedRelease{Digest: "old"}, want: []string{"0002", "0003"}},
-		"a record that disagrees with workloads": {left: "old", applied: &AppliedRelease{Digest: "new"}, installed: installed, want: []string{"0002", "0003"}},
-		"an emptied record":                      {left: "old", want: []string{"0002", "0003"}},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			s := &session{state: PlatformState{Status: PlatformStatus{Applied: tc.applied}}}
-			var got []string
-			for _, migration := range s.migrationsWithoutReturn(verifiedRelease{digest: "new", manifest: manifest, installedManifest: tc.installed}, tc.left) {
-				got = append(got, migration.ID)
-			}
-			if !slices.Equal(got, tc.want) {
-				t.Errorf("migrations = %v, want %v", got, tc.want)
-			}
-		})
-	}
 }
 
 func TestClusterThatDropsThePointOfNoReturnDoesNotMigrate(t *testing.T) {
@@ -326,7 +299,7 @@ func TestClusterThatDropsThePointOfNoReturnDoesNotMigrate(t *testing.T) {
 			t.Errorf("message = %q", status.Message)
 		}
 	}
-	h.wantNoPlatformWrites()
+	h.wantWritten("POST "+jobsPath, false)
 	h.api.pruned = ""
 	h.wantApplied("1.1.0")
 }

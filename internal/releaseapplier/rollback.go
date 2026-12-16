@@ -126,11 +126,14 @@ func (s *session) continueRollback(ctx context.Context, sel selection) (outcome,
 }
 
 func (s *session) prepareRollback(ctx context.Context, w work, due dueRollback) (plannedRelease, error) {
-	if err := s.checkReturnIsPossible(ctx); err != nil {
+	if err := checkRecordAllowsReturn(s.state.Status); err != nil {
 		return plannedRelease{}, err
 	}
 	verified, err := s.verify(ctx, w)
 	if err != nil {
+		return plannedRelease{}, err
+	}
+	if err := s.checkMarkersAllowReturn(ctx, verified); err != nil {
 		return plannedRelease{}, err
 	}
 	if err := s.checkCameFrom(ctx, w, due); err != nil {

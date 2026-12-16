@@ -464,7 +464,10 @@ func (s *session) install(ctx context.Context, plan plannedRelease) error {
 	if err := run(ctx, plan); err != nil {
 		return err
 	}
-	return s.removeOrigins(ctx)
+	if err := s.removeOrigins(ctx); err != nil {
+		return err
+	}
+	return s.rewriteMarkersTo(ctx, plan)
 }
 
 func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
@@ -473,6 +476,9 @@ func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
 		return plannedRelease{}, err
 	}
 	if err := s.guardHalfInstalled(verified.work()); err != nil {
+		return plannedRelease{}, err
+	}
+	if err := s.checkMarkersAllowInstall(ctx, verified); err != nil {
 		return plannedRelease{}, err
 	}
 	if err := s.checkApproval(ctx, verified); err != nil {
@@ -489,17 +495,15 @@ func (s *session) plan(ctx context.Context, verified verifiedRelease) (plannedRe
 	if err != nil {
 		return plannedRelease{}, err
 	}
-	origin, err := s.originToWrite(ctx, verified.digest)
+	running, err := s.runningVersions(ctx)
 	if err != nil {
 		return plannedRelease{}, err
 	}
-	left := s.releaseLeft(origin)
 	plan := plannedRelease{
 		verifiedRelease: verified,
 		objects:         objects,
-		origin:          origin,
-		left:            left,
-		withoutReturn:   s.migrationsWithoutReturn(verified, left),
+		origin:          s.originToWrite(running, verified),
+		withoutReturn:   migrationsWithoutReturn(verified.manifest, s.installedBefore(running, verified)),
 	}
 	return plan, s.preflight(ctx, &plan)
 }
