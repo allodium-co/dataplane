@@ -48,7 +48,7 @@ type VerifyResult struct {
 
 func VerifyRepo(opts VerifyOptions) (VerifyResult, error) {
 	now := resolveNow(opts.Now)
-	tm, err := loadAndWalkRootChain(opts.RepoDir, opts.PinnedRootPath, now)
+	tm, err := loadRootChainWithoutReturningKeys(opts.RepoDir, opts.PinnedRootPath, now)
 	if err != nil {
 		return VerifyResult{}, err
 	}

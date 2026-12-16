@@ -210,6 +210,9 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
   allodium-release sign root --repo ./staging-repo --key "piv:serial=<R2_SERIAL>,slot=9c"
   ```
 
+  A timestamp or snapshot key that a root dropped can never return to that
+  role: `root rotate` refuses it and `verify` fails, so use a new key.
+
 - **Root environment:** mark a root that has no environment yet, or tighten a
   marked one (`dev` to `staging` to `production`), then sign the new root as
   above. A marked root is never loosened; start a new repository instead.
