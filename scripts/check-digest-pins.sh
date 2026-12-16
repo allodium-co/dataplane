@@ -9,11 +9,11 @@
 # TOOL_CATALOG JSON) — must be pinned by digest (repository@sha256:<64 hex>)
 # so a moved tag can never change what runs in a customer cluster.
 #
-# Empty env values are allowed only for TRINO_OPA_IMAGE and
-# SPARK_AUTH_PROXY_IMAGE (where empty uses the agent binary's built-in
-# digest-pinned default, checked by Go unit tests) and for unconfigured tool
-# catalog entries (where empty means the tool is not offered). Every other
-# image field must be non-empty and end in @sha256:<64 lowercase hex>.
+# Empty env values are allowed only for SPARK_AUTH_PROXY_IMAGE (where empty uses
+# the agent binary's built-in digest-pinned default, checked by Go unit tests)
+# and for unconfigured tool catalog entries (where empty means the tool is not
+# offered). Every other image field must be non-empty and end in
+# @sha256:<64 lowercase hex>.
 # A file with no Kubernetes objects fails too, so an empty render cannot pass.
 #
 # Usage:
@@ -102,17 +102,17 @@ if [ -n "$containers" ]; then
   report_lines "$out"
 fi
 
-# 2. Every container env var whose name ends in _IMAGE. TRINO_OPA_IMAGE and
-#    SPARK_AUTH_PROXY_IMAGE may be empty (the agent falls back to its built-in
-#    digest-pinned constants); every other *_IMAGE env must be non-empty, and
-#    any non-empty value must carry @sha256:<64 lowercase hex>.
+# 2. Every container env var whose name ends in _IMAGE. SPARK_AUTH_PROXY_IMAGE
+#    may be empty (the agent falls back to its built-in digest-pinned
+#    constant); every other *_IMAGE env must be non-empty, and any non-empty
+#    value must carry @sha256:<64 lowercase hex>.
 ENV="$OBJ"' | .. | select(tag == "!!map") | select(has("env")) | select(.env | tag == "!!seq") | (.name // "?") as $c | .env[] | select(tag == "!!map")'
 image_envs="$(query -o=json -I=0 "$ENV"' | select((.name | tag) == "!!str") | select(.name | test("_IMAGE$"))
   | {"where": $obj + ": container " + $c, "name": .name, "value": ((.value // "") | to_string)}')"
 if [ -n "$image_envs" ]; then
   out="$(jq -r --arg re "$DIGEST_RE" '
     select(
-      (.value == "" and (.name != "TRINO_OPA_IMAGE" and .name != "SPARK_AUTH_PROXY_IMAGE"))
+      (.value == "" and .name != "SPARK_AUTH_PROXY_IMAGE")
       or (.value != "" and (.value | test($re) | not))
     )
     | "\(.where): env \(.name)=\"\(.value)\" is not pinned by digest (want repository@sha256:<64 hex>)"

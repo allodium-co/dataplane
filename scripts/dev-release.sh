@@ -19,6 +19,8 @@
 #   RELEASE_VERIFIER_IMAGE   optional: the verifier beside the release, only
 #                        recorded with its images
 #   SOURCE_TAG           the IMAGE_TAG the images were built under
+#   CHART_REGISTRY       OCI host/path the release's charts are pushed to, no
+#                        oci:// prefix, which is where Helm installs them from
 # Env for await:
 #   DEV_RELEASE_TIMEOUT  seconds to wait (default 180)
 #
@@ -32,13 +34,15 @@
 # charts may ever be written there.
 #
 # publish writes .local-charts/dev-release.env, which await and
-# scripts/up-tenant.sh source.
+# scripts/up-tenant.sh source, and .local-charts/version, the version of the
+# charts it pushed.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE_REGISTRY="charts.localhost:5001/allodium/images"
 CHANNEL="dev"
 RELEASE_ENV="$REPO_ROOT/.local-charts/dev-release.env"
+CHARTS_VERSION_FILE="$REPO_ROOT/.local-charts/version"
 
 SERVER="allodium-dev-feed"
 SERVER_IMAGE="docker.io/library/busybox:1.36"
@@ -225,6 +229,15 @@ build_release() {
     bash "$REPO_ROOT/scripts/release-manifest.sh" "$WORK/charts" "$WORK/release" >&2
 }
 
+# Helm installs the archives the release signs, not a second build of them: the
+# chart version is in labels and Job names, so another version would be an
+# install that no signed release renders.
+push_charts() {
+  REGISTRY="$CHART_REGISTRY" bash "$REPO_ROOT/scripts/publish-charts.sh" --push "$WORK/charts" >&2
+  mkdir -p "$(dirname "$CHARTS_VERSION_FILE")"
+  echo "$VERSION" >"$CHARTS_VERSION_FILE"
+}
+
 # The timestamp goes last: clients read only what it names, so until then the
 # verifier keeps seeing the release before this one.
 sign_release() {
@@ -328,6 +341,7 @@ write_release_env() {
 cmd_publish() {
   : "${SOURCE_TAG:?SOURCE_TAG not set}"
   : "${MARIMO_IMAGE?MARIMO_IMAGE not set: set it empty to offer no marimo}"
+  : "${CHART_REGISTRY:?CHART_REGISTRY not set}"
   need go git helm yq jq podman
   resolve_images
   SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
@@ -336,6 +350,7 @@ cmd_publish() {
   ensure_feed
   choose_version
   build_release
+  push_charts
   sign_release
   check_release
   ensure_server
