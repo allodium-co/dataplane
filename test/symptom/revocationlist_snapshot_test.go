@@ -105,7 +105,7 @@ func assertFeedRefusedOnRevocations(t *testing.T, releases map[string]releasever
 func TestFreshInstallRefusesACurrentFeedServedWithAnOlderRevocationList(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	h := newCLIFeedHarness(t, now)
-	digest := h.publish(twoMinorVerifierManifest("1.4.2", 10, 1, "sha256:"+strings.Repeat("a", 64)))
+	digest := h.publish(twoMinorVerifierManifest("1.4.2", 10, 0, "sha256:"+strings.Repeat("a", 64)))
 	beforeRevocation := h.readRevocations()
 	h.revoke(digest, "1.4.2", 10, 11, "compromised build")
 	h.verifyRepo()
@@ -134,7 +134,7 @@ func TestFreshInstallRefusesACurrentFeedServedWithAnOlderRevocationList(t *testi
 func TestInstallRefusesAFeedWhoseSnapshotDoesNotListTheRevocationList(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	repo := newTestReleaseRepo(t, now)
-	repo.publishRelease(twoMinorVerifierManifest("1.4.2", 10, 1, "sha256:"+strings.Repeat("a", 64)), repo.targetKeys[:2], true)
+	repo.publishRelease(twoMinorVerifierManifest("1.4.2", 10, 0, "sha256:"+strings.Repeat("a", 64)), repo.targetKeys[:2], true)
 
 	listed := pollFromAFreshInstall(t, repo.fsRepo(), repo.pinnedRoot, now)
 	if status := listed["release-1.4.2"].Status; status.Phase != releaseverifier.PhaseAvailable || !status.Verified {
