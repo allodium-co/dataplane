@@ -71,3 +71,38 @@ func TestReleaseCLIRefusesASnapshotOfAHalfSignedRevocationList(t *testing.T) {
 	o.mustRun(o.signOnline("timestamp")...)
 	o.mustRun("verify", "--repo", o.repoDir)
 }
+
+func TestReleaseCLICannotPublishASecondListUnderAPublishedVersionThatDropsTheRevocation(t *testing.T) {
+	o := newSoftwareKeyOperator(t)
+	o.publishWithSoftwareKeys("staging")
+	beforeRevocation := o.readRevocations()
+	refresh := []string{"root", "revoke", "--refresh", "--repo", o.repoDir, "--sign-key", o.key("r1"), "--sign-key", o.key("r2")}
+	publishedCopy := filepath.Join(o.repoDir, "metadata", "2.revocations.json")
+
+	o.revoke("a", "r1", "r2")
+	o.mustRun(o.signOnline("snapshot")...)
+	o.mustRun(o.signOnline("timestamp")...)
+	published := o.readRevocations()
+
+	if err := os.WriteFile(o.revocationsPath(), beforeRevocation, 0o600); err != nil {
+		t.Fatalf("put the older revocations.json back: %v", err)
+	}
+	o.mustRun(refresh...)
+	o.mustRefuse("copy metadata/2.revocations.json over revocations.json", o.signOnline("snapshot")...)
+	o.mustRefuse("revocations.json v2 is not covered", o.signOnline("timestamp")...)
+
+	kept, err := os.ReadFile(publishedCopy)
+	if err != nil || string(kept) != string(published) {
+		t.Fatalf("published copy = %q, err = %v, want it kept as %q", kept, err, published)
+	}
+	if err := os.WriteFile(o.revocationsPath(), kept, 0o600); err != nil {
+		t.Fatalf("follow the advice: %v", err)
+	}
+	o.mustRun(refresh...)
+	o.mustRun(o.signOnline("snapshot")...)
+	o.mustRun(o.signOnline("timestamp")...)
+	o.mustRun("verify", "--repo", o.repoDir)
+	if list := string(o.readRevocations()); !strings.Contains(list, strings.Repeat("a", 64)) {
+		t.Fatalf("revocations.json = %s, want the revocation kept", list)
+	}
+}

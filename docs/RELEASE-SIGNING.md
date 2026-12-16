@@ -350,3 +350,11 @@ with that version, its length, and its SHA-256. The file at the top of the
 repository stays. It is the one the root keys sign, and the one the in-cluster
 verifier reads. Keep each copy published for as long as a published snapshot
 lists it.
+
+The content of a listed version never changes: `sign snapshot` refuses a
+`revocations.json` that is older than the one the latest snapshot lists, or
+that has other content under the same version. To recover, copy
+`metadata/<v>.revocations.json` over `revocations.json`, then make any change
+with `root revoke`, which gives the list a new version. Adding a signature with
+`sign revocations` keeps the version and is allowed, but the next snapshot then
+replaces the published copy.
