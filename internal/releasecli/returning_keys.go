@@ -16,12 +16,12 @@ type rootKey struct {
 	material string
 }
 
-func refuseReturningKeysInNextRoot(repoDir string, next *metadata.Metadata[metadata.RootType]) error {
-	earlier, err := loadEveryRoot(repoDir)
+func refuseReturningKeysInRoot(repoDir string, root *metadata.Metadata[metadata.RootType]) error {
+	earlier, err := loadRootsBelow(repoDir, root.Signed.Version)
 	if err != nil {
 		return err
 	}
-	return refuseReturningKeys(earlier, next)
+	return refuseReturningKeys(earlier, root)
 }
 
 func loadRootChainWithoutReturningKeys(repoDir, pinnedPath string, now time.Time) (*trustedmetadata.TrustedMetadata, error) {
@@ -36,7 +36,8 @@ func loadRootChainWithoutReturningKeys(repoDir, pinnedPath string, now time.Time
 }
 
 func refuseReturningKeysInRepo(repoDir string) error {
-	roots, err := loadEveryRoot(repoDir)
+	latest := max(1, latestMetadataVersion(repoDir, metadata.ROOT))
+	roots, err := loadRootsBelow(repoDir, latest+1)
 	if err != nil {
 		return err
 	}
@@ -48,11 +49,9 @@ func refuseReturningKeysInRepo(repoDir string) error {
 	return nil
 }
 
-func loadEveryRoot(repoDir string) ([]*metadata.Metadata[metadata.RootType], error) {
-	const firstVersion = int64(1)
-	latest := max(firstVersion, latestMetadataVersion(repoDir, metadata.ROOT))
+func loadRootsBelow(repoDir string, end int64) ([]*metadata.Metadata[metadata.RootType], error) {
 	var roots []*metadata.Metadata[metadata.RootType]
-	for version := firstVersion; version <= latest; version++ {
+	for version := int64(1); version < end; version++ {
 		root, err := loadRootVersion(repoDir, version)
 		if err != nil {
 			return nil, fmt.Errorf("check for returning keys: load root version %d: %w", version, err)

@@ -70,7 +70,7 @@ func (o *softwareKeyOperator) rootPath(version int64) string {
 	return filepath.Join(o.repoDir, "metadata", fmt.Sprintf("%d.root.json", version))
 }
 
-func (o *softwareKeyOperator) handWriteNextRoot(change func(*metadata.RootType)) {
+func (o *softwareKeyOperator) handWriteNextRoot(signedBy []string, change func(*metadata.RootType)) {
 	o.t.Helper()
 	root, err := metadata.Root().FromFile(filepath.Join(o.repoDir, "metadata", "root.json"))
 	if err != nil {
@@ -79,7 +79,7 @@ func (o *softwareKeyOperator) handWriteNextRoot(change func(*metadata.RootType))
 	root.Signed.Version++
 	change(&root.Signed)
 	root.ClearSignatures()
-	for _, name := range []string{"r1", "r2"} {
+	for _, name := range signedBy {
 		signer, err := releasecli.NewDefaultSignerOpener(nil).OpenSigner(o.key(name))
 		if err != nil {
 			o.t.Fatalf("open %s: %v", name, err)
@@ -97,9 +97,9 @@ func (o *softwareKeyOperator) handWriteNextRoot(change func(*metadata.RootType))
 	}
 }
 
-func (o *softwareKeyOperator) handAddKey(role string, key *metadata.Key) {
+func (o *softwareKeyOperator) handAddKey(role string, key *metadata.Key, signedBy ...string) {
 	o.t.Helper()
-	o.handWriteNextRoot(func(root *metadata.RootType) {
+	o.handWriteNextRoot(signedBy, func(root *metadata.RootType) {
 		if err := root.AddKey(key, role); err != nil {
 			o.t.Fatalf("add key to %s: %v", role, err)
 		}
@@ -108,7 +108,7 @@ func (o *softwareKeyOperator) handAddKey(role string, key *metadata.Key) {
 
 func (o *softwareKeyOperator) handRemoveKey(role, keyID string) {
 	o.t.Helper()
-	o.handWriteNextRoot(func(root *metadata.RootType) {
+	o.handWriteNextRoot([]string{"r1", "r2"}, func(root *metadata.RootType) {
 		if err := root.RevokeKey(keyID, role); err != nil {
 			o.t.Fatalf("remove key from %s: %v", role, err)
 		}
@@ -206,7 +206,7 @@ func TestReleaseCLIVerifyRefusesAFullySignedRootChainThatBringsBackAReplacedOnli
 			name: "the newest root lists the key again",
 			bringBack: func(o *softwareKeyOperator, role string) string {
 				key, id := o.publicKey("online")
-				o.handAddKey(role, key)
+				o.handAddKey(role, key, "r1", "r2")
 				return id
 			},
 			latestRoot:  3,
@@ -216,7 +216,7 @@ func TestReleaseCLIVerifyRefusesAFullySignedRootChainThatBringsBackAReplacedOnli
 			name: "a later root dropped the key again",
 			bringBack: func(o *softwareKeyOperator, role string) string {
 				key, id := o.publicKey("online")
-				o.handAddKey(role, key)
+				o.handAddKey(role, key, "r1", "r2")
 				o.handRemoveKey(role, id)
 				return id
 			},
@@ -232,7 +232,7 @@ func TestReleaseCLIVerifyRefusesAFullySignedRootChainThatBringsBackAReplacedOnli
 				if aliasID == replacedID {
 					o.t.Fatal("the other keytype did not change the key ID")
 				}
-				o.handAddKey(role, alias)
+				o.handAddKey(role, alias, "r1", "r2")
 				return aliasID
 			},
 			latestRoot:  3,
@@ -265,10 +265,39 @@ func TestReleaseCLIRootRotateReplacesAnOnlineKeyThatASignedRootBroughtBack(t *te
 			o := newPublishedOperatorWithSpareKeys(t, "fresh", "fresher")
 			returned, returnedID := o.publicKey("online")
 			o.rotateFullySigned(o.swapKey(role, "online", "fresh")...)
-			o.handAddKey(role, returned)
+			o.handAddKey(role, returned, "r1", "r2")
 
 			o.mustRefuse(returnedKeyMessage(role, returnedID, 4), o.rotateArgs(o.swapKey(role, "fresh", "fresher")...)...)
 			o.rotateFullySigned(o.swapKey(role, "online", "fresher")...)
+		})
+	}
+}
+
+func TestReleaseCLISignRootRefusesTheLastSignatureOnARootThatBringsBackAReplacedOnlineKey(t *testing.T) {
+	for _, role := range onlineRoles {
+		t.Run(role, func(t *testing.T) {
+			o := newPublishedOperatorWithSpareKeys(t, "fresh")
+			returned, returnedID := o.publicKey("online")
+			o.rotateFullySigned(o.swapKey(role, "online", "fresh")...)
+			o.handAddKey(role, returned, "r1")
+
+			o.mustRefuse(returnedKeyMessage(role, returnedID, 3), "sign", "root", "--repo", o.repoDir, "--key", o.key("r2"))
+		})
+	}
+}
+
+func TestReleaseCLISignRootSignsARootThatDropsTheKeyASignedRootBroughtBack(t *testing.T) {
+	for _, role := range onlineRoles {
+		t.Run(role, func(t *testing.T) {
+			o := newPublishedOperatorWithSpareKeys(t, "fresh")
+			returned, returnedID := o.publicKey("online")
+			o.rotateFullySigned(o.swapKey(role, "online", "fresh")...)
+			o.handAddKey(role, returned, "r1", "r2")
+
+			o.mustRun(o.rotateArgs("--remove-key", role+":"+returnedID)...)
+			for _, signer := range []string{"r1", "r2"} {
+				o.mustRun("sign", "root", "--repo", o.repoDir, "--key", o.key(signer))
+			}
 		})
 	}
 }
