@@ -26,12 +26,12 @@
 #                 allodium-agent's image.repository and image.digest (required).
 #                 The gateway's verifier and NetworkPolicy canary inherit it.
 #                 Set but empty keeps the chart's appVersion fallback: for local
-#                 charts, whose installs pass the image through agent_image.
+#                 charts, whose installs set the image in the chart's values.
 #   SPARK_IMAGE   the Spark Connect image as repository@sha256:<64 hex>, written
 #                 into allodium-agent's compute.sparkImageRepository and
 #                 compute.sparkImageDigest (required). Set but empty keeps the
 #                 chart's appVersion fallback: for local charts, whose installs
-#                 pass the image through spark_image.
+#                 set the image in the chart's values.
 #   MARIMO_IMAGE  the marimo tool image as repository@sha256:<64 hex>, written
 #                 into allodium-agent's tools.catalog.marimo.image (required).
 #                 The release passes the digest it just pushed for this tag.
@@ -46,8 +46,8 @@
 #                 The release passes the digest it just pushed for this tag.
 #                 Set but empty keeps both charts' empty default, which falls
 #                 back to ghcr.io/allodium-co/dataplane/query-log:<VERSION>:
-#                 for local charts, whose installs pass the image through the
-#                 module's query_log_image.
+#                 for local charts, whose installs set the image in the charts'
+#                 values.
 #   PLAIN_HTTP    set to "1" to push over plain HTTP (local registry testing only)
 #
 # Only data-plane charts are published — control-plane charts

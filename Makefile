@@ -10,11 +10,11 @@
 #
 # Local tenants install the way customers do: `terraform apply` of the
 # data-plane module (scripts/tenant-tf.sh, terraform/harness/e2e-local) with
-# the tfvars the control plane issues, against charts pushed from this working
-# tree to a local registry and locally built images, tagged there with the
-# commit they were built from and deployed by digest. Each deploy is also
-# published as a signed dev release that the tenant's release verifier checks
-# (docs/RELEASE-SIGNING.md, "Dev releases").
+# the tfvars the control plane issues sets up the updater, which installs the
+# platform from a signed release. Here that is a dev release of the charts in
+# this working tree and of locally built images, which a local registry serves
+# under the tag of the commit they were built from and the release names by
+# digest (docs/RELEASE-SIGNING.md, "Dev releases").
 
 # ---------------------------------------------------------------------------
 # Shared variables
@@ -65,10 +65,10 @@ QUERY_LOG_IMAGE        = $(LOCAL_IMAGE_REGISTRY)/query-log:$(IMAGE_TAG)
 ISSUER_IMAGE           = $(LOCAL_IMAGE_REGISTRY)/issuer:$(IMAGE_TAG)
 RELEASE_VERIFIER_IMAGE = $(LOCAL_IMAGE_REGISTRY)/release-verifier:$(IMAGE_TAG)
 
-# The releases the tenant's verifier checks: dev publishes and serves this
-# checkout as one, staging is the public staging feed. Only a kind cluster's
-# pods can reach the dev feed. Plain `=`, as above.
-RELEASE_FEED = $(if $(filter kind-%,$(KUBE_CONTEXT)),dev,staging)
+# The feed the tenant's updater installs from. Only dev works here, a feed of
+# this checkout's own releases: another one would need its own root and update
+# policy. Plain `=`, as above.
+RELEASE_FEED = dev
 
 # IdP group that administers the tenant's catalog. Set by the customer in their
 # own Terraform, never issued by the control plane, so it is not in TFVARS.
@@ -79,7 +79,7 @@ CATALOG_ADMIN_GROUP ?= lakehouse-admins
 CONTROLPLANE_DIR ?= ../controlplane
 
 # Local chart registry (make chart-registry) and the version of the charts
-# last pushed to it, by a dev release or make push-local-charts.
+# make push-local-charts last pushed to it.
 LOCAL_CHART_REGISTRY      := charts.localhost:5001/allodium/charts
 LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 
@@ -103,17 +103,19 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 # ===========================================================================
 
 # ---------------------------------------------------------------------------
-# up-tenant — install the tenant with Terraform, from the charts in this
-#   working tree, into tenant-<TENANT>-storage, -compute, -issuer and -updater,
-#   and publish the same charts and images as a signed dev release. It
-#   succeeds only when the tenant's release verifier reports that release
-#   verified and available. Re-run it to apply chart or module changes.
+# up-tenant — install or upgrade the tenant in tenant-<TENANT>-storage,
+#   -compute, -issuer and -updater from this checkout: publish its charts and
+#   the images as a signed dev release, apply the Terraform module, and wait
+#   until the tenant's updater has installed that release and is at rest.
+#   Re-run it to apply chart or module changes. A tenant that Helm installed is
+#   first handed to the updater as it is, without restarting a pod; if that
+#   stops half-way, run the same command again and it continues.
 #   scripts/up-tenant.sh lists the steps.
 # Usage: make up-tenant TENANT=<name> TFVARS=<path>/allodium-<ws>.auto.tfvars
 #          [CATALOG_ADMIN_GROUP=<IdP group>] [IMAGE_TAG=<tag>]
 #          [AGENT_IMAGE=<ref>] [SPARK_IMAGE=<ref>] [MARIMO_IMAGE=<ref|empty>]
 #          [QUERY_LOG_IMAGE=<ref>] [ISSUER_IMAGE=<ref>]
-#          [RELEASE_VERIFIER_IMAGE=<ref>] [RELEASE_FEED=dev|staging]
+#          [RELEASE_VERIFIER_IMAGE=<ref>]
 # Needs: the workspace's tfvars (create the workspace in the accounts UI and
 #   download it), ~/.config/allodium/s3/<TENANT>.env, and the images at
 #   IMAGE_TAG from make build-dataplane-images.
@@ -123,17 +125,14 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 #   deployed, so a missing image fails before anything changes. So does a kind
 #   node that cannot pull from that registry: the controlplane repo's
 #   scripts/cluster.sh local-registry sets the nodes up for it.
-#   The marimo image goes into the local charts, whose tool catalog names it;
-#   the others reach the charts through the module's inputs.
 # To put a stack back on the images it ran before, pass the recorded refs: a
 #   digest ref, a tag in the local registry, or a localhost/<name>:<tag> in the
 #   host podman store. MARIMO_IMAGE= (empty) deploys without marimo. The other
-#   images cannot be empty in a dev release; with RELEASE_FEED=staging an empty
-#   one falls back to the image published with the local charts' version, which
-#   no registry has.
-# RELEASE_FEED=staging publishes no dev release and waits for none: the
-#   verifier reads the public staging feed. It is the default, and the only
-#   choice, for a context that is not a kind cluster's.
+#   images cannot be empty.
+# KUBE_CONTEXT must be a kind cluster's, whose pods can reach the dev feed.
+#   RELEASE_FEED takes no other value than dev.
+# DEV_RELEASE_TIMEOUT=<seconds> in the environment changes how long it waits for
+#   the updater, 25 minutes by default.
 # CATALOG_ADMIN_GROUP (default lakehouse-admins) names the IdP group whose
 #   members administer the catalog. It is the customer's own input, so the
 #   issued tfvars does not carry it.
@@ -149,7 +148,6 @@ up-tenant:
 	  echo "  (S3_ENDPOINT, S3_REGION, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY)." >&2; \
 	  exit 1; }
 	@TENANT='$(TENANT)' TFVARS_FILE='$(abspath $(TFVARS))' S3_ENV_FILE='$(S3_ENV_FILE)' \
-	CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' \
 	KUBE_CONTEXT='$(KUBE_CONTEXT)' CONTROLPLANE_DIR='$(abspath $(CONTROLPLANE_DIR))' \
 	AGENT_IMAGE='$(AGENT_IMAGE)' SPARK_IMAGE='$(SPARK_IMAGE)' MARIMO_IMAGE='$(MARIMO_IMAGE)' \
 	QUERY_LOG_IMAGE='$(QUERY_LOG_IMAGE)' ISSUER_IMAGE='$(ISSUER_IMAGE)' \
@@ -159,14 +157,15 @@ up-tenant:
 
 # ---------------------------------------------------------------------------
 # dev-release — publish the charts in this working tree and the images at
-#   IMAGE_TAG as a signed dev release on the tenant's feed, without deploying
-#   anything. A tenant that make up-tenant installed checks it on its next poll,
-#   unless the feed container got a new address since: its egress rule names the
-#   old one until the next make up-tenant.
+#   IMAGE_TAG as a signed dev release on the tenant's feed, without applying
+#   Terraform. A tenant that make up-tenant installed upgrades to it by itself,
+#   within a minute, unless the feed container got a new address since: its
+#   egress rule names the old one until the next make up-tenant. Nothing records
+#   the commit such an upgrade was built from, which make up-tenant does.
 # Usage: make dev-release TENANT=<name> [IMAGE_TAG=<tag>]
 # ---------------------------------------------------------------------------
 dev-release: chart-registry
-	@TENANT='$(TENANT)' KUBE_CONTEXT='$(KUBE_CONTEXT)' CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' \
+	@TENANT='$(TENANT)' KUBE_CONTEXT='$(KUBE_CONTEXT)' \
 	AGENT_IMAGE='$(AGENT_IMAGE)' SPARK_IMAGE='$(SPARK_IMAGE)' MARIMO_IMAGE='$(MARIMO_IMAGE)' \
 	QUERY_LOG_IMAGE='$(QUERY_LOG_IMAGE)' ISSUER_IMAGE='$(ISSUER_IMAGE)' \
 	RELEASE_VERIFIER_IMAGE='$(RELEASE_VERIFIER_IMAGE)' SOURCE_TAG='$(IMAGE_TAG)' \
@@ -174,18 +173,17 @@ dev-release: chart-registry
 
 # ---------------------------------------------------------------------------
 # down-tenant — destroy the tenant's install and its Terraform workspace, and
-#   stop serving its dev releases. Touches no other tenant and not the control
-#   plane, and keeps the stack's dev root and keys.
+#   stop serving its dev releases. What the updater installed goes with the
+#   tenant's namespaces. Needs no release and no feed. Touches no other tenant
+#   and not the control plane, and keeps the stack's dev root and keys.
 # Usage: make down-tenant TENANT=<name> [TFVARS=<path>]
 #   TFVARS defaults to the copy make up-tenant saved.
 # ---------------------------------------------------------------------------
 down-tenant:
 	@test -n "$(TENANT)" || { echo "usage: make down-tenant TENANT=<name>" >&2; exit 1; }
 	@test -f "$(S3_ENV_FILE)" || { echo "$(S3_ENV_FILE) not found" >&2; exit 1; }
-	@test -f "$(LOCAL_CHARTS_VERSION_FILE)" || { echo "$(LOCAL_CHARTS_VERSION_FILE) not found: run make push-local-charts" >&2; exit 1; }
 	set -a && . "$(S3_ENV_FILE)" && set +a && \
 	TENANT='$(TENANT)' TFVARS_FILE='$(if $(TFVARS),$(abspath $(TFVARS)))' \
-	CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' CHART_VERSION="$$(cat $(LOCAL_CHARTS_VERSION_FILE))" \
 	KUBE_CONTEXT='$(KUBE_CONTEXT)' CATALOG_ADMIN_GROUP='$(CATALOG_ADMIN_GROUP)' \
 	bash scripts/tenant-tf.sh destroy
 	@TENANT='$(TENANT)' KUBE_CONTEXT='$(KUBE_CONTEXT)' bash scripts/dev-release.sh remove
@@ -267,13 +265,14 @@ verify-agent-rbac:
 	@COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-agent-rbac.sh "$(TENANT)"
 
 # ---------------------------------------------------------------------------
-# verify-updater-rbac — live check of the updater's two ServiceAccounts,
-#   release-verifier and release-applier, each with a token of its own.
+# verify-updater-rbac — live check of the updater's three ServiceAccounts,
+#   release-verifier, release-applier and await-install, each with a token of
+#   its own.
 # Live:   each holds every right in the module's files/updater-rbac.json
 #         and is denied Secrets, RBAC, pods, the other's objects and the other
 #         tenant; the updater namespace refuses any image but the pinned one;
 #         nobody but Kubernetes, cluster administrators and the subjects in
-#         TRUSTED_SUBJECTS can act as the applier.
+#         TRUSTED_SUBJECTS can act as the applier or as await-install.
 # Requires: make up-tenant already done for two tenants. OTHER_TENANT names the
 #   second one (default: one found on the cluster). ALLOW_SINGLE_TENANT=1 skips
 #   the isolation checks when there is only one.
@@ -427,15 +426,15 @@ chart-registry:
 
 # ---------------------------------------------------------------------------
 # push-local-charts — package the data-plane charts from the working tree and
-#   push them to the local registry as version 0.0.0-base.<unix seconds>, for
-#   an install without a dev release: up-tenant with RELEASE_FEED=staging, or a
-#   cluster of its own. A dev release pushes the charts it signed instead.
+#   push them to the local registry as version 0.0.0-base.<unix seconds>, to
+#   try them with helm in a cluster of its own. No tenant installs from there:
+#   the updater reads the charts from the feed of signed releases.
 #   The version is written to $(LOCAL_CHARTS_VERSION_FILE).
 #   publish-charts.sh sets the agent chart's marimo image the way a release
 #   does, to MARIMO_IMAGE pinned by digest; scripts/local-images.sh resolves a
 #   tag. MARIMO_IMAGE= keeps the chart's empty image, which offers no marimo.
-#   The other images are passed empty, which keeps the charts' own: up-tenant
-#   hands the local builds to the module's inputs instead.
+#   The other images are passed empty, which keeps the charts' own; set local
+#   builds in the values.
 # Usage: make push-local-charts [MARIMO_IMAGE=<ref|empty>]
 # ---------------------------------------------------------------------------
 push-local-charts: chart-registry

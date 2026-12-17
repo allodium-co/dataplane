@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # dev-release.sh — publish this checkout as a signed dev release that one local
-# tenant's release verifier checks, and wait until it has.
+# tenant's updater installs, and wait until it has.
 #
 # Usage:
 #   scripts/dev-release.sh publish   sign and serve a release of these images and charts
-#   scripts/dev-release.sh await     wait until the tenant's verifier reports it verified
+#   scripts/dev-release.sh serve     serve a release the tenant's feed already offers
+#   scripts/dev-release.sh await     wait until the tenant's updater has installed it
+#   scripts/dev-release.sh record    write down in the cluster what it was built from
 #   scripts/dev-release.sh remove    stop serving the tenant's releases
-# make up-tenant runs publish and await, make dev-release runs publish, and
+# make up-tenant runs all but remove, make dev-release runs publish, and
 # make down-tenant runs remove. Results go to stdout, progress to stderr.
 #
 # Env for all:
@@ -16,33 +18,35 @@
 #   AGENT_IMAGE SPARK_IMAGE QUERY_LOG_IMAGE ISSUER_IMAGE   images the release
 #                        runs, as any ref scripts/local-images.sh resolves
 #   MARIMO_IMAGE         the same; set but empty offers no marimo
-#   RELEASE_VERIFIER_IMAGE   optional: the verifier beside the release, only
-#                        recorded with its images
+#   RELEASE_VERIFIER_IMAGE   optional: the updater's image beside the release,
+#                        only recorded with its images
 #   SOURCE_TAG           the IMAGE_TAG the images were built under
-#   CHART_REGISTRY       OCI host/path the release's charts are pushed to, no
-#                        oci:// prefix, which is where Helm installs them from
+# Env for serve:
+#   VERSION              the release, which must be in the feed on disk
 # Env for await:
-#   DEV_RELEASE_TIMEOUT  seconds to wait (default 180)
+#   DEV_RELEASE_TIMEOUT  seconds to wait (default 1500)
+#   DEV_RELEASE_SETTLE   seconds the updater must have stood still on a refusal
+#                        or failure of the release before that ends the wait
+#                        (default 120)
 #
 # State, in ${XDG_STATE_HOME:-~/.local/state}/allodium:
 #   dev-release/<context>/keys/    software signing keys, private to this user
 #   dev-release/<context>/repo/    the stack's TUF root and an empty repository
-#   dev-feed/<context>/<tenant>/   the feed the tenant's verifier reads
+#   dev-feed/<context>/<tenant>/   the feed the tenant's updater reads, with the
+#                                  charts of its releases
 # One root per stack, so only that stack trusts its dev releases. One feed per
 # tenant, so deploying to one tenant offers its release to no other. Everything
 # under dev-feed is served over plain HTTP: only public metadata, manifests and
 # charts may ever be written there.
 #
-# publish writes .local-charts/dev-release.env, which await and
-# scripts/up-tenant.sh source, and .local-charts/version, the version of the
-# charts it pushed.
+# publish and serve write .local-charts/dev-release.env, which await, record and
+# scripts/up-tenant.sh source.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE_REGISTRY="charts.localhost:5001/allodium/images"
 CHANNEL="dev"
 RELEASE_ENV="$REPO_ROOT/.local-charts/dev-release.env"
-CHARTS_VERSION_FILE="$REPO_ROOT/.local-charts/version"
 
 SERVER="allodium-dev-feed"
 SERVER_IMAGE="docker.io/library/busybox:1.36"
@@ -50,7 +54,7 @@ SERVER_NETWORK="kind"
 SERVER_PORT=8080
 
 # Nothing re-signs a dev feed on a schedule, so what it signs must outlive any
-# time a stack stands idle: the verifier refuses a feed that has expired.
+# time a stack stands idle: the updater refuses a feed that has expired.
 ROOT_DAYS=3650
 METADATA_DAYS=365
 
@@ -58,7 +62,7 @@ log() { echo "dev-release: $*" >&2; }
 die() { log "$*"; exit 1; }
 
 usage() {
-  echo "usage: $0 publish|await|remove" >&2
+  echo "usage: $0 publish|serve|await|record|remove" >&2
   exit 2
 }
 
@@ -75,6 +79,7 @@ is_tenant() { [[ $1 =~ ^[a-z0-9]([-a-z0-9]{0,46}[a-z0-9])?$ ]]; }
 
 # --- The stack's root ---------------------------------------------------------
 
+build_release_cli() { go build -C "$REPO_ROOT" -o "$WORK/allodium-release" ./cmd/allodium-release; }
 release_cli() { "$WORK/allodium-release" "$@" >&2; }
 key() { echo "file:$STACK_DIR/keys/$1.pem"; }
 
@@ -216,7 +221,7 @@ resolve_image() {
   [ -n "$ref" ] || die "$1 is empty: a dev release names every image by digest"
   pinned="$(bash "$REPO_ROOT/scripts/local-images.sh" resolve "$ref")" || exit 1
   [[ $pinned == "$IMAGE_REGISTRY"/* ]] \
-    || die "$1=$pinned is not in $IMAGE_REGISTRY: deploy it with RELEASE_FEED=staging, which publishes no dev release"
+    || die "$1=$pinned is not in $IMAGE_REGISTRY: pass a tag in it, or a localhost/<name>:<tag> of the host podman store, which is pushed there"
   echo "$pinned"
 }
 
@@ -252,15 +257,6 @@ build_release() {
     SOURCE_TAG="$SOURCE_TAG" SOURCE_COMMIT="$SOURCE_COMMIT" PREVIOUS_TAG=none \
     FIRST_PARTY_REGISTRY="$IMAGE_REGISTRY" \
     bash "$REPO_ROOT/scripts/release-manifest.sh" "$WORK/charts" "$WORK/release" >&2
-}
-
-# Helm installs the archives the release signs, not a second build of them: the
-# chart version is in labels and Job names, so another version would be an
-# install that no signed release renders.
-push_charts() {
-  REGISTRY="$CHART_REGISTRY" bash "$REPO_ROOT/scripts/publish-charts.sh" --push "$WORK/charts" >&2
-  mkdir -p "$(dirname "$CHARTS_VERSION_FILE")"
-  echo "$VERSION" >"$CHARTS_VERSION_FILE"
 }
 
 sign_release() {
@@ -354,7 +350,6 @@ write_release_env() {
   FEED_URL="http://$SERVER.dns.podman:$SERVER_PORT/$FEED_PATH"
   # shellcheck disable=SC2034 # written by name below
   FEED_CIDRS="$ip/32"
-  IMAGES="$(images_json)"
   mkdir -p "$(dirname "$RELEASE_ENV")"
   for name in TENANT KUBE_CONTEXT VERSION SEQUENCE FEED_URL FEED_CIDRS PINNED_ROOT SOURCE_COMMIT SOURCE_TAG IMAGES; do
     printf '%s=%q\n' "$name" "${!name}"
@@ -365,25 +360,49 @@ write_release_env() {
 cmd_publish() {
   : "${SOURCE_TAG:?SOURCE_TAG not set}"
   : "${MARIMO_IMAGE?MARIMO_IMAGE not set: set it empty to offer no marimo}"
-  : "${CHART_REGISTRY:?CHART_REGISTRY not set}"
   need go git helm yq jq podman
   resolve_images
   SOURCE_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
-  go build -C "$REPO_ROOT" -o "$WORK/allodium-release" ./cmd/allodium-release
+  build_release_cli
   ensure_stack
   ensure_feed
   choose_version
   build_release
-  push_charts
   sign_release
   check_release
   ensure_server
+  IMAGES="$(images_json)"
   write_release_env
   echo "Published dev release $VERSION for tenant $TENANT at $FEED_URL"
 }
 
+# Changes nothing in the feed, so a tenant can be pointed at exactly what it
+# was offered before. What the release was built from is left out, because the
+# feed does not say, and so record refuses it.
+cmd_serve() {
+  local summary
+  : "${VERSION:?VERSION not set}"
+  need go podman
+  [ -f "$PINNED_ROOT" ] || die "there is no dev root at $PINNED_ROOT, so nothing can show that a release is this stack's"
+  [ -f "$FEED_DIR/metadata/timestamp.json" ] || die "there is no feed for tenant $TENANT in $FEED_DIR"
+  build_release_cli
+  summary="$(verify_feed)" || die "the feed in $FEED_DIR does not verify under $PINNED_ROOT"
+  SEQUENCE="$(awk -v version="$VERSION" '$1 == version { sub(/^seq=/, "", $2); print $2 }' <<<"$summary")"
+  [[ $SEQUENCE =~ ^[0-9]+$ ]] || die "the feed in $FEED_DIR verifies but does not offer $VERSION"
+  ensure_server
+  IMAGES="" SOURCE_TAG="" SOURCE_COMMIT=""
+  write_release_env
+  echo "Serving dev release $VERSION to tenant $TENANT at $FEED_URL"
+}
+
 tenant_kubectl() { kubectl --context "$KUBE_CONTEXT" -n "tenant-$TENANT-updater" "$@"; }
 get_release() { tenant_kubectl get "releases.lakehouse.allodium.dev/$1" --ignore-not-found -o json; }
+get_platform_state() { tenant_kubectl get platformstates.lakehouse.allodium.dev/platform --ignore-not-found -o json; }
+
+is_applied() {
+  jq -e --arg version "$VERSION" --argjson sequence "$SEQUENCE" '
+    .status.applied.version == $version and .status.applied.sequence == $sequence' <<<"${1:-null}" >/dev/null
+}
 
 # SOURCE_TAG is what the caller deploys by default, but any image can be
 # overridden beside it, so the registry decides whether the agent is that build.
@@ -398,8 +417,17 @@ agent_is_build_at_source_tag() {
 # out which commit a tenant's agent runs. A key is empty when that is not known:
 # sourceTag when the agent is not shown to be the build at SOURCE_TAG, and
 # sourceCommit also when that tag is not this checkout's clean HEAD.
-record_release() {
-  local tag="" commit=""
+#
+# The record is taken for a description of what runs, so it is written only once
+# the updater has installed the release. Until then, and when an upgrade fails
+# and is rolled back, the record of the release before it stays and stays true.
+cmd_record() {
+  local tag="" commit="" state
+  need jq kubectl
+  load_release_env
+  [ -n "$IMAGES" ] || die "$RELEASE_ENV names a release that was only served, not published, so what it was built from is not known"
+  state="$(get_platform_state)" || die "cannot read the PlatformState in namespace tenant-$TENANT-updater"
+  is_applied "$state" || die "$VERSION is not the release that tenant $TENANT runs, so it is not recorded as that"
   if agent_is_build_at_source_tag; then
     tag="$SOURCE_TAG"
     if [[ $SOURCE_COMMIT == "$tag"* ]]; then commit="$SOURCE_COMMIT"; fi
@@ -415,23 +443,49 @@ record_release() {
 
 last_checked() { jq -r '.status.lastCheckedAt // ""' <<<"${1:-null}"; }
 
-# Available is as far as a release gets by itself. Whether it is approved is the
-# tenant's policy to decide, so this does not wait for that.
-is_available() {
-  jq -e --argjson sequence "$SEQUENCE" '
-    .status.verified == true and .status.phase == "Available" and .status.sequence == $sequence' \
-    <<<"${1:-null}" >/dev/null
+# The updater has nothing left to do: the release is applied and no changed
+# settings are being rolled out.
+is_at_rest() { is_applied "$1" && jq -e '.status.phase == "Idle" and .status.operation == null' <<<"$1" >/dev/null; }
+
+# What it refuses or failed on is the awaited release, or everything.
+is_stuck() {
+  jq -e --arg version "$VERSION" '
+    (.status.phase == "Blocked" or .status.phase == "Failed")
+    and (.status.target.version // $version) == $version' <<<"${1:-null}" >/dev/null
+}
+
+condition_of() {
+  jq -r 'if .status.phase == null then "the updater has not reported a state yet"
+    else "\(.status.phase) reason=\(.status.reason // "none") target=\(.status.target.version // "none")" end' <<<"${1:-null}"
+}
+
+# Said while there is still time to act on it: a release that waits for approval
+# does so under every policy, and the next publish would be another release.
+gate_of() {
+  local release
+  release="$(get_release "release-$VERSION" 2>/dev/null)" || return 0
+  jq -r 'if (.status.gate.waitingFor // []) == [] then empty
+    else ", \(.metadata.name) waits for \(.status.gate.waitingFor | join(", "))" end' <<<"${release:-null}"
+}
+
+describe_platform_state() {
+  jq -r '"  PlatformState platform: phase=\(.status.phase // "none") reason=\(.status.reason // "none")",
+    "    message: \(.status.message // "none")",
+    "    target: \(.status.target.version // "none")",
+    "    applied: \(.status.applied.version // "none")",
+    (.status.operation | select(. != null) | "    operation: \(.trigger) of \(.version), at step \(.stepName // "none")")' <<<"${1:-null}" >&2
 }
 
 describe_release() {
   jq -r '"  \(.metadata.name): phase=\(.status.phase // "none") verified=\(.status.verified // false) lastCheckedAt=\(.status.lastCheckedAt // "never")",
     "    reason: \(.status.reason // "none")",
     "    message: \(.status.message // "none")",
+    "    waiting for: \(.status.gate.waitingFor // [] | if length == 0 then "nothing" else join(", ") end)",
     (.status.warnings[]? | "    warning: \(.reason): \(.detail // "")"),
     (.status.checks[]? | select(.status == "failed") | "    failed check: \(.name): \(.reason // "") \(.detail // "")")' <<<"$1" >&2
 }
 
-report_not_available() {
+report_release_verdicts() {
   local name release
   for name in "release-$VERSION" "feed-$CHANNEL"; do
     if ! release="$(get_release "$name")"; then
@@ -453,36 +507,49 @@ load_release_env() {
     || die "$RELEASE_ENV is the release of $KUBE_CONTEXT/$TENANT, not of $wanted: publish it again"
 }
 
-# A status may predate the verifier that runs since the last terraform apply, so
-# only a check made after this starts counts. The change in lastCheckedAt shows
-# that, not its distance from this host's clock: the podman VM's clock drifts.
+# A status may predate the settings the last terraform apply changed, and the
+# release that is applied may be about to be rolled out again with them. So only
+# a reconcile that began after this did counts. The change in lastCheckedAt
+# shows that, not its distance from this host's clock: the podman VM's clock
+# drifts.
 cmd_await() {
-  local timeout="${DEV_RELEASE_TIMEOUT:-180}" release before checked
+  local timeout="${DEV_RELEASE_TIMEOUT:-1500}" settle="${DEV_RELEASE_SETTLE:-120}"
+  local state latest before now seen="" since=0 outcome=""
   [[ $timeout =~ ^[0-9]+$ ]] || die "DEV_RELEASE_TIMEOUT must be a number of seconds, got '$timeout'"
+  [[ $settle =~ ^[0-9]+$ ]] || die "DEV_RELEASE_SETTLE must be a number of seconds, got '$settle'"
   need jq kubectl
   load_release_env
-  release="$(get_release "release-$VERSION")" || die "cannot read Releases in namespace tenant-$TENANT-updater"
-  before="$(last_checked "$release")"
-  record_release
-  log "waiting up to ${timeout}s for tenant $TENANT's verifier to check $VERSION"
+  state="$(get_platform_state)" || die "cannot read the PlatformState in namespace tenant-$TENANT-updater"
+  before="$(last_checked "$state")"
+  log "waiting up to ${timeout}s for tenant $TENANT's updater to install $VERSION"
   SECONDS=0
   while [ "$SECONDS" -lt "$timeout" ]; do
-    release="$(get_release "release-$VERSION" 2>/dev/null)" || release=""
-    checked="$(last_checked "$release")"
-    if [ -n "$checked" ] && [ "$checked" != "$before" ] && is_available "$release"; then
-      jq -r '"Dev release \(.status.version) is verified: sequence=\(.status.sequence) phase=\(.status.phase) waitingFor=\(.status.gate.waitingFor // [] | if length == 0 then "nothing" else join(",") end)"' <<<"$release"
+    if latest="$(get_platform_state 2>/dev/null)"; then state="$latest"; fi
+    if is_at_rest "$state" && [ "$(last_checked "$state")" != "$before" ]; then
+      jq -r '"Dev release \(.status.applied.version) is installed: sequence=\(.status.applied.sequence) phase=\(.status.phase) previous=\(.status.previousApplied.version // "none")"' <<<"$state"
       return 0
+    fi
+    now="$(condition_of "$state")$(gate_of)"
+    if [ "$now" != "$seen" ]; then
+      log "$now"
+      seen="$now"
+      since="$SECONDS"
+    fi
+    if is_stuck "$state" && [ $((SECONDS - since)) -ge "$settle" ]; then
+      outcome="did not install $VERSION, and has stood still for ${settle}s"
+      break
     fi
     sleep 2
   done
-  log "tenant $TENANT's verifier did not report $VERSION verified and available within ${timeout}s:"
-  report_not_available
+  log "tenant $TENANT's updater ${outcome:-did not install $VERSION within ${timeout}s}:"
+  describe_platform_state "$state"
+  report_release_verdicts
   exit 1
 }
 
 feeds_left() { [ -n "$(find "$FEED_ROOT" -mindepth 2 -maxdepth 2 -type d ! -name '.*')" ]; }
 
-# Keeps the stack's root and keys: its other tenants' verifiers pin that root.
+# Keeps the stack's root and keys: its other tenants' updaters pin that root.
 cmd_remove() {
   [ -d "$FEED_ROOT" ] || return 0
   rm -rf "$FEED_DIR" "$(dirname "$FEED_DIR")/.new.$TENANT"
@@ -496,7 +563,7 @@ cmd_remove() {
 
 [ $# -eq 1 ] || usage
 command="$1"
-case "$command" in publish|await|remove) ;; *) usage ;; esac
+case "$command" in publish|serve|await|record|remove) ;; *) usage ;; esac
 
 : "${TENANT:?TENANT not set}"
 KUBE_CONTEXT="${KUBE_CONTEXT:-kind-allodium}"
