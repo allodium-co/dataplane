@@ -67,8 +67,8 @@ func TestRestartContinuesTheSameWatch(t *testing.T) {
 	if applied, _ := parseTime(status.Applied.AppliedAt); began == "" || applied.Sub(mustParse(t, began)) > 7*time.Minute {
 		t.Errorf("the watch that began at %s ended at %s", began, status.Applied.AppliedAt)
 	}
-	if writes := h.api.platformWrites(); len(writes) != 0 {
-		t.Errorf("the continued watch wrote %v", writes)
+	if writes := h.api.platformWrites(); len(writes) != 1 || writes[0] != http.MethodPatch+" "+webPath || h.marker(webPath) == "" {
+		t.Errorf("the continued watch wrote %v, want only the mark of the release", writes)
 	}
 }
 

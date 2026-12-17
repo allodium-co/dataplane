@@ -55,6 +55,15 @@ func (m noReturnMarker) namesOnly(digest string) bool {
 	return m.readable && !slices.ContainsFunc(m.releases, func(named markedRelease) bool { return named.digest != digest })
 }
 
+func (o ownedObject) isMarkedWith(recorded AppliedRelease) bool {
+	marker, _ := readNoReturnMarker(o)
+	return slices.Contains(marker.releases, markedRelease{version: recorded.Version, digest: recorded.Digest})
+}
+
+func allNameOnly(markers []noReturnMarker, digest string) bool {
+	return len(markers) > 0 && !slices.ContainsFunc(markers, func(marker noReturnMarker) bool { return !marker.namesOnly(digest) })
+}
+
 func (m noReturnMarker) allowsInstallOf(version, digest string) bool {
 	return m.readable && !slices.ContainsFunc(m.releases, func(named markedRelease) bool {
 		return named.digest != digest && compareVersions(version, named.version) <= 0
@@ -65,11 +74,7 @@ func (m noReturnMarker) refuses(version string) error {
 	if !m.readable {
 		return blocked(ReasonPointOfNoReturn, "the annotation %s of %s does not name a release (%q), so release %s is refused like any other: an administrator has to remove the annotation", NoReturnAnnotation, m.carrier.key, m.value, version)
 	}
-	return pastNoReturn(version, fmt.Sprintf("a migration of %s, named by the annotation %s of %s,", m.value, NoReturnAnnotation, m.carrier.key))
-}
-
-func pastNoReturn(version, cause string) error {
-	return blocked(ReasonPointOfNoReturn, "%s may have changed data in a way that release %s cannot work with", cause, version)
+	return blocked(ReasonPointOfNoReturn, "the annotation %s of %s names %s: that release is recorded as installed here, or started a migration that cannot be undone, so release %s is refused", NoReturnAnnotation, m.carrier.key, m.value, version)
 }
 
 func (s *session) noReturnMarkers(ctx context.Context) ([]noReturnMarker, error) {
@@ -83,11 +88,12 @@ func (s *session) noReturnMarkers(ctx context.Context) ([]noReturnMarker, error)
 	return markers, err
 }
 
-func (s *session) installedBefore(running runningVersions, verified verifiedRelease) release.Installed {
-	if !s.updateStartedFromApplied(running, verified) {
+func (s *session) installedBefore(markers []noReturnMarker, verified verifiedRelease) release.Installed {
+	applied, signed := s.state.Status.Applied, verified.installedManifest
+	if applied == nil || signed == nil || !allNameOnly(markers, applied.Digest) {
 		return release.UnknownInstall()
 	}
-	return release.KnownInstall(*verified.installedManifest)
+	return release.KnownInstall(*signed)
 }
 
 func migrationsWithoutReturn(manifest release.Manifest, installed release.Installed) []release.Migration {
@@ -161,25 +167,43 @@ func (s *session) copyMarkersToEveryWorkload(ctx context.Context) error {
 	if err != nil || len(markers) == 0 {
 		return err
 	}
-	var named []string
+	return s.markWorkloads(ctx, unionOfMarkers(markers))
+}
+
+func unionOfMarkers(markers []noReturnMarker, added ...string) string {
+	named := slices.Clone(added)
 	for _, marker := range markers {
 		named = append(named, strings.Split(marker.value, noReturnSeparator)...)
 	}
 	slices.Sort(named)
-	return s.markWorkloads(ctx, strings.Join(slices.Compact(named), noReturnSeparator))
+	return strings.Join(slices.Compact(named), noReturnSeparator)
 }
 
-func (s *session) rewriteMarkersTo(ctx context.Context, completed plannedRelease) error {
-	markers, err := s.noReturnMarkers(ctx)
-	if err != nil || len(markers) == 0 {
-		return err
-	}
+func (s *session) markCompleted(ctx context.Context, completed plannedRelease) error {
 	running, err := s.runningVersions(ctx)
-	if err != nil || !running.isOnly(completed.manifest.Version) {
+	if err != nil {
 		return err
 	}
-	for _, marker := range markers {
-		if err := s.markIfStillThere(ctx, marker.carrier, completed.marker()); err != nil {
+	if running.isOnly(completed.manifest.Version) {
+		return s.replaceMarkers(ctx, completed.marker())
+	}
+	markers, err := s.noReturnMarkers(ctx)
+	if err != nil {
+		return err
+	}
+	return s.markWorkloads(ctx, unionOfMarkers(markers, completed.marker()))
+}
+
+func (s *session) replaceMarkers(ctx context.Context, marker string) error {
+	carriers, err := s.listOwned(ctx, deploymentType, statefulSetType, jobType)
+	if err != nil {
+		return err
+	}
+	for _, carrier := range carriers {
+		if _, marked := readNoReturnMarker(carrier); !marked && !isScalable(carrier.key) {
+			continue
+		}
+		if err := s.markIfStillThere(ctx, carrier, marker); err != nil {
 			return err
 		}
 	}
@@ -198,7 +222,7 @@ func checkRecordAllowsReturn(status PlatformStatus) error {
 	if status.Operation.PointOfNoReturn == "" {
 		return nil
 	}
-	return pastNoReturn(status.Applied.Version, "migration "+status.Operation.PointOfNoReturn)
+	return blocked(ReasonPointOfNoReturn, "migration %s may have changed data in a way that release %s cannot work with", status.Operation.PointOfNoReturn, status.Applied.Version)
 }
 
 func (s *session) checkMarkersAllowReturn(ctx context.Context, verified verifiedRelease) error {

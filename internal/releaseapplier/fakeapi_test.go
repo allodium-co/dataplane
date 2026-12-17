@@ -28,7 +28,6 @@ type apiWrite struct {
 
 type fakeAPI struct {
 	mu       sync.Mutex
-	srv      *httptest.Server
 	objects  map[string]map[string]any
 	writes   []apiWrite
 	version  int
@@ -37,6 +36,7 @@ type fakeAPI struct {
 	failures map[string]int
 	before   func(verb, path string)
 	onUpdate func(path string, object map[string]any)
+	onStatus func(before, after map[string]any)
 	pruned   string
 }
 
@@ -48,13 +48,55 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		jobState: "Complete",
 		rollout:  true,
 	}
-	api.srv = httptest.NewServer(http.HandlerFunc(api.serve))
-	t.Cleanup(api.srv.Close)
 	return api
 }
 
+func (a *fakeAPI) listen(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(a.serve))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func (a *fakeAPI) savedObjects(t *testing.T) map[string]map[string]any {
+	t.Helper()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	raw, err := json.Marshal(a.objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]map[string]any
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	return saved
+}
+
+func (a *fakeAPI) restoreObjects(saved map[string]map[string]any) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.objects = saved
+}
+
 func (a *fakeAPI) client() *k8sclient.Client {
-	return k8sclient.NewWithBaseURL(a.srv.URL, "", a.srv.Client())
+	return k8sclient.NewWithBaseURL("http://fake-api", "", &http.Client{Transport: a})
+}
+
+func (a *fakeAPI) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body == nil {
+		req.Body = http.NoBody
+	}
+	defer func() { _ = req.Body.Close() }()
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	recorder := httptest.NewRecorder()
+	a.serve(recorder, req)
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	return recorder.Result(), nil
 }
 
 func (a *fakeAPI) serve(w http.ResponseWriter, req *http.Request) {
@@ -208,6 +250,9 @@ func (a *fakeAPI) replaceStatus(w http.ResponseWriter, path string, body map[str
 	last := len(prunedPath) - 1
 	delete(child(status, prunedPath[:last]...), prunedPath[last])
 	next["status"] = status
+	if a.onStatus != nil {
+		a.onStatus(child(live, "status"), status)
+	}
 	respond(w, http.StatusOK, a.store(path, next))
 }
 

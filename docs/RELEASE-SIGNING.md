@@ -345,7 +345,8 @@ What the setting does:
 - **It does not lift** what was recorded for the pinned root itself, or for an
   earlier root whose record names the pinned root as its active root.
 - **It never allows a downgrade.** A release with a lower version than the applied
-  one stays refused under every root.
+  one stays refused under every root. The same version with another digest needs an
+  approval under `manual` (see "What the mark decides" below).
 - **It ends** when the first release is applied under the pinned root. From then
   on the status says the setting is not needed and should be removed. It names
   one root, so it never carries over to the next one.
@@ -504,7 +505,7 @@ release.
 
 | Reason | Meaning | What to do |
 |---|---|---|
-| `point_of_no_return` | The update started a migration that cannot be undone. | Install a newer release, or fix the cause and try the failed one again. |
+| `point_of_no_return` | The update started a migration that cannot be undone, or a mark shows that another release than the recorded one was installed here. | Install a newer release, or fix the cause and try the failed one again. |
 | `origin_not_shown` | The cluster does not prove which release the update started from. | The same. Once a rollback has started and is `Blocked` with this reason, only a newer release helps. |
 | `revoked`, `held` | The old release may not be installed. | Wait for a newer release, or until the hold ends. |
 | `cosignature_missing` | No `ReleaseApproval` with a valid cosignature exists for the old release. | Create it again. The rollback then goes on by itself. |
@@ -529,22 +530,34 @@ From then on the update is not rolled back, also when the Job did not start or
 failed.
 
 A migration that the old release already had does not count. The applier relies
-on that only when the workloads and the signed feed confirm which release the
-update started from. Otherwise, and on a first install, every migration of these
-classes counts.
+on that only when the platform carries marks, every mark names exactly the
+release in `status.applied`, and the signed feed has that release. Otherwise,
+and on a first install, every migration of these classes counts.
+
+**No way back after a completed update.** Each time a release completes, also
+after a change of settings or a rollback, the applier marks every Deployment and
+StatefulSet with that release, whether it had a migration or not. An install
+taken over from Helm is marked while it is taken over. So once an update has
+completed, the cluster itself shows that older releases are no longer allowed,
+and an edited `PlatformState` does not change that.
 
 **The annotations.**
 
 - `allodium.io/updated-from` on a Deployment or StatefulSet, only while an update
   or a rollback is unfinished: the manifest digest of the release the update
   started from, `sha256:` and 64 lowercase hex digits. It is never on the pods,
-  so adding or removing it restarts nothing. The applier removes it before it
-  records a release as applied.
-- `allodium.io/no-return-from` on the Deployments, StatefulSets and Jobs of the
-  platform: the release whose migration cannot be undone, as
+  so adding or removing it restarts nothing. The applier removes it after it
+  has marked the release and before it records the release as applied.
+- `allodium.io/no-return-from` on the Deployments and StatefulSets of the
+  platform, and on Jobs with a migration that cannot be undone: the release that
+  was installed here last, or that started such a migration, as
   `<version>@<manifest digest>`. Before the applier removes what a release no
   longer has, it copies the marks to every Deployment and StatefulSet. If they
   name different releases, each gets all the names, with commas between them.
+  It removes nothing while a Deployment or StatefulSet of the new release is
+  missing or lacks the marks. The status is then `Blocked` with the reason
+  `operation_incomplete`, and the next reconcile runs the steps of the release
+  again.
   Like the other annotation, it is never on the pods and restarts nothing.
 
 **What the mark decides.** The applier reads it from the cluster, so editing the
@@ -552,14 +565,51 @@ classes counts.
 
 - A rollback needs every mark to name exactly the release to go back to.
 - Anything else the applier installs, also a change of settings, must for every
-  mark be the release it names or have a higher version. A rebuild of the same
-  version with another digest is refused. The reason is `point_of_no_return`.
+  mark be the release it names or have a higher version. The reason is
+  `point_of_no_return`.
+- The same version with another digest is refused too, also when it was signed
+  again under a new root. To install it, set the policy to `manual` and
+  `release_version` to that version, and create a `ReleaseApproval` for exactly
+  that release. A higher version needs none of this.
 - A mark that does not name a release stops every install and every rollback. An
   administrator has to remove the annotation.
 
-Each time a release completes, the applier rewrites the marks that exist to that
-release. It does so only when that version is the only one that runs. A
-completion never adds a mark where there was none.
+When only the completed version runs, its mark replaces those of earlier
+releases, also on Jobs that have one. When a workload shows another version, or
+none shows a version, the applier keeps every existing mark and adds the new one
+to each Deployment and StatefulSet. If a mark cannot be written, the release is
+not recorded as applied.
+
+**A record that the workloads do not confirm.** When the `PlatformState` names an
+installed release and no unfinished update, the applier checks the Deployments
+and StatefulSets:
+
+- A workload still carries `allodium.io/updated-from`, or none carries the mark
+  of exactly the recorded version and digest: the applier installs the recorded
+  release again, with all its steps and the watch period, and marks it. When the
+  workloads show another version, different versions or none, this needs a `ReleaseApproval`.
+  When the recorded release can no longer be installed, a newer one takes its
+  place.
+  When the record names an older release than the one that was completed here, for
+  example after an old backup was restored, the mark refuses that install: the
+  status is `Blocked` with the reason `point_of_no_return`.
+- No Deployment or StatefulSet of the platform exists, for example because
+  somebody deleted them all: the applier reads the recorded release from the feed.
+  When that release has none, this is fine. Otherwise the status is `Blocked`
+  with the reason `approval_missing`. Create a `ReleaseApproval` for the recorded
+  release, and the applier installs it again. While the feed cannot
+  be read, the status is not `Idle` either.
+- A workload runs a newer version than the recorded one although a workload
+  carries the mark of the recorded release, or workloads are marked but the record
+  names no release: when there is nothing newer to install, the applier shows
+  `Blocked` with the reason `record_contradicted` and changes nothing.
+
+When the reason is `point_of_no_return` or `record_contradicted`, restore the record (see "Restoring a backup" below), so
+that `status.applied` names the release that runs.
+
+So when the applier is `Idle` and records a release, a workload carries the mark
+of that release, no update is left open, and no workload shows a newer version.
+Only a release without Deployments and StatefulSets carries no mark.
 
 **An older release by hand.** When the `PlatformState` is intact, the applier
 never installs a release with a lower version than the applied one, also not
@@ -577,20 +627,78 @@ one, unless the policy is `manual`, `release_version` names it, and a
   workload without it goes unnoticed when no workload carries
   `allodium.io/updated-from`. When no workload shows a version and none carries
   that annotation, there is no rollback.
-- Once an administrator names the older release under `manual` and it has an
-  approval, also one from before the migration, an edited `PlatformState` can
-  make the applier install it over the migration.
-- The marks rely on the rule that only the applier writes the status of the
+- Under `manual`, an administrator can still name an older release. When that
+  release has an approval, also one from before a migration, an edited
+  `PlatformState` can make the applier install it over the newer one.
+- The applier relies on the rule that only it writes the status of the
   `PlatformState` (see "Repairing the applier's record" below). Whoever gets
-  around that rule can make a migration run without a mark. An older release that
-  still has a `ReleaseApproval` can then be installed over it. Delete approvals
-  of releases you no longer want to go back to. With cosign keys configured, also
-  a rollback needs the approval of the old release.
-- A mark can stop a rollback that would have been safe: when only some workloads
-  were marked and the migration never ran, when the applier stopped between the
-  mark and the Job, or when the marks were not rewritten because another version
-  still ran. It never allows a wrong one. To go on, install a release with a
-  higher version, or let an administrator remove the annotation.
+  around that rule can keep an update open, by editing the record again and
+  again or by claiming that the update is unfinished or failed. While it is
+  open, they can force the old release back, but never past a mark: not once a
+  migration that cannot be undone has started, and not once the update has
+  completed. The exceptions are below: a first install, and a release without
+  Deployments and StatefulSets. When the old release comes back this way, the
+  status does not stay `Idle` with the newer release recorded.
+- A `status.applied.sequence` that is too high hides newer releases. The status
+  stays `Idle`, so this does not look like a problem. When an expected update does
+  not come, compare the recorded sequence with the one of the recorded release.
+- A workload without a version label does not count as newer than the record, so
+  `record_contradicted` does not notice it.
+- The workloads can carry the marks of two releases, because one of them still
+  runs the older version or has no version label. An edited record that skipped
+  steps can cause this too. An edited record can then name the older release
+  while the status is `Idle`. Nothing is installed, and the older release stays
+  refused.
+- On a first install, a migration that cannot be undone can run before the first
+  Deployment or StatefulSet exists. Then only its Job carries the mark. Once that
+  Job is gone, an edited record can lead to the installation of an older release
+  over the migration. The Job can expire, and an edited record can also make the
+  applier delete it. As soon as a Deployment or StatefulSet exists when the
+  migration starts, it carries the mark too, and this is not possible.
+- A release without Deployments and StatefulSets leaves no mark. After it, an
+  edited record can bring the previous release back.
+- When a completion keeps older marks, because another version still runs or no
+  workload shows a version, a later failed update is not rolled back by itself.
+- Whoever gets around the same rule can also make the applier mark a release
+  that does not run. The release that runs is then refused, and a failed update
+  is not rolled back, until an administrator recovers (see below).
+- A mark can also stop a safe rollback when only some workloads were marked and
+  the migration never ran, or when the applier stopped between the mark and the
+  Job. It never allows a wrong one. To go on, install a release with a higher
+  version, or let an administrator remove the annotation.
+- An edited record can show a half-installed release as applied, with the status
+  `Idle`. `status.drift` then names the objects that differ. It does not name
+  steps that were skipped: **the status can be `Idle` and the drift empty although
+  a migration never ran.** See "Checking that a migration ran" below. It also does
+  not name objects that an adoption had not taken over yet. The next update or
+  change of settings is then `Blocked` with the reason `not_adopted`.
+- Run one replica of the applier. The lock that keeps a second one out is part of
+  the `PlatformState`. If someone forges it and two appliers run at once, one may
+  overwrite a mark of the other. This case is not tested.
+- Delete approvals of releases you no longer want to go back to. With cosign keys
+  configured, also a rollback needs the approval of the old release.
+
+**Recovering from a wrong mark.** The applier refuses the release you need with
+`point_of_no_return`, or a newer release is not promoted and its gate shows
+`installed_unknown`. First make the record and the workloads agree:
+
+1. If a workload of another version is left over, remove it.
+2. If `status.applied` names a release that does not run, restore the record (see
+   "Restoring a backup" below), so that it names the release that runs. Do this
+   only when you are sure that no migration that cannot be undone has started.
+
+Then do one of these. Each one replaces the wrong mark once the release
+completes:
+
+- **Install a newer release.** This is the simplest way. The policy applies as
+  usual: under `approve` the release needs its `ReleaseApproval`, and under
+  `manual` `release_version` has to name it.
+- **Install the marked release after all.** Skip step 2. Create a
+  `ReleaseApproval` for the marked release and change a setting, so that the
+  applier installs it again.
+- **Return to the release that runs.** Set the policy to `manual` and
+  `release_version` to its version, create a `ReleaseApproval` for it, and change
+  a setting.
 
 ## Which images an install allows
 
@@ -643,6 +751,24 @@ pinned root.
   verifier then uses the listed images that no signed release on the list has,
   never takes in new pods, and logs a warning. An image that a running pod and a
   release share then leaves with the release. Upgrade the CRD.
+
+**Checking that a migration ran.** Do this when somebody may have edited the
+record during an update. List the Jobs in the platform namespaces and look for the
+migration Job of the release. It ran when it is `Complete` and was created after
+the update began:
+
+```bash
+kubectl -n <platform namespace> get jobs
+```
+
+A finished Job can also be gone because its time to live has passed, so a missing
+Job does not prove that the migration was skipped. The event `ReleaseApplied` does
+not prove that it ran, because an edited record can also skip single steps.
+
+To repair it, or when you are not sure, change a setting. The applier then installs
+the recorded release again with all its steps, also the migration Jobs. A newer
+release that has the same migration runs its Job too. Meanwhile the older release
+stays refused.
 
 ## Repairing the applier's record
 
@@ -737,8 +863,9 @@ The applier then forgets every floor and feed record. Until it has read the feed
 again, it no longer notices a feed that serves older data or an older release
 list. That is why a backup is better.
 
-Without a record, a release older than the one that runs always needs a
-`ReleaseApproval`. A newer one needs it when it has a migration that cannot be
+Without a record, the marks still refuse a release older than the one that runs,
+unless the policy is `manual`, `release_version` names it, and it has a
+`ReleaseApproval`. A newer one needs an approval when it has a migration that cannot be
 undone, and always under the `approve` and `patch-auto` policies.
 
 A release that can only be installed over a later version than the one that runs
@@ -842,6 +969,10 @@ The in-cluster verifier enforces this:
   An unlisted, missing, altered or unreadable hold refuses the release and ends
   that search so an untrusted feed server cannot steer an install to an older
   patch.
+- The release applier checks the hold again before it installs, and follows the
+  same rule: it goes on to the next promoted release only when signed data
+  proves the hold. Otherwise it is `Blocked` with the reason `held`, names the
+  release, and installs no older one.
 - A missing or invalid manifest, log proof or chart, a render error, or an
   unmapped namespace refuses only that release and ends its search, unless it
   is the newest non-revoked patch (or the single newest release when no running

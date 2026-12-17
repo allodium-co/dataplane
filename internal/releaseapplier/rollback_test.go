@@ -143,7 +143,7 @@ func TestUpdateThatChangedWorkloadsIsRolledBackOnlyByTheirOrigin(t *testing.T) {
 	t.Run("control: one workload names the applied release", func(t *testing.T) {
 		t.Parallel()
 		h := newFailedUpdate(t)
-		h.api.put(t, statefulSetsPath+"/db", releaseWorkload("9.9.9", releaseverifier.OwnerLabelValue))
+		h.api.put(t, statefulSetsPath+"/db", releaseWorkload("0.9.9", releaseverifier.OwnerLabelValue))
 		h.wantRolledBack()
 	})
 }
@@ -629,5 +629,17 @@ func TestRollbackByHandDoesNotInstallTheUnfinishedReleaseAgain(t *testing.T) {
 	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.1.0")
 	if status := h.wantRolledBack(); !strings.Contains(status.Message, "1.1.0 was not completed and was rolled back") {
 		t.Errorf("message = %q", status.Message)
+	}
+}
+
+func TestRollbackWithoutAnInstalledReleaseDoesNotStopTheApplier(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.tick()
+	h.editStatus(func(status *PlatformStatus) {
+		status.Rollback = &Rollback{Version: "1.1.0", Sequence: 2, Digest: digestOf("f"), StartedAt: "2026-12-15T12:00:00Z"}
+	})
+	if status := h.tick(); status.Phase != PhaseIdle || status.Applied != nil {
+		t.Errorf("status = %s/%s applied %+v, want Idle with nothing installed", status.Phase, status.Reason, status.Applied)
 	}
 }

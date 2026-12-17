@@ -284,9 +284,8 @@ func TestSignedDataPassesOverNewerPatchesToOfferAndInstallTheNextOneDown(t *test
 	}
 }
 
-func TestAnUnprovenHoldEndsThePatchSearchWithoutHidingTheNextMinor(t *testing.T) {
-	t.Parallel()
-	cases := map[string]func(h *applierHarness, digest release.Digest){
+func unprovenHolds() map[string]func(h *applierHarness, digest release.Digest) {
+	return map[string]func(h *applierHarness, digest release.Digest){
 		"junk oversized unlisted hold": func(h *applierHarness, digest release.Digest) {
 			h.changeFeed(func(repo *testReleaseRepo) {
 				repo.changeHoldFile(digest, func([]byte) []byte { return bytes.Repeat([]byte(" "), holdFileSizeLimit+1) })
@@ -301,7 +300,11 @@ func TestAnUnprovenHoldEndsThePatchSearchWithoutHidingTheNextMinor(t *testing.T)
 		"listed hold file altered": (*applierHarness).alterHold,
 		"unlisted signed hold":     (*applierHarness).replayLiftedHold,
 	}
-	for name, fakeHold := range cases {
+}
+
+func TestAnUnprovenHoldEndsThePatchSearchWithoutHidingTheNextMinor(t *testing.T) {
+	t.Parallel()
+	for name, fakeHold := range unprovenHolds() {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := newApplierHarnessAt125(t)
@@ -316,6 +319,56 @@ func TestAnUnprovenHoldEndsThePatchSearchWithoutHidingTheNextMinor(t *testing.T)
 			h.wantPromoted("1.3.0")
 		})
 	}
+}
+
+func TestAHoldLeadsTheApplierToAnOlderPatchOnlyWhenSignedDataProvesIt(t *testing.T) {
+	t.Parallel()
+	setUp := func(t *testing.T) (*applierHarness, release.Digest) {
+		t.Helper()
+		h := newApplierHarnessAt125(t)
+		d126 := h.publish("1.2.6", 11)
+		d127 := h.publish("1.2.7", 12)
+		h.approve("1.2.6", d126, "")
+		h.verifierPoll()
+		h.wantPromoted("1.2.6", "1.2.7")
+		return h, d127
+	}
+	for name, fakeHold := range unprovenHolds() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h, d127 := setUp(t)
+			before := h.platform()
+			fakeHold(h, d127)
+			for range 2 {
+				status := h.wantRefused(string(releasetrust.ReasonHeld))
+				h.wantStillOn("1.2.5", status)
+				if status.Target == nil || status.Target.Version != "1.2.7" {
+					t.Errorf("target = %+v, want the release that is said to be held", status.Target)
+				}
+			}
+			h.wantPlatform(before)
+
+			h.liftHold(d127)
+			h.wantApplied("1.2.7")
+		})
+	}
+	t.Run("control: listed valid hold", func(t *testing.T) {
+		t.Parallel()
+		h, d127 := setUp(t)
+		h.hold(d127)
+		h.wantApplied("1.2.6")
+	})
+	t.Run("control: revoked", func(t *testing.T) {
+		t.Parallel()
+		h, d127 := setUp(t)
+		h.changeFeed(func(repo *testReleaseRepo) { repo.revoke(d127) })
+		h.wantApplied("1.2.6")
+	})
+	t.Run("control: no hold", func(t *testing.T) {
+		t.Parallel()
+		h, _ := setUp(t)
+		h.wantApplied("1.2.7")
+	})
 }
 
 func TestAFaultReachedPastAHeldPatchEndsPatchesButStillOffersTheNextMinor(t *testing.T) {

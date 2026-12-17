@@ -236,11 +236,11 @@ func (r Rollback) describe(applied string) string {
 }
 
 func (s *session) atRest(result outcome) outcome {
-	rollback := s.state.Status.Rollback
-	if result.phase != PhaseIdle || rollback == nil || s.pinnedToApplied() {
+	applied, rollback := s.state.Status.Applied, s.state.Status.Rollback
+	if result.phase != PhaseIdle || applied == nil || rollback == nil || s.pinnedToApplied() {
 		return result
 	}
-	message := rollback.describe(s.state.Status.Applied.Version)
+	message := rollback.describe(applied.Version)
 	if s.cfg.ReleaseVersion != rollback.Version {
 		message = joinSentences(message, result.message)
 	}

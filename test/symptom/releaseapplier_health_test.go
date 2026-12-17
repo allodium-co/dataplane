@@ -47,7 +47,7 @@ func TestReleaseThatDoesNotRunWellFailsForGood(t *testing.T) {
 		message string
 	}{
 		"its pods never become Ready": {neverReady(), "Deployment"},
-		"its container crash-loops":   {crashLoops(), "container main of pod web-2-0 keeps crashing: restarted 5 times, last exit Error (exit code 3)"},
+		"its container crash-loops":   {crashLoops(), "container main of pod web-3-0 keeps crashing: restarted 5 times, last exit Error (exit code 3)"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

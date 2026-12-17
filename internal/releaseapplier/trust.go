@@ -108,7 +108,7 @@ func (s *session) feedRefusal(err error) *blockedError {
 	if !ok {
 		return &blockedError{reason: ReasonVerificationFailed, message: err.Error()}
 	}
-	refusal := &blockedError{reason: string(reason), message: err.Error()}
+	refusal := &blockedError{reason: string(reason), message: err.Error(), statedBySignedData: releasetrust.PassedOverBySignedData(err)}
 	if reason == releasetrust.ReasonRollback || errors.Is(err, release.ErrRevocationReplay) {
 		refusal.hint = s.foreignRootHint()
 	}
@@ -167,7 +167,7 @@ func (s *session) checkNeedsNoApproval(ctx context.Context, verified verifiedRel
 		if running.isOnly(version) {
 			return nil
 		}
-		return approvalMissing(verified, "is recorded as installed, but %s", running)
+		return approvalMissing(verified, "is recorded as installed, but %s. To install it again", running)
 	case running.includeNewerThan(version):
 		return approvalMissing(verified, "is older than what runs: %s", running)
 	case s.cfg.Policy == releaseverifier.UpdatePolicyManual && version != s.cfg.ReleaseVersion:

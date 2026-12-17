@@ -276,7 +276,14 @@ func (s *session) show(result outcome) {
 	status.Target = result.target
 }
 
+func (s *session) forgetFailureOfNothing() {
+	if s.state.Status.Operation == nil {
+		s.state.Status.Failure = nil
+	}
+}
+
 func (s *session) reconcile(ctx context.Context) (outcome, error) {
+	s.forgetFailureOfNothing()
 	if err := cmp.Or(checkTrustRecord(s.state.Status), checkRollbackRecord(s.state.Status)); err != nil {
 		return blockedOutcome(err, nil)
 	}
@@ -310,6 +317,9 @@ func (s *session) reconcileOffers(ctx context.Context, filter releaseFilter, sel
 	if resumed, ok := s.resumableOperation(); ok {
 		return s.resume(ctx, resumed, sel)
 	}
+	if result, settled, err := s.finishUpdateLeftOpen(ctx, sel); settled || err != nil {
+		return result, err
+	}
 	if candidates := s.candidates(sel); len(candidates) > 0 {
 		return s.installPromoted(ctx, candidates)
 	}
@@ -333,7 +343,7 @@ func (s *session) reconcileWithoutCandidates(ctx context.Context, filter release
 		return s.failedOutcome(), nil
 	}
 	if !found && refusal == nil {
-		return s.idle(ctx, filter.idleMessage(s.state.Status.Applied, sel.whyNamedIsBlocked)), nil
+		return s.idleOrContradicted(ctx, filter.idleMessage(s.state.Status.Applied, sel.whyNamedIsBlocked))
 	}
 	if refusal == nil {
 		return s.execute(ctx, next)
@@ -389,6 +399,14 @@ func (s *session) releaseFilter() releaseFilter {
 		maxAge:         s.cfg.ReleaseMaxAge,
 		now:            s.cfg.Now(),
 	}
+}
+
+func (s *session) idleOrContradicted(ctx context.Context, message string) (outcome, error) {
+	result := s.idle(ctx, message)
+	if err := s.checkRecordFitsWorkloads(ctx, s.state.Status.Applied); err != nil {
+		return blockedOutcome(err, result.target)
+	}
+	return result, nil
 }
 
 func (s *session) idle(ctx context.Context, message string) outcome {
@@ -453,7 +471,7 @@ func (s *session) carryOut(ctx context.Context, w work, plan plannedRelease) (ou
 	if err != nil {
 		return blockedOutcome(err, w.target())
 	}
-	return outcome{phase: PhaseIdle, target: w.target()}, s.complete(ctx, plan)
+	return s.complete(ctx, plan)
 }
 
 func (s *session) install(ctx context.Context, plan plannedRelease) error {
@@ -464,10 +482,10 @@ func (s *session) install(ctx context.Context, plan plannedRelease) error {
 	if err := run(ctx, plan); err != nil {
 		return err
 	}
-	if err := s.removeOrigins(ctx); err != nil {
+	if err := s.markCompleted(ctx, plan); err != nil {
 		return err
 	}
-	return s.rewriteMarkersTo(ctx, plan)
+	return s.removeOrigins(ctx)
 }
 
 func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {
@@ -502,11 +520,15 @@ func (s *session) plan(ctx context.Context, verified verifiedRelease) (plannedRe
 	if err != nil {
 		return plannedRelease{}, err
 	}
+	markers, err := s.noReturnMarkers(ctx)
+	if err != nil {
+		return plannedRelease{}, err
+	}
 	plan := plannedRelease{
 		verifiedRelease: verified,
 		objects:         objects,
 		origin:          s.originToWrite(running, verified),
-		withoutReturn:   migrationsWithoutReturn(verified.manifest, s.installedBefore(running, verified)),
+		withoutReturn:   migrationsWithoutReturn(verified.manifest, s.installedBefore(markers, verified)),
 	}
 	return plan, s.preflight(ctx, &plan)
 }
@@ -564,41 +586,54 @@ func (s *session) recordFailure(cause *stepError) {
 	}
 }
 
-func (s *session) complete(ctx context.Context, plan plannedRelease) error {
+func (s *session) complete(ctx context.Context, plan plannedRelease) (outcome, error) {
 	status := &s.state.Status
 	op := status.Operation
+	applied := &AppliedRelease{
+		Version:         plan.manifest.Version,
+		Sequence:        plan.manifest.Sequence,
+		Digest:          plan.digest,
+		Channel:         string(plan.manifest.Channel),
+		RootFingerprint: s.pinned,
+		ConfigHash:      op.ConfigHash,
+		AppliedAt:       formatTime(s.cfg.Now()),
+	}
+	result, err := s.completedOutcome(ctx, applied)
+	if err != nil {
+		return outcome{}, err
+	}
 	floor := Floor{
 		RootFingerprint:       s.pinned,
 		ActiveRootFingerprint: plan.activeRoot,
-		Sequence:              op.Sequence,
-		Digest:                op.Digest,
+		Sequence:              applied.Sequence,
+		Digest:                applied.Digest,
 	}
 	rollback := status.Rollback
-	if previous := status.Applied; previous != nil && previous.Digest == op.Digest {
+	if previous := status.Applied; previous != nil && previous.Digest == applied.Digest {
 		floor = floor.notBelow(status.Floors)
 	} else {
 		status.PreviousApplied = cmp.Or(previous, status.PreviousApplied)
 		status.Rollback = nil
 	}
-	status.Applied = &AppliedRelease{
-		Version:         op.Version,
-		Sequence:        op.Sequence,
-		Digest:          op.Digest,
-		Channel:         op.Channel,
-		RootFingerprint: s.pinned,
-		ConfigHash:      op.ConfigHash,
-		AppliedAt:       formatTime(s.cfg.Now()),
-	}
+	status.Applied = applied
 	status.Floors = raiseFloor(status.Floors, floor)
 	status.Inventory = inventoryOf(plan.objects)
 	status.Operation = nil
 	status.Failure = nil
-	s.show(s.atRest(outcome{phase: PhaseIdle, target: &Target{Version: op.Version, Digest: op.Digest}}))
-	s.rendered = renderedRelease{digest: op.Digest, configHash: op.ConfigHash, objects: plan.objects}
+	s.show(s.atRest(result))
+	s.rendered = renderedRelease{digest: applied.Digest, configHash: op.ConfigHash, objects: plan.objects}
 	s.driftAttemptedAt = time.Time{}
 	if err := s.persist(ctx); err != nil {
-		return err
+		return outcome{}, err
 	}
 	s.reportApplied(ctx, *op, rollback)
-	return nil
+	return result, nil
+}
+
+func (s *session) completedOutcome(ctx context.Context, applied *AppliedRelease) (outcome, error) {
+	target := &Target{Version: applied.Version, Digest: applied.Digest}
+	if err := s.checkRecordFitsWorkloads(ctx, applied); err != nil {
+		return blockedOutcome(err, target)
+	}
+	return outcome{phase: PhaseIdle, target: target}, nil
 }

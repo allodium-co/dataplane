@@ -51,7 +51,7 @@ func (s *session) watchOnce(ctx context.Context, objects []releaseverifier.Rende
 
 func (s *session) platformProgress(ctx context.Context, compute computeState, objects []releaseverifier.RenderedObject) (waitProgress, error) {
 	view := s.newClusterView()
-	workloads := scalableKeys(objects, func(releaseverifier.RenderedObject) bool { return true })
+	workloads := everyWorkload(objects)
 	if err := view.refuseCrashLoops(ctx, workloads); err != nil {
 		return waitProgress{}, err
 	}

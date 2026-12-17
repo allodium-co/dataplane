@@ -57,12 +57,12 @@ func TestOnlyTheRunningReleaseIsReappliedWithoutAnApproval(t *testing.T) {
 		"a workload without a readable version": {change: func(h *harness) {
 			h.api.put(h.t, statefulSetsPath+"/db", releaseWorkload("latest", releaseverifier.OwnerLabelValue))
 		}},
-		"a StatefulSet of another release": {names: "1.0.0, 1.0.1", change: func(h *harness) {
-			h.api.put(h.t, statefulSetsPath+"/db", releaseWorkload("1.0.1", releaseverifier.OwnerLabelValue))
+		"a StatefulSet of another release": {names: "0.9.9, 1.0.0", change: func(h *harness) {
+			h.api.put(h.t, statefulSetsPath+"/db", releaseWorkload("0.9.9", releaseverifier.OwnerLabelValue))
 		}},
 		"a Deployment of another release": {names: "0.9.0", change: func(h *harness) { h.relabelWeb("app-0.9.0") }},
 		"no version shown":                {names: "no running workload shows a release version", change: func(h *harness) { h.relabelWeb("app") }},
-		"nothing running":                 {names: "no running workload shows a release version", change: func(h *harness) { h.api.drop(webPath) }},
+		"nothing running":                 {names: "no Deployment or StatefulSet of the platform exists", change: func(h *harness) { h.api.drop(webPath) }},
 	}
 	policies := []releaseverifier.UpdatePolicy{
 		releaseverifier.UpdatePolicyManual, releaseverifier.UpdatePolicyApprove,

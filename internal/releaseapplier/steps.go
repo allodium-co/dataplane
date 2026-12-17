@@ -62,6 +62,9 @@ func (s *session) enterStep(ctx context.Context, index int, name string) error {
 		op.BlockedReason = ""
 		op.LastBlockedUID = ""
 	}
+	if s.stepAge() < 0 {
+		op.StepStartedAt = formatTime(s.cfg.Now())
+	}
 	return s.persist(ctx)
 }
 
@@ -158,6 +161,10 @@ func stepTimeout(step release.Step) time.Duration {
 		return defaultStepTimeout
 	}
 	return time.Duration(step.TimeoutSeconds) * time.Second
+}
+
+func everyWorkload(objects []releaseverifier.RenderedObject) []objectKey {
+	return scalableKeys(objects, func(releaseverifier.RenderedObject) bool { return true })
 }
 
 func scalableKeys(objects []releaseverifier.RenderedObject, include func(releaseverifier.RenderedObject) bool) []objectKey {

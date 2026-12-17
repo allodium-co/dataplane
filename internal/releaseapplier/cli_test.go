@@ -51,7 +51,7 @@ func newCLIHarness(t *testing.T) (*harness, map[string]string) {
 		"VERIFIER_NAMESPACE_MAP":   "issuer=tenant-issuer,storage=tenant-storage,compute=" + computeNamespace,
 		"VERIFIER_UPDATE_POLICY":   "auto",
 		"VERIFIER_RELEASE_VERSION": "1.0.0",
-		"VERIFIER_K8S_API_SERVER":  h.api.srv.URL,
+		"VERIFIER_K8S_API_SERVER":  h.api.listen(t),
 		"APPLIER_POD_NAME":         "applier-0",
 		"APPLIER_WATCH_PERIOD":     "1ms",
 		"APPLIER_METRICS_ADDR":     "127.0.0.1:0",

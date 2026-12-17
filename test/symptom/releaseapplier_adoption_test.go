@@ -230,7 +230,7 @@ func (h *applierHarness) wantNothingRestarted(installed []installedObject) {
 	}
 	for _, object := range installed {
 		after := h.raw(object.resource, object.ns, object.name)
-		for _, path := range [][]string{{"metadata", "uid"}, {"metadata", "generation"}, {"spec"}, {"data"}, {"binaryData"}} {
+		for _, path := range [][]string{{"metadata", "uid"}, {"spec"}, {"data"}, {"binaryData"}} {
 			if was, is := at(object.before, path...), at(after, path...); !reflect.DeepEqual(was, is) {
 				h.t.Errorf("%s: %s changed from %v to %v", object, strings.Join(path, "."), was, is)
 			}
@@ -308,6 +308,19 @@ func TestAdoptingAHelmInstallRestartsNothing(t *testing.T) {
 	h.wantTakenOver(status)
 	if ran := h.kubelet.events()[events:]; len(ran) != 0 {
 		t.Errorf("workloads ran during the adoption: %+v", ran)
+	}
+	for _, ns := range h.platformNamespaces() {
+		for _, resource := range []kubeResource{deploymentResource, statefulResource} {
+			workloads, err := h.list(timeout(t, 15*time.Second), resource, ns)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, workload := range workloads {
+				if mark := workload.Metadata.Annotations[releaseapplier.NoReturnAnnotation]; mark != "1.3.0@"+string(digest) {
+					t.Errorf("%s %s/%s carries mark %q after the adoption", resource.kind, ns, workload.Metadata.Name, mark)
+				}
+			}
+		}
 	}
 	after := h.platform()
 	for name, version := range before {
@@ -568,6 +581,7 @@ func TestAnInterruptedAdoptionIsFinishedWithoutRunningAStep(t *testing.T) {
 	}
 	h.wantNothingRestarted(installed)
 
+	h.observeWorkloads()
 	resume()
 	h.wantTakenOver(h.wantApplied("1.0.0"))
 	h.wantNothingRestarted(installed)
