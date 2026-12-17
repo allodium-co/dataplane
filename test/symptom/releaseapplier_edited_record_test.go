@@ -553,6 +553,18 @@ func TestInstallRecoversFromAWrongMark(t *testing.T) {
 		h.wantEveryMark(bothMarks(h.old, h.next))
 		return h
 	}
+	offerNewer := func(h wrongMark, repair func(), changes ...func(*testRelease)) (string, release.Digest) {
+		h.t.Helper()
+		digest := h.publish(newer, 3, changes...)
+		h.verifierPoll()
+		gate := getReleaseFromEnvtest(h.t, h.updaterNS, releaseverifier.ReleaseObjectName(newer)).Status.Gate
+		if gate == nil || gate.Promoted || !slices.Contains(gate.WaitingFor, releaseverifier.WaitReasonInstalledUnknown) {
+			h.t.Fatalf("control: gate = %+v, want the newer release to wait for the repair", gate)
+		}
+		repair()
+		h.verifierPoll()
+		return newer, digest
+	}
 	repairRecord := func(h wrongMark) {
 		h.editStatus(func(status *releaseapplier.PlatformStatus) { claimInstalled(status, h.old) })
 	}
@@ -561,12 +573,10 @@ func TestInstallRecoversFromAWrongMark(t *testing.T) {
 		recover func(h wrongMark) (version string, digest release.Digest)
 	}{
 		"repair the record, then a newer release": {ofAReleaseThatNeverRan, func(h wrongMark) (string, release.Digest) {
-			repairRecord(h)
-			return newer, h.offer(newer, 3, withSecondWorkload)
+			return offerNewer(h, func() { repairRecord(h) }, withSecondWorkload)
 		}},
 		"remove the leftover workload, then a newer release": {besideALeftover, func(h wrongMark) (string, release.Digest) {
-			h.remove(deploymentResource.item(h.computeNS, "api"))
-			return newer, h.offer(newer, 3)
+			return offerNewer(h, func() { h.remove(deploymentResource.item(h.computeNS, "api")) })
 		}},
 		"approve the marked release and change a setting": {ofAReleaseThatNeverRan, func(h wrongMark) (string, release.Digest) {
 			h.approve(marked, release.Digest(h.next.Digest), "")
