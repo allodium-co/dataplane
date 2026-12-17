@@ -74,7 +74,7 @@ func (m noReturnMarker) refuses(version string) error {
 	if !m.readable {
 		return blocked(ReasonPointOfNoReturn, "the annotation %s of %s does not name a release (%q), so release %s is refused like any other: an administrator has to remove the annotation", NoReturnAnnotation, m.carrier.key, m.value, version)
 	}
-	return blocked(ReasonPointOfNoReturn, "the annotation %s of %s names %s: that release was installed here, or started a migration that cannot be undone, so release %s is refused", NoReturnAnnotation, m.carrier.key, m.value, version)
+	return blocked(ReasonPointOfNoReturn, "the annotation %s of %s names %s: that release is recorded as installed here, or started a migration that cannot be undone, so release %s is refused", NoReturnAnnotation, m.carrier.key, m.value, version)
 }
 
 func (s *session) noReturnMarkers(ctx context.Context) ([]noReturnMarker, error) {

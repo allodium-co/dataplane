@@ -542,8 +542,8 @@ and an edited `PlatformState` does not change that.
 - `allodium.io/updated-from` on a Deployment or StatefulSet, only while an update
   or a rollback is unfinished: the manifest digest of the release the update
   started from, `sha256:` and 64 lowercase hex digits. It is never on the pods,
-  so adding or removing it restarts nothing. The applier removes it before it
-  records a release as applied.
+  so adding or removing it restarts nothing. The applier removes it after it
+  has marked the release and before it records the release as applied.
 - `allodium.io/no-return-from` on the Deployments and StatefulSets of the
   platform, and on Jobs with a migration that cannot be undone: the release that
   was installed here last, or that started such a migration, as
@@ -572,12 +572,24 @@ none shows a version, the applier keeps every existing mark and adds the new one
 to each Deployment and StatefulSet. If a mark cannot be written, the release is
 not recorded as applied.
 
-**An update that the record does not know.** When workloads still carry
-`allodium.io/updated-from` but the `PlatformState` shows no unfinished update,
-the applier installs the release in `status.applied` again, with all its steps
-and the watch period. Only then does it remove the annotation. When the
-workloads run different versions, this needs a `ReleaseApproval`. When the
-recorded release can no longer be installed, a newer one takes its place.
+**A record that the workloads do not confirm.** When the `PlatformState` names an
+installed release and no unfinished update, the applier checks the Deployments
+and StatefulSets:
+
+- A workload still carries `allodium.io/updated-from`, or none carries the mark
+  of the recorded release: the applier installs the recorded release again, with
+  all its steps and the watch period, and marks it. When the workloads show
+  another version, different versions or none, this needs a `ReleaseApproval`.
+  When the recorded release can no longer be installed, a newer one takes its
+  place. A release without Deployments and StatefulSets is not installed again.
+- A workload runs a newer version than the recorded one, or workloads are marked
+  but the record names no release: when there is nothing newer to install, the
+  applier shows `Blocked` with the reason `record_contradicted` and changes
+  nothing. Restore the record (see "Restoring a backup" below), so that
+  `status.applied` names the release that runs.
+
+So when the applier is `Idle` and records a release, a workload carries the mark
+of that release, no update is left open, and no workload shows a newer version.
 
 **An older release by hand.** When the `PlatformState` is intact, the applier
 never installs a release with a lower version than the applied one, also not
@@ -604,7 +616,10 @@ one, unless the policy is `manual`, `release_version` names it, and a
   again or by claiming that the update is unfinished or failed. While it is
   open, they can force the old release back, but never past a mark: not once a
   migration that cannot be undone has started, and not once the update has
-  completed. The status does not stay `Idle` while an update is held open.
+  completed. When the old release comes back this way, the status does not stay
+  `Idle` with the newer release recorded.
+- A workload without a version label does not count as newer than the record, so
+  `record_contradicted` does not notice it.
 - When a completion keeps older marks, because another version still runs or no
   workload shows a version, a later failed update is not rolled back by itself.
 - Whoever gets around the same rule can also make the applier mark a release
@@ -622,21 +637,27 @@ one, unless the policy is `manual`, `release_version` names it, and a
 - Delete approvals of releases you no longer want to go back to. With cosign keys
   configured, also a rollback needs the approval of the old release.
 
-**Recovering from a wrong mark.** When the applier refuses the release you need
-with `point_of_no_return`, do one of these. Each one replaces the wrong mark once
-the release completes:
+**Recovering from a wrong mark.** The applier refuses the release you need with
+`point_of_no_return`, or a newer release is not promoted and its gate shows
+`installed_unknown`. First make the record and the workloads agree:
 
-- **Install a newer release.** This is the simplest way.
-- **Install the marked release after all.** Create a `ReleaseApproval` for it and
-  change a setting, so that the applier installs it again.
-- **Return to the release that runs.** Do this only when you are sure that no
-  migration that cannot be undone has started. First restore the record (see
-  "Restoring a backup" below), so that `status.applied` names that release. Set
-  the policy to `manual` and `release_version` to its version, create a
-  `ReleaseApproval` for it, and change a setting.
+1. If a workload of another version is left over, remove it.
+2. If `status.applied` names a release that does not run, restore the record (see
+   "Restoring a backup" below), so that it names the release that runs. Do this
+   only when you are sure that no migration that cannot be undone has started.
 
-A mark of another release also stays while a workload of another version is left
-over. Remove that workload first.
+Then do one of these. Each one replaces the wrong mark once the release
+completes:
+
+- **Install a newer release.** This is the simplest way. The policy applies as
+  usual: under `approve` the release needs its `ReleaseApproval`, and under
+  `manual` `release_version` has to name it.
+- **Install the marked release after all.** Skip step 2. Create a
+  `ReleaseApproval` for the marked release and change a setting, so that the
+  applier installs it again.
+- **Return to the release that runs.** Set the policy to `manual` and
+  `release_version` to its version, create a `ReleaseApproval` for it, and change
+  a setting.
 
 ## Repairing the applier's record
 

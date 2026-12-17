@@ -518,45 +518,81 @@ func TestSkippedStepsDoNotKeepACompletedUpdateFromMarking(t *testing.T) {
 	h.wantOldReleaseRefused(old)
 }
 
-func TestInstallRecoversFromTheMarkOfAReleaseThatNeverRan(t *testing.T) {
+func TestInstallRecoversFromAWrongMark(t *testing.T) {
 	t.Parallel()
-	setUp := func(t *testing.T) (h *applierHarness, old, next releaseapplier.AppliedRelease) {
-		t.Helper()
-		h, old = newTwoWorkloadHarness(t)
-		next = appliedFrom(old, "1.1.0", 2, h.offer("1.1.0", 2, withSecondWorkload))
-		h.jumpToTheEndOfTheWatch(next, 4)
-		h.wantApplied("1.1.0")
-		h.wantWorkloadsOf("1.0.0")
-		h.wantEveryMark(bothMarks(old, next))
-		return h, old, next
+	const marked, newer = "1.0.1", "1.0.2"
+	type wrongMark struct {
+		*applierHarness
+		old  releaseapplier.AppliedRelease
+		next releaseapplier.AppliedRelease
 	}
-	t.Run("by a newer release", func(t *testing.T) {
-		t.Parallel()
-		h, _, _ := setUp(t)
-		digest := h.offer("1.1.1", 3, withSecondWorkload)
-		h.wantApplied("1.1.1")
-		h.wantWorkloadsOf("1.1.1")
-		h.wantMarked("1.1.1", digest)
-	})
-	t.Run("by the marked release once it is approved", func(t *testing.T) {
-		t.Parallel()
-		h, _, next := setUp(t)
-		h.approve("1.1.0", release.Digest(next.Digest), "")
-		h.changeDomain("two.acme.internal")
-		h.wantApplied("1.1.0")
-		h.wantWorkloadsOf("1.1.0")
-		h.wantMarked("1.1.0", release.Digest(next.Digest))
-	})
-	t.Run("by the release that runs, named and approved", func(t *testing.T) {
-		t.Parallel()
-		h, old, _ := setUp(t)
-		h.editStatus(func(status *releaseapplier.PlatformStatus) { claimInstalled(status, old) })
-		h.restart(withPolicy(releaseverifier.UpdatePolicyManual), installing("1.0.0"))
-		h.changeDomain("two.acme.internal")
-		h.wantApplied("1.0.0")
+	setUp := func(t *testing.T) wrongMark {
+		t.Helper()
+		h, old := newTwoWorkloadHarness(t)
+		h.usePolicyGate(releaseverifier.UpdatePolicyAuto, 0)
+		return wrongMark{applierHarness: h, old: old}
+	}
+	ofAReleaseThatNeverRan := func(t *testing.T) wrongMark {
+		t.Helper()
+		h := setUp(t)
+		h.next = appliedFrom(h.old, marked, 2, h.offer(marked, 2, withSecondWorkload))
+		h.jumpToTheEndOfTheWatch(h.next, 4)
+		h.wantApplied(marked)
 		h.wantWorkloadsOf("1.0.0")
-		h.wantMarked("1.0.0", release.Digest(old.Digest))
-	})
+		h.wantEveryMark(bothMarks(h.old, h.next))
+		return h
+	}
+	besideALeftover := func(t *testing.T) wrongMark {
+		t.Helper()
+		h := setUp(t)
+		h.editStatus(func(status *releaseapplier.PlatformStatus) {
+			status.Inventory = slices.DeleteFunc(status.Inventory, func(entry releaseapplier.InventoryEntry) bool { return entry.Name == "api" })
+		})
+		h.next = appliedFrom(h.old, marked, 2, h.offer(marked, 2))
+		h.wantApplied(marked)
+		h.wantEveryMark(bothMarks(h.old, h.next))
+		return h
+	}
+	repairRecord := func(h wrongMark) {
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { claimInstalled(status, h.old) })
+	}
+	cases := map[string]struct {
+		setUp   func(t *testing.T) wrongMark
+		recover func(h wrongMark) (version string, digest release.Digest)
+	}{
+		"repair the record, then a newer release": {ofAReleaseThatNeverRan, func(h wrongMark) (string, release.Digest) {
+			repairRecord(h)
+			return newer, h.offer(newer, 3, withSecondWorkload)
+		}},
+		"remove the leftover workload, then a newer release": {besideALeftover, func(h wrongMark) (string, release.Digest) {
+			h.remove(deploymentResource.item(h.computeNS, "api"))
+			return newer, h.offer(newer, 3)
+		}},
+		"approve the marked release and change a setting": {ofAReleaseThatNeverRan, func(h wrongMark) (string, release.Digest) {
+			h.approve(marked, release.Digest(h.next.Digest), "")
+			h.verifierPoll()
+			h.changeDomain("two.acme.internal")
+			return marked, release.Digest(h.next.Digest)
+		}},
+		"repair the record, then name and approve the release that runs": {ofAReleaseThatNeverRan, func(h wrongMark) (string, release.Digest) {
+			repairRecord(h)
+			h.usePolicyGate(releaseverifier.UpdatePolicyManual, 0)
+			h.restart(installing("1.0.0"))
+			h.verifierPoll()
+			h.changeDomain("two.acme.internal")
+			return "1.0.0", release.Digest(h.old.Digest)
+		}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := tc.setUp(t)
+			version, digest := tc.recover(h)
+			h.wantApplied(version)
+			h.wantWorkloadsOf(version)
+			h.wantMarked(version, digest)
+		})
+	}
 }
 
 func (h *applierHarness) cutShortDuringWatch() {
