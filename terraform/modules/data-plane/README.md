@@ -209,6 +209,12 @@ filesystem dependency on anything outside itself.
   credentials need the rights in `files/updater-rbac.json`, or the `escalate`
   verb on Roles and the `bind` verb on these. A cluster administrator has all
   of this.
+- No operator in the cluster that may create pods, Deployments, tokens or
+  Secrets in every namespace, unless you trust it like a cluster
+  administrator. The module gives nobody else access to the updater's
+  accounts, but such an operator can act as them. The External Secrets
+  Operator's chart gives it these rights by default; limit it to the
+  namespaces and accounts it needs.
 - The credentials the Kubernetes provider uses must be able to list
   `customresourcedefinitions` (`apiextensions.k8s.io`), cluster-wide, for the
   CRD schema check (see "Cluster CRDs and upgrades" below).

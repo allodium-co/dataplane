@@ -853,10 +853,15 @@ checks the image, not who asks. Whoever can create pods there, directly or
 through a Deployment or Job, or can create ServiceAccount tokens there, can act
 as the applier. So can whoever may impersonate it, exec into a pod there, or
 create a Secret there and read it back, because Kubernetes writes a token into a
-Secret that names a ServiceAccount. Give those rights in that namespace only to
-cluster administrators; the module gives them to nobody. A cluster-wide right
-counts too: an operator that may create Deployments, tokens or Secrets in every
-namespace, as External Secrets may, has to be trusted like an administrator.
+Secret that names a ServiceAccount.
+
+The module gives those rights to nobody, so from the module's side only a cluster
+administrator has them. It can't take away what something else in the cluster was
+given. Any operator that may create pods, Deployments, tokens or Secrets in every
+namespace can act as the applier, and then that guarantee doesn't hold. The
+External Secrets Operator's chart gives it such rights by default. Limit an
+operator like that to the namespaces and accounts it needs, or trust it like a
+cluster administrator.
 
 ### Machine clients
 
