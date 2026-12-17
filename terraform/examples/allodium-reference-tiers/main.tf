@@ -17,7 +17,7 @@
 # out of scope here, same as for the customer path.
 
 terraform {
-  required_version = ">= 1.5"
+  required_version = ">= 1.7"
   required_providers {
     helm = {
       source  = "hashicorp/helm"

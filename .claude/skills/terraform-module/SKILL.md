@@ -71,8 +71,9 @@ ALL-159), so `terraform/modules/data-plane` must stand alone as a module root:
 - Examples go in `examples/` of the mirror. The customer example's `source` is
   the Registry address plus a `version`.
 
-Terraform here is v1.5.x. Don't use syntax newer than that (no `ephemeral`,
-no 1.6+ features) unless you also raise `required_version`.
+`required_version` is `>= 1.7`, and CI pins the 1.7 line. Don't use syntax newer
+than that (no `ephemeral`, no 1.8+ features) unless you also raise
+`required_version` everywhere it is set and CI's `terraform_version` pins.
 
 ## Validating
 

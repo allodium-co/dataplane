@@ -17,6 +17,7 @@ import (
 	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 	"github.com/allodium-co/dataplane/internal/k8stest"
+	"github.com/allodium-co/dataplane/internal/releaseapplier"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
@@ -552,7 +553,7 @@ func TestReleaseApprovalCLIBindsDigestAndEnforcesImmutabilityAndRBAC(t *testing.
 	assertApprovalImmutabilityAndSchema(t, updaterNS, approval)
 
 	applierServer, applierCA, applierToken := k8stest.ServiceAccountAccess(t, updaterNS, "release-applier")
-	applyRoleAndBindingForSubject(t, updaterNS, "release-applier-approvals", updaterNS, "release-applier", releaseverifier.ApplierUpdaterNamespaceRBACRules())
+	applyRoleAndBindingForSubject(t, updaterNS, "release-applier-updater", updaterNS, "release-applier", releaseapplier.UpdaterNamespaceRBACRules())
 	applierClient, err := k8sclient.NewFromFiles(applierServer, applierToken, applierCA)
 	if err != nil {
 		t.Fatalf("applier k8sclient.NewFromFiles: %v", err)

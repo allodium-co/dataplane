@@ -364,7 +364,7 @@ func UpdaterNamespaceRBACRules() []PolicyRule {
 		{
 			APIGroups: []string{APIGroup},
 			Resources: []string{ReleaseResource, ReleaseResource + "/status"},
-			Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
+			Verbs:     []string{"get", "list", "watch", "create", "update", "patch"},
 		},
 		{
 			APIGroups: []string{APIGroup},
@@ -393,16 +393,6 @@ func UpdaterNamespaceRBACRules() []PolicyRule {
 			Resources:     []string{"configmaps"},
 			ResourceNames: []string{installconfig.ConfigMapName},
 			Verbs:         []string{"get"},
-		},
-	}
-}
-
-func ApplierUpdaterNamespaceRBACRules() []PolicyRule {
-	return []PolicyRule{
-		{
-			APIGroups: []string{APIGroup},
-			Resources: []string{ReleaseApprovalResource},
-			Verbs:     []string{"get", "list", "watch"},
 		},
 	}
 }
