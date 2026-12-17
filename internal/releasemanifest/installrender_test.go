@@ -14,9 +14,13 @@ import (
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
-const installFacts = `{"schemaVersion":1,"enabled":true,"namespaces":{"issuer":"acme-issuer","storage":"acme-storage","compute":"acme-compute"}}`
+const (
+	installFacts = `{"schemaVersion":1,"enabled":true,"namespaces":{"issuer":"acme-issuer","storage":"acme-storage","compute":"acme-compute"}}`
+	opaRef       = "openpolicyagent/opa@sha256:8888888888888888888888888888888888888888888888888888888888888888"
+	mirror       = "registry.example.com/mirror"
+)
 
-func installConfigMap(name string) map[string]any {
+func plannedConfigMap(name, facts string) map[string]any {
 	return map[string]any{
 		"type": "kubernetes_config_map",
 		"name": "install_config",
@@ -24,29 +28,10 @@ func installConfigMap(name string) map[string]any {
 			"metadata": []any{map[string]any{"name": name}},
 			"data": map[string]any{
 				installconfig.SchemaVersionKey: "1",
-				installconfig.InstallJSONKey:   installFacts,
+				installconfig.InstallJSONKey:   facts,
 			},
 		},
 	}
-}
-
-func releaseResource(rel HelmRelease) map[string]any {
-	return map[string]any{
-		"type":   "terraform_data",
-		"name":   "helm_release_" + rel.Name,
-		"values": map[string]any{"input": rel},
-	}
-}
-
-func installReleases() []HelmRelease {
-	var releases []HelmRelease
-	for _, pc := range PlatformComponents {
-		releases = append(releases, HelmRelease{
-			Name: pc.Chart, Chart: pc.Chart, Version: testVersion, Namespace: "acme-" + pc.Name,
-			Values: []string{"install: " + installFacts},
-		})
-	}
-	return releases
 }
 
 func planJSON(t *testing.T, resources ...map[string]any) []byte {
@@ -60,127 +45,93 @@ func planJSON(t *testing.T, resources ...map[string]any) []byte {
 	return raw
 }
 
-func installPlanJSON(t *testing.T, releases []HelmRelease) []byte {
+func installPlanJSON(t *testing.T) []byte {
 	t.Helper()
-	resources := []map[string]any{installConfigMap(installconfig.ConfigMapName)}
-	for _, rel := range releases {
-		resources = append(resources, releaseResource(rel))
-	}
-	return planJSON(t, resources...)
+	return planJSON(t, plannedConfigMap(installconfig.ConfigMapName, installFacts))
 }
 
-func compareReleases(t *testing.T, edit func([]HelmRelease) []HelmRelease) (InstallComparison, error) {
+func installableSpecs() map[string]chartSpec {
+	specs := defaultSpecs()
+	specs["compute"].values["env"].(map[string]any)["TRINO_OPA_IMAGE"] = opaRef
+	return specs
+}
+
+func renderPlannedInstall(t *testing.T, specs map[string]chartSpec, registry string, edit func(*release.Manifest)) ([]ComponentObjects, error) {
 	t.Helper()
-	dir := writeCharts(t, defaultSpecs())
+	dir := writeCharts(t, specs)
 	m, err := Generate(testOptions(dir))
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := ParseInstallPlan(installPlanJSON(t, edit(installReleases())))
+	if edit != nil {
+		edit(&m)
+	}
+	cfg, err := PlannedInstallConfig(installPlanJSON(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return CompareInstall(context.Background(), m, plan, CompareInstallOptions{ChartsDir: dir, FirstPartyRegistry: DefaultFirstPartyRegistry})
+	return RenderInstall(context.Background(), m, cfg, RenderInstallOptions{ChartsDir: dir, ImageRegistry: registry})
 }
 
-func TestCompareInstallEqualCountsEveryComponent(t *testing.T) {
-	got, err := compareReleases(t, func(r []HelmRelease) []HelmRelease { return r })
+func TestRenderInstallCountsEveryComponent(t *testing.T) {
+	got, err := renderPlannedInstall(t, installableSpecs(), DefaultFirstPartyRegistry, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Differences) != 0 {
-		t.Errorf("differences = %v, want none", got.Differences)
-	}
-	if got.summary() != "issuer 1, storage 1, compute 1" {
-		t.Errorf("summary = %q", got.summary())
+	if want := "issuer 1, storage 1, compute 1"; summarize(got) != want {
+		t.Errorf("rendered %q, want %q", summarize(got), want)
 	}
 }
 
-func TestCompareInstallReportsDifferences(t *testing.T) {
+func TestRenderInstallRefuses(t *testing.T) {
 	tests := []struct {
-		name   string
-		values []string
-		want   []ObjectDifference
+		name     string
+		specs    map[string]chartSpec
+		registry string
+		edit     func(*release.Manifest)
+		want     string
 	}{
 		{
-			name:   "env value",
-			values: []string{`env: {TRINO_OPA_IMAGE: "first"}`, `env: {TRINO_OPA_IMAGE: "last"}`},
-			want: []ObjectDifference{{
-				Component: "compute", Object: "Deployment/acme-compute/agent (apps/v1)",
-				Path: "spec.template.spec.containers[name=main].env[name=TRINO_OPA_IMAGE].value",
-				Helm: `"last"`, Signed: `""`,
-			}},
+			name:     "an empty policy sidecar image",
+			specs:    defaultSpecs(),
+			registry: DefaultFirstPartyRegistry,
+			want:     `component compute: Deployment/agent container main env TRINO_OPA_IMAGE: ""`,
 		},
 		{
-			name:   "object on one side only",
-			values: []string{"name: other"},
-			want: []ObjectDifference{
-				{Component: "compute", Object: "Deployment/acme-compute/agent (apps/v1)", Path: "(whole object)", Helm: "(absent)", Signed: "rendered"},
-				{Component: "compute", Object: "Deployment/acme-compute/other (apps/v1)", Path: "(whole object)", Helm: "rendered", Signed: "(absent)"},
+			name:     "a first-party image that does not come from the mirror",
+			specs:    installableSpecs(),
+			registry: mirror,
+			want:     `component compute: Deployment/agent container main: "` + agentRef + `"`,
+		},
+		{
+			name:     "an image the manifest does not list",
+			specs:    installableSpecs(),
+			registry: DefaultFirstPartyRegistry,
+			edit:     func(m *release.Manifest) { m.Components[1].Images = nil },
+			want:     `component storage: Deployment/postgres container main: "` + postgresRef + `"`,
+		},
+		{
+			name:     "one image listed with two digests",
+			specs:    installableSpecs(),
+			registry: DefaultFirstPartyRegistry,
+			edit: func(m *release.Manifest) {
+				other := m.Components[1].Images[0]
+				other.Digest = release.DigestBytes([]byte("other"))
+				m.Components[2].Images = append(m.Components[2].Images, other)
 			},
+			want: ErrImageDigestConflict.Error(),
+		},
+		{
+			name:     "an archive other than the manifest's",
+			specs:    installableSpecs(),
+			registry: DefaultFirstPartyRegistry,
+			edit:     func(m *release.Manifest) { m.Components[0].Chart.Digest = release.DigestBytes([]byte("other")) },
+			want:     releaseverifier.ErrChartDigestMismatch.Error(),
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := compareReleases(t, func(r []HelmRelease) []HelmRelease {
-				r[2].Values = append(r[2].Values, tc.values...)
-				return r
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(got.Differences, tc.want) {
-				t.Errorf("differences = %v, want %v", got.Differences, tc.want)
-			}
-		})
-	}
-}
-
-func TestCompareInstallRefusesUncomparableInstalls(t *testing.T) {
-	tests := []struct {
-		name string
-		edit func([]HelmRelease) []HelmRelease
-		want string
-	}{
-		{
-			name: "component without a release",
-			edit: func(r []HelmRelease) []HelmRelease { return r[:2] },
-			want: "component compute: no helm release installs chart allodium-dataplane-compute",
-		},
-		{
-			name: "release without a component",
-			edit: func(r []HelmRelease) []HelmRelease {
-				extra := r[0]
-				extra.Name, extra.Chart = "extra", "extra-chart"
-				return append(r, extra)
-			},
-			want: "helm release extra installs chart extra-chart, which no manifest component has",
-		},
-		{
-			name: "chart installed twice",
-			edit: func(r []HelmRelease) []HelmRelease { return append(r, r[0]) },
-			want: "both install chart allodium-dataplane-issuer",
-		},
-		{
-			name: "version mismatch",
-			edit: func(r []HelmRelease) []HelmRelease {
-				r[1].Version = "9.9.9"
-				return r
-			},
-			want: "installs version 9.9.9, the manifest has " + testVersion,
-		},
-		{
-			name: "values that are not YAML",
-			edit: func(r []HelmRelease) []HelmRelease {
-				r[0].Values = []string{"- ["}
-				return r
-			},
-			want: "values document 0",
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := compareReleases(t, tc.edit)
+			_, err := renderPlannedInstall(t, tc.specs, tc.registry, tc.edit)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want it to contain %q", err, tc.want)
 			}
@@ -188,112 +139,71 @@ func TestCompareInstallRefusesUncomparableInstalls(t *testing.T) {
 	}
 }
 
-func TestCompareInstallRefusesComponentWithoutChart(t *testing.T) {
-	_, err := matchReleases([]release.Component{{Name: "crds"}}, nil)
-	if err == nil || !strings.Contains(err.Error(), "crds has no chart") {
-		t.Errorf("err = %v, want it to name the chartless component", err)
+func TestRenderInstallLetsTheAgentUseOnlyAListedBuiltInImage(t *testing.T) {
+	specs := installableSpecs()
+	specs["compute"].values["env"].(map[string]any)["SPARK_AUTH_PROXY_IMAGE"] = ""
+	if _, err := renderPlannedInstall(t, specs, DefaultFirstPartyRegistry, nil); err != nil {
+		t.Errorf("a built-in image the manifest lists was refused: %v", err)
+	}
+	withoutEnvoy := func(m *release.Manifest) {
+		compute := &m.Components[2]
+		compute.Images = slices.DeleteFunc(compute.Images, func(i release.Image) bool { return i.Name == "envoy" })
+	}
+	_, err := renderPlannedInstall(t, specs, DefaultFirstPartyRegistry, withoutEnvoy)
+	if err == nil || !strings.Contains(err.Error(), "env SPARK_AUTH_PROXY_IMAGE (agent built-in default)") {
+		t.Errorf("err = %v, want it to name the built-in image the manifest does not list", err)
 	}
 }
 
-func TestCompareInstallRefusesUnreadableArchives(t *testing.T) {
-	m, err := Generate(testOptions(writeCharts(t, defaultSpecs())))
-	if err != nil {
-		t.Fatal(err)
+func TestComponentProblems(t *testing.T) {
+	object := func(namespace string) releaseverifier.RenderedObject {
+		return releaseverifier.RenderedObject{APIVersion: "v1", Kind: "ConfigMap", Namespace: namespace, Name: "a"}
 	}
-	plan, err := ParseInstallPlan(installPlanJSON(t, installReleases()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts := CompareInstallOptions{ChartsDir: t.TempDir(), FirstPartyRegistry: DefaultFirstPartyRegistry}
-	if _, err := CompareInstall(context.Background(), m, plan, opts); err == nil {
-		t.Error("CompareInstall without archives succeeded")
-	}
-	if _, err := renderHelm(context.Background(), m.Components[0], plan.Releases[0], releaseverifier.NewDirChartSource(opts.ChartsDir)); err == nil {
-		t.Error("renderHelm without archives succeeded")
-	}
-}
-
-func TestCompareComponentRefusesVacuousRenders(t *testing.T) {
-	one := []releaseverifier.RenderedObject{{Kind: "Job", Name: "a", Object: map[string]any{"kind": "Job"}}}
+	inside, outside, clusterScoped := object("acme-issuer"), object("kube-system"), object("")
 	tests := []struct {
-		name         string
-		helm, signed []releaseverifier.RenderedObject
-		want         string
+		name    string
+		objects []releaseverifier.RenderedObject
+		want    string
 	}{
-		{"empty helm render", nil, one, "the helm install renders no objects"},
-		{"empty signed render", one, nil, "the signed release renders no objects"},
-		{"both empty", nil, nil, "renders no objects"},
-		{"object rendered twice", slices.Concat(one, one), one, "twice"},
+		{"an object in its own namespace", []releaseverifier.RenderedObject{inside}, ""},
+		{"no objects", nil, "component issuer renders no objects"},
+		{"another namespace", []releaseverifier.RenderedObject{outside}, "ConfigMap/kube-system/a (v1) is outside namespace acme-issuer"},
+		{"no namespace", []releaseverifier.RenderedObject{clusterScoped}, "ConfigMap//a (v1) is outside namespace acme-issuer"},
+		{"an object rendered twice", []releaseverifier.RenderedObject{inside, inside}, "ConfigMap/acme-issuer/a (v1) is rendered twice"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := compareComponent("issuer", tc.helm, tc.signed)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("err = %v, want it to contain %q", err, tc.want)
+			var got []string
+			for _, err := range componentProblems("issuer", "acme-issuer", tc.objects, nil) {
+				got = append(got, err.Error())
+			}
+			if tc.want == "" && len(got) > 0 {
+				t.Errorf("problems = %q, want none", got)
+			}
+			if tc.want != "" && (len(got) != 1 || !strings.Contains(got[0], tc.want)) {
+				t.Errorf("problems = %q, want one that contains %q", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestDiffObjects(t *testing.T) {
-	named := func(names ...string) []any {
-		var items []any
-		for _, n := range names {
-			items = append(items, map[string]any{"name": n})
-		}
-		return items
-	}
-	tests := []struct {
-		name         string
-		helm, signed map[string]any
-		want         []ObjectDifference
-	}{
-		{"null is not absent", map[string]any{"a": nil}, map[string]any{}, []ObjectDifference{{Path: "a", Helm: "null", Signed: "(absent)"}}},
-		{"field only in the signed release", map[string]any{}, map[string]any{"a": 1.0}, []ObjectDifference{{Path: "a", Helm: "(absent)", Signed: "1"}}},
-		{"type change", map[string]any{"a": "1"}, map[string]any{"a": 1.0}, []ObjectDifference{{Path: "a", Helm: `"1"`, Signed: "1"}}},
-		{"helm chart label", map[string]any{"helm.sh/chart": "a"}, map[string]any{"helm.sh/chart": "b"}, []ObjectDifference{{Path: "helm.sh/chart", Helm: `"a"`, Signed: `"b"`}}},
-		{"unnamed list items", map[string]any{"a": []any{"x", "y"}}, map[string]any{"a": []any{"x"}}, []ObjectDifference{{Path: "a[1]", Helm: `"y"`, Signed: "(absent)"}}},
-		{"named item missing", map[string]any{"a": named("x", "y")}, map[string]any{"a": named("y")}, []ObjectDifference{{Path: "a[name=x]", Helm: `{"name":"x"}`, Signed: "(absent)"}}},
-		{"named items reordered", map[string]any{"a": named("x", "y")}, map[string]any{"a": named("y", "x")}, []ObjectDifference{{Path: "a (order)", Helm: `[{"name":"x"},{"name":"y"}]`, Signed: `[{"name":"y"},{"name":"x"}]`}}},
-		{"repeated name", map[string]any{"a": named("x", "x")}, map[string]any{"a": named("x")}, []ObjectDifference{{Path: "a[1]", Helm: `{"name":"x"}`, Signed: "(absent)"}}},
-		{"multi-line text", map[string]any{"a": "x\ny\nz"}, map[string]any{"a": "x\nw\nz"}, []ObjectDifference{{Path: "a (first different line: 2)", Helm: `"y"`, Signed: `"w"`}}},
-		{"multi-line text cut short", map[string]any{"a": "x\ny\nz"}, map[string]any{"a": "x\ny"}, []ObjectDifference{{Path: "a (first different line: 3)", Helm: `"z"`, Signed: "(absent)"}}},
-		{"equal", map[string]any{"a": named("x")}, map[string]any{"a": named("x")}, nil},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := diffObjects(tc.helm, tc.signed); !slices.Equal(got, tc.want) {
-				t.Errorf("diff = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestParseInstallPlanRefuses(t *testing.T) {
-	facts := installConfigMap(installconfig.ConfigMapName)
-	unknown := func(edit func(*HelmRelease)) map[string]any {
-		rel := installReleases()[0]
-		edit(&rel)
-		return releaseResource(rel)
-	}
+func TestPlannedInstallConfigRefuses(t *testing.T) {
+	facts := plannedConfigMap(installconfig.ConfigMapName, installFacts)
 	tests := []struct {
 		name string
 		raw  []byte
 		want string
 	}{
 		{"not JSON", []byte("{"), "decode plan"},
-		{"no install-config", planJSON(t, installConfigMap("other")), "0 ConfigMaps named install-config"},
+		{"no install-config", planJSON(t, plannedConfigMap("other", installFacts)), "0 ConfigMaps named install-config"},
 		{"two install-configs", planJSON(t, facts, facts), "2 ConfigMaps named install-config"},
 		{"ConfigMap without metadata", planJSON(t, map[string]any{"type": "kubernetes_config_map", "values": map[string]any{}}), "0 metadata blocks"},
 		{"undecodable ConfigMap", planJSON(t, map[string]any{"type": "kubernetes_config_map", "values": "x"}), "decode plan ConfigMap"},
-		{"undecodable release", planJSON(t, facts, map[string]any{"type": "terraform_data", "name": "helm_release_x", "values": "x"}), "decode plan release"},
-		{"unknown namespace", planJSON(t, facts, unknown(func(r *HelmRelease) { r.Namespace = "" })), "namespace is empty or not known"},
-		{"no values", planJSON(t, facts, unknown(func(r *HelmRelease) { r.Values = nil })), "values are empty or not known"},
-		{"unknown values", planJSON(t, facts, unknown(func(r *HelmRelease) { r.Values = []string{""} })), "values are empty or not known"},
+		{"a fact the applier does not know", planJSON(t, plannedConfigMap(installconfig.ConfigMapName, `{"schemaVersion":1,"chartRegistry":"x"}`)), `unknown field "chartRegistry"`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := ParseInstallPlan(tc.raw)
+			_, err := PlannedInstallConfig(tc.raw)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want it to contain %q", err, tc.want)
 			}
@@ -301,49 +211,51 @@ func TestParseInstallPlanRefuses(t *testing.T) {
 	}
 }
 
-func TestParseInstallPlanIgnoresUnrelatedResources(t *testing.T) {
-	plan, err := ParseInstallPlan(planJSON(t,
-		installConfigMap(installconfig.ConfigMapName),
-		installConfigMap("other"),
-		map[string]any{"type": "terraform_data", "name": "unrelated", "values": map[string]any{}},
+func TestPlannedInstallConfigIgnoresOtherResources(t *testing.T) {
+	cfg, err := PlannedInstallConfig(planJSON(t,
+		plannedConfigMap(installconfig.ConfigMapName, installFacts),
+		plannedConfigMap("other", "{"),
+		map[string]any{"type": "terraform_data", "name": "install_checks", "values": map[string]any{}},
 	))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.Releases) != 0 || plan.Config.Namespaces.Compute != "acme-compute" {
-		t.Errorf("plan = %+v, want no releases and the install facts", plan)
+	if cfg.Namespaces.Compute != "acme-compute" {
+		t.Errorf("config = %+v, want the install facts", cfg)
 	}
 }
 
-func TestCLICompareInstall(t *testing.T) {
-	dir := writeCharts(t, defaultSpecs())
+func TestCLIRenderInstall(t *testing.T) {
+	dir := writeCharts(t, installableSpecs())
 	tmp := t.TempDir()
 	manifest := writeFile(t, tmp, "m.json", string(generateRaw(t, dir)))
-	equal := writeFile(t, tmp, "equal.json", string(installPlanJSON(t, installReleases())))
-	changed := installReleases()
-	changed[2].Values = append(changed[2].Values, "env: {TRINO_IMAGE: other}")
-	differs := writeFile(t, tmp, "differs.json", string(installPlanJSON(t, changed)))
+	plan := writeFile(t, tmp, "plan.json", string(installPlanJSON(t)))
 	bad := writeFile(t, tmp, "bad.json", "{")
 	missing := filepath.Join(tmp, "missing")
+	with := func(manifest, plan string, more ...string) []string {
+		return slices.Concat([]string{"--manifest", manifest, "--charts-dir", dir, "--plan", plan}, more)
+	}
 	tests := []struct {
 		name           string
 		args           []string
 		want           int
 		stdout, stderr string
 	}{
-		{"equal", []string{"--manifest", manifest, "--charts-dir", dir, "--plan", equal}, exitOK, "OK (objects compared: issuer 1, storage 1, compute 1)", ""},
-		{"different", []string{"--manifest", manifest, "--charts-dir", dir, "--plan", differs}, exitFailed, "", "env[name=TRINO_IMAGE].value"},
-		{"bad plan", []string{"--manifest", manifest, "--charts-dir", dir, "--plan", bad}, exitFailed, "", "decode plan"},
-		{"missing plan", []string{"--manifest", manifest, "--charts-dir", dir, "--plan", missing}, exitFailed, "", "missing"},
-		{"bad manifest", []string{"--manifest", bad, "--charts-dir", dir, "--plan", equal}, exitFailed, "", "bad.json"},
-		{"missing manifest", []string{"--manifest", missing, "--charts-dir", dir, "--plan", equal}, exitFailed, "", "missing"},
+		{"renders", with(manifest, plan), exitOK, "OK (objects rendered: issuer 1, storage 1, compute 1)", ""},
+		{"a registry with a trailing slash", with(manifest, plan, "--image-registry", DefaultFirstPartyRegistry+"/"), exitOK, "OK", ""},
+		{"refused", with(manifest, plan, "--image-registry", mirror), exitFailed, "", ErrImageNotListed.Error()},
+		{"bad plan", with(manifest, bad), exitFailed, "", "decode plan"},
+		{"missing plan", with(manifest, missing), exitFailed, "", "missing"},
+		{"bad manifest", with(bad, plan), exitFailed, "", "bad.json"},
+		{"missing manifest", with(missing, plan), exitFailed, "", "missing"},
 		{"no plan flag", []string{"--manifest", manifest, "--charts-dir", dir}, exitUsage, "", "--plan is required"},
+		{"empty registry", with(manifest, plan, "--image-registry", ""), exitUsage, "", "--image-registry is required"},
 		{"unknown flag", []string{"--nope"}, exitUsage, "", "usage:"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			if got := RunCLI(append([]string{"compare-install"}, tc.args...), &stdout, &stderr); got != tc.want {
+			if got := RunCLI(append([]string{"render-install"}, tc.args...), &stdout, &stderr); got != tc.want {
 				t.Errorf("exit %d, want %d: %s", got, tc.want, stderr.String())
 			}
 			if !strings.Contains(stdout.String(), tc.stdout) || !strings.Contains(stderr.String(), tc.stderr) {

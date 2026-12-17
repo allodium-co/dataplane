@@ -3,8 +3,6 @@ package releaseapplier
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -57,15 +55,9 @@ func TestTheModuleHasNoUpdaterRuleOutsideItsRulesFile(t *testing.T) {
 	t.Parallel()
 	ruleBlock := regexp.MustCompile(`(?m)^\s*rule\s*\{`)
 	ruleSource := regexp.MustCompile(`dynamic "rule" \{\s*for_each = local\.updater_rbac\.(\w+)`)
-	const roleOfTheInstallWait = "install_wait.tf"
-	roles := moduleRBAC(t)
 	var sources []string
-	for _, file := range []string{"updater.tf", "updater_applier.tf", roleOfTheInstallWait} {
+	for _, file := range []string{"updater.tf", "updater_applier.tf", "install_wait.tf"} {
 		raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", file))
-		if file == roleOfTheInstallWait && errors.Is(err, fs.ErrNotExist) {
-			delete(roles, "install_wait")
-			continue
-		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,7 +68,7 @@ func TestTheModuleHasNoUpdaterRuleOutsideItsRulesFile(t *testing.T) {
 			sources = append(sources, string(match[1]))
 		}
 	}
-	if want := slices.Sorted(maps.Keys(roles)); !slices.Equal(slices.Sorted(slices.Values(sources)), want) {
+	if want := slices.Sorted(maps.Keys(moduleRBAC(t))); !slices.Equal(slices.Sorted(slices.Values(sources)), want) {
 		t.Errorf("the module's Roles take their rules from %v, want each of %v once", sources, want)
 	}
 }

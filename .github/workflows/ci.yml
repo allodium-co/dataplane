@@ -708,10 +708,9 @@ jobs:
           jq . "$rend/release/release-manifest.json"
           echo "::endgroup::"
 
-          # What Helm renders from the Terraform module's values must equal
-          # what the release verifier renders from that manifest, or the
-          # updater can never take the install over. Same as the helm section
-          # of gate.sh.
+          # That release must render with what the Terraform module hands the
+          # updater, with only images the manifest lists, or the updater can
+          # never install it. Same as the helm section of gate.sh.
           echo "::group::check-install-render.sh"
           mkdir -p "$TF_PLUGIN_CACHE_DIR"
           scripts/check-install-render.sh "$pkg" "$rend/release"

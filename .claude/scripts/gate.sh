@@ -508,9 +508,9 @@ run_helm() {
     step "release-manifest.sh dry run (generate + check)"
     if VERSION="0.0.0-ci" SOURCE_TAG="v0.0.0-ci" PREVIOUS_TAG=none \
       scripts/release-manifest.sh "$pkg" "$rend/release" >/dev/null; then
-      # What Helm renders from the Terraform module's values must equal what
-      # the release verifier renders from that manifest, or the updater can
-      # never take the install over. Same as ci.yml.
+      # That release must render with what the Terraform module hands the
+      # updater, with only images the manifest lists, or the updater can never
+      # install it. Same as ci.yml.
       step "check-install-render.sh"
       export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$HOME/.terraform.d/plugin-cache}"
       mkdir -p "$TF_PLUGIN_CACHE_DIR"
