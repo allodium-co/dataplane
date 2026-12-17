@@ -2,11 +2,15 @@ package symptom
 
 import (
 	"bytes"
+	"encoding/json"
+	"maps"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/k8stest"
 	"github.com/allodium-co/dataplane/internal/releaseapplier"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
@@ -62,9 +66,101 @@ func (h *applierHarness) wantFeedRefused(reason string) {
 	}
 }
 
-func (h *applierHarness) wantNoFeedStatus() {
+func (h *applierHarness) wantNoFeedProblem() {
 	h.t.Helper()
-	assertReleaseNotFound(h.t, h.updaterNS, releaseverifier.FeedStatusObjectName(string(release.ChannelStable)))
+	assertNoFeedProblem(h.t, h.updaterNS)
+}
+
+func assertNoFeedProblem(t *testing.T, updaterNS string) {
+	t.Helper()
+	if status, found := rawFeedStatus(t, updaterNS); found {
+		assertFeedStatusCleared(t, status)
+	}
+}
+
+func assertFeedCleared(t *testing.T, updaterNS string) map[string]any {
+	t.Helper()
+	status, found := rawFeedStatus(t, updaterNS)
+	if !found {
+		t.Fatal("feed-stable is gone, want it kept and cleared")
+	}
+	assertFeedStatusCleared(t, status)
+	return status
+}
+
+func rawFeedStatus(t *testing.T, updaterNS string) (map[string]any, bool) {
+	t.Helper()
+	path := "/apis/" + releaseverifier.APIVersion + "/namespaces/" + updaterNS + "/" + releaseverifier.ReleaseResource + "/feed-stable"
+	raw, code, err := k8stest.Client(t).Get(timeout(t, 15*time.Second), path)
+	if err == nil && code == http.StatusNotFound {
+		return nil, false
+	}
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("GET %s: HTTP %d, %v", path, code, err)
+	}
+	var feed struct {
+		Status map[string]any `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &feed); err != nil {
+		t.Fatalf("decode feed-stable: %v", err)
+	}
+	return feed.Status, true
+}
+
+func assertFeedStatusCleared(t *testing.T, status map[string]any) {
+	t.Helper()
+	if status["phase"] != string(releaseverifier.PhaseReplaced) || status["verified"] != false || status["stale"] != false {
+		t.Fatalf("feed-stable = %v, want Replaced, not verified and not stale", status)
+	}
+	left := slices.Sorted(maps.Keys(status))
+	want := []string{"channel", "lastCheckedAt", "message", "phase", "pinnedRootFingerprint", "rootFingerprint", "stale", "verified"}
+	if !slices.Equal(left, want) {
+		t.Fatalf("cleared feed-stable carries %v, want only %v", left, want)
+	}
+}
+
+func TestFeedProblemIsClearedWhenTheFeedVerifiesAgainAndReturnsWithTheNextProblem(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	digest := h.publish("1.0.0", 1)
+	feedRefusedAsHeld := func() (transition string) {
+		t.Helper()
+		h.hold(digest)
+		h.verifierPoll()
+		h.wantFeedRefused(string(releasetrust.ReasonHeld))
+		status := getReleaseFromEnvtest(t, h.updaterNS, "feed-stable").Status
+		if status.Hold == nil || len(status.Checks) == 0 || len(status.Conditions) != 1 || status.LastSuccessAt == "" {
+			t.Fatalf("refused feed-stable = %+v, want a hold, checks, one condition and the last success", status)
+		}
+		if status.Conditions[0].LastTransitionTime != status.LastCheckedAt {
+			t.Fatalf("condition = %+v, want a transition at this poll, %s", status.Conditions[0], status.LastCheckedAt)
+		}
+		return status.Conditions[0].LastTransitionTime
+	}
+
+	firstProblem := feedRefusedAsHeld()
+
+	h.clock.advance(time.Minute)
+	h.liftHold(digest)
+	h.verifierPoll()
+	cleared := assertFeedCleared(t, h.updaterNS)
+	h.wantPromoted("1.0.0")
+
+	h.clock.advance(time.Minute)
+	h.verifierPoll()
+	if again := assertFeedCleared(t, h.updaterNS); again["lastCheckedAt"] != cleared["lastCheckedAt"] {
+		t.Errorf("a cleared feed-stable was written again: lastCheckedAt %v, then %v", cleared["lastCheckedAt"], again["lastCheckedAt"])
+	}
+
+	h.clock.advance(time.Minute)
+	if secondProblem := feedRefusedAsHeld(); secondProblem == firstProblem {
+		t.Errorf("the new problem claims to last since the first one, %s", firstProblem)
+	}
+
+	h.liftHold(digest)
+	h.verifierPoll()
+	assertFeedCleared(t, h.updaterNS)
+	h.wantApplied("1.0.0")
 }
 
 type releaseFault struct {
@@ -170,7 +266,7 @@ func TestAFaultyHigherMinorDoesNotHideAGoodPatch(t *testing.T) {
 					h.approve("1.3.0", badDigest, "")
 				}
 				h.verifierPoll()
-				h.wantNoFeedStatus()
+				h.wantNoFeedProblem()
 				h.wantPromoted("1.2.6")
 				h.wantReleaseRefused("1.3.0", fault.wantReason)
 				h.wantApplied("1.2.6")
@@ -274,7 +370,7 @@ func TestSignedDataPassesOverNewerPatchesToOfferAndInstallTheNextOneDown(t *test
 			h := newApplierHarnessAt125(t)
 			tc.setup(h)
 			h.verifierPoll()
-			h.wantNoFeedStatus()
+			h.wantNoFeedProblem()
 			h.wantPromoted("1.2.6")
 			for version, reason := range tc.refused {
 				h.wantReleaseRefused(version, reason)
@@ -313,7 +409,7 @@ func TestAnUnprovenHoldEndsThePatchSearchWithoutHidingTheNextMinor(t *testing.T)
 			h.publish("1.3.0", 13)
 			fakeHold(h, d127)
 			h.verifierPoll()
-			h.wantNoFeedStatus()
+			h.wantNoFeedProblem()
 			h.wantReleaseRefused("1.2.7", string(releasetrust.ReasonHeld))
 			h.wantNoRelease("1.2.6")
 			h.wantPromoted("1.3.0")
@@ -382,7 +478,7 @@ func TestAFaultReachedPastAHeldPatchEndsPatchesButStillOffersTheNextMinor(t *tes
 	h.withholdProof("1.2.7")
 
 	h.verifierPoll()
-	h.wantNoFeedStatus()
+	h.wantNoFeedProblem()
 	h.wantReleaseRefused("1.2.8", string(releasetrust.ReasonHeld))
 	h.wantReleaseRefused("1.2.7", string(releasetrust.ReasonMissingLogProof))
 	h.wantNoRelease("1.2.6")
@@ -512,7 +608,7 @@ func TestEarlierReleaseSearchDoesNotBypassAPatchWalkEndedByAFakedHold(t *testing
 	h.alterHold(d127)
 
 	h.verifierPoll()
-	h.wantNoFeedStatus()
+	h.wantNoFeedProblem()
 	h.wantReleaseRefused("1.2.7", string(releasetrust.ReasonHeld))
 	h.wantNoRelease("1.2.6")
 	h.wantReleaseBlocked("1.3.0", "no release on this feed")
@@ -538,7 +634,7 @@ func TestRefusedCandidatesGetNoStepsAndAFaultyStepEndsTheStepSearch(t *testing.T
 		})
 
 		h.verifierPoll()
-		h.wantNoFeedStatus()
+		h.wantNoFeedProblem()
 		h.wantPromoted("1.2.6")
 		h.wantReleaseRefused("1.4.0", reasonMissingChart)
 		h.wantNoRelease("1.3.1")
@@ -557,7 +653,7 @@ func TestRefusedCandidatesGetNoStepsAndAFaultyStepEndsTheStepSearch(t *testing.T
 		})
 
 		h.verifierPoll()
-		h.wantNoFeedStatus()
+		h.wantNoFeedProblem()
 		h.wantPromoted("1.2.6")
 		h.wantReleaseRefused("1.3.1", reasonMissingChart)
 		h.wantNoRelease("1.3.0")

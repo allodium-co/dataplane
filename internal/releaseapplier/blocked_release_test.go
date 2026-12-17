@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
-	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
@@ -52,7 +51,7 @@ func TestChangedFactsReachTheAppliedReleaseBehindABlockedOne(t *testing.T) {
 			before := h.wantApplied("1.0.0").Applied.ConfigHash
 			offer(h)
 			h.wantBlocked(reason)
-			h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+			h.writeFacts("two.example.com")
 			status := h.wantBlocked(reason)
 			if status.Target.Version != "1.1.0" || status.Applied.Version != "1.0.0" || status.Applied.ConfigHash == before || status.Operation != nil {
 				t.Errorf("target = %+v applied = %+v operation = %+v, want 1.1.0 blocked and 1.0.0 re-applied", status.Target, status.Applied, status.Operation)
@@ -74,7 +73,7 @@ func TestFactsBehindABlockedReleaseReportTheirOwnProblem(t *testing.T) {
 		h.wantApplied("1.0.0")
 		h.publish("1.1.0", 2, withManifest(irreversible))
 		h.feed.writeHold(release.Digest(digest))
-		h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+		h.writeFacts("two.example.com")
 		h.api.forgetWrites()
 		if status := h.wantBlocked(string(releasetrust.ReasonHeld)); status.Target.Version != "1.0.0" {
 			t.Errorf("target = %+v, want the applied release", status.Target)
@@ -87,7 +86,7 @@ func TestFactsBehindABlockedReleaseReportTheirOwnProblem(t *testing.T) {
 		h.publish("1.0.0", 1)
 		h.wantApplied("1.0.0")
 		digest := h.publish("1.1.0", 2, withManifest(irreversible))
-		h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+		h.writeFacts("two.example.com")
 		h.api.jobState = "Failed"
 		if status := h.wantFailed(ReasonJobFailed); status.Failure.Version != "1.0.0" {
 			t.Errorf("failure = %+v, want the applied release", status.Failure)
@@ -105,9 +104,9 @@ func TestFactsBehindABlockedReleaseReportTheirOwnProblem(t *testing.T) {
 		h.publish("1.0.0", 1)
 		h.wantApplied("1.0.0")
 		h.publish("1.1.0", 2, withManifest(irreversible))
-		h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+		h.writeFacts("two.example.com")
 		h.crashOn(http.MethodPatch, webPath)
-		h.writeFacts("three.example.com", installconfig.HandoffReadyValue)
+		h.writeFacts("three.example.com")
 		h.wantBlocked(ReasonApprovalMissing)
 		h.wantDomain("three.example.com")
 	})
@@ -121,7 +120,7 @@ func TestFactsWaitForAPartlyAppliedRelease(t *testing.T) {
 	digest := h.publish("1.1.0", 2)
 	h.crashOn(http.MethodPatch, webPath)
 	h.feed.writeHold(release.Digest(digest))
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	if status := h.wantBlocked(string(releasetrust.ReasonHeld)); status.Operation == nil || status.Operation.Version != "1.1.0" {
 		t.Errorf("operation = %+v, want the interrupted 1.1.0", status.Operation)
 	}
@@ -182,7 +181,7 @@ func TestConfiguredCosignKeysRequireACosignatureUnderEveryPolicy(t *testing.T) {
 
 			given, _ := h.api.object(approval)
 			h.api.drop(approval)
-			h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+			h.writeFacts("two.example.com")
 			h.api.forgetWrites()
 			h.wantBlocked(ReasonCosignatureMissing)
 			h.wantNoPlatformWrites()
@@ -212,7 +211,7 @@ func TestACosignatureGivenUnderAnotherRootHoldsOnlyForTheInstalledRelease(t *tes
 	givenUnder(string(release.DigestBytes(h.cfg.PinnedRoot)))
 	h.wantApplied("1.0.0")
 	givenUnder(appImage)
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	h.wantApplied("1.0.0")
 	h.wantDomain("two.example.com")
 }

@@ -804,9 +804,9 @@ jobs:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: bash scripts/check-updater-channel-validation.sh
 
-      # ConfigMap/install-config must carry handoff_ready=1, schema_version=1,
-      # and never contain any secret value or image reference. Same check as
-      # the tf section of gate.sh.
+      # ConfigMap/install-config must carry schema_version=1 and never contain
+      # any secret value or image reference. Same check as the tf section of
+      # gate.sh.
       - name: Check install-config ConfigMap plan
         env:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache

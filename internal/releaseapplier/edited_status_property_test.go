@@ -13,8 +13,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/allodium-co/dataplane/internal/installconfig"
 )
 
 const (
@@ -672,7 +670,7 @@ func (u *editedUpdate) returnAttempts() map[string]func() {
 		"a rollback under way":                    func() { u.edit(rollingBack) },
 		"a settings change": func() {
 			u.edit(claimOld(none))
-			u.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+			u.writeFacts("two.example.com")
 		},
 		"an empty record": func() { u.edit(statusEdit{emptied: true}) },
 		"an empty record after the migration Job expired": func() {

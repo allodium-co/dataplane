@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
-	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
@@ -350,7 +349,7 @@ func TestChangedFactsStartTheRollbackOver(t *testing.T) {
 	if interrupted.Operation.Trigger != TriggerRollback {
 		t.Fatalf("control: operation = %+v", interrupted.Operation)
 	}
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	status := h.wantRolledBack()
 	if *status.Rollback != *interrupted.Rollback {
 		t.Errorf("rollback = %+v, want %+v kept", status.Rollback, interrupted.Rollback)

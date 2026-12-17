@@ -128,11 +128,45 @@ func TestPollFailureLifecycleOnFeedObject(t *testing.T) {
 	h.assertStaleFeed(failedPoll("read install config: broken two", failedSince), firstGood)
 
 	h.ic.set(sampleInstallConfig(), nil)
-	h.mustPollAfter(5 * time.Minute)
-	if _, found, _ := h.store.Get(context.Background(), pollTestFeed); found {
-		t.Error("feed object must be cleared by a successful poll")
-	}
+	clearedAt := h.mustPollAfter(5 * time.Minute)
+	h.store.assertFeedCleared(t, clearedAt)
 	assertFeedStaleMetric(t, h.v, "0")
+
+	lastGood := h.mustPollAfter(5 * time.Minute)
+	h.store.assertFeedCleared(t, clearedAt)
+
+	h.restart()
+	h.ic.set(installconfig.Config{}, errors.New("broken again"))
+	failedAgainSince, err := h.pollAfter(5 * time.Minute)
+	if err == nil {
+		t.Fatal("poll must fail")
+	}
+	h.assertStaleFeed(failedPoll("read install config: broken again", failedAgainSince), lastGood)
+}
+
+func TestFailedClearKeepsThePollAndIsRetried(t *testing.T) {
+	t.Parallel()
+	for name, refuse := range map[string]func(*memReleaseStore){
+		"read refused":  func(s *memReleaseStore) { s.getErr = errors.New("store down") },
+		"write refused": func(s *memReleaseStore) { s.upsertErr, s.failOnName = errors.New("store down"), pollTestFeed },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newPollHarness(t)
+			h.ic.set(installconfig.Config{}, errors.New("broken"))
+			failedSince, err := h.pollAfter(0)
+			if err == nil {
+				t.Fatal("poll must fail")
+			}
+			h.ic.set(sampleInstallConfig(), nil)
+			refuse(h.store)
+			h.mustPollAfter(5 * time.Minute)
+			h.store.getErr, h.store.upsertErr = nil, nil
+			h.assertStaleFeed(failedPoll("read install config: broken", failedSince), "")
+
+			h.store.assertFeedCleared(t, h.mustPollAfter(5*time.Minute))
+		})
+	}
 }
 
 func TestRefusedPollCountsAsCompleted(t *testing.T) {
@@ -276,8 +310,8 @@ func TestPodOnlyPollClearsRecordedFailure(t *testing.T) {
 	if _, err := v.PollOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, _ := store.Get(context.Background(), pollTestFeed); found {
-		t.Error("recovered pod-only poll left the failure on the feed object")
+	if feed, _, _ := store.Get(context.Background(), pollTestFeed); feed.Status.Phase != PhaseReplaced || feed.Status.Reason != "" || len(feed.Status.Conditions) != 0 {
+		t.Errorf("recovered pod-only poll left the failure on the feed object: %+v", feed.Status)
 	}
 	assertFeedStaleMetric(t, v, "0")
 }
@@ -291,6 +325,7 @@ func TestStoredLastSuccess(t *testing.T) {
 	failedFeed := checked(pollTestFeed, "stable", newest)
 	failedFeed.Status.Conditions = []Condition{failedPoll("x", newest)}
 	failedFeed.Status.LastSuccessAt = older
+	clearedFeed := (&Verifier{cfg: Config{Channel: release.ChannelStable}}).buildClearedFeedRelease(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
 
 	for name, tc := range map[string]struct {
 		items []Release
@@ -302,6 +337,7 @@ func TestStoredLastSuccess(t *testing.T) {
 		"current object ignored":    {[]Release{checked("release-1.0.0", "stable", older), checked(CurrentReleaseObjectName, "stable", newest)}, older},
 		"feed without condition":    {[]Release{checked(pollTestFeed, "stable", newest), checked("release-1.0.0", "stable", older)}, older},
 		"unparsable time ignored":   {[]Release{checked("release-1.0.0", "stable", "soon")}, ""},
+		"cleared feed ignored":      {[]Release{clearedFeed, checked("release-1.0.0", "stable", newer)}, newer},
 		"recorded feed status wins": {[]Release{checked("release-1.0.0", "stable", newer), failedFeed}, older},
 	} {
 		if got := storedLastSuccess(tc.items, string(release.ChannelStable)); got != tc.want {

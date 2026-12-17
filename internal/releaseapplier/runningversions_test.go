@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/allodium-co/contract/release"
-	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
@@ -74,7 +73,7 @@ func TestOnlyTheRunningReleaseIsReappliedWithoutAnApproval(t *testing.T) {
 				t.Parallel()
 				h := installedUnder(t, policy)
 				tc.change(h)
-				h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+				h.writeFacts("two.example.com")
 				if tc.names == "" {
 					h.wantApplied("1.0.0")
 					h.wantDomain("two.example.com")
@@ -137,7 +136,7 @@ func TestWhatCannotBeReadDecidesNothing(t *testing.T) {
 			t.Parallel()
 			h := installedUnder(t, releaseverifier.UpdatePolicyApprove)
 			h.api.fail(http.MethodGet, path, http.StatusInternalServerError)
-			h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+			h.writeFacts("two.example.com")
 			if err := h.tickError(); !strings.Contains(err.Error(), "500") {
 				t.Errorf("Tick = %v, want the API's error", err)
 			}
@@ -168,7 +167,7 @@ func TestManualReappliesWhatRunsWhileAnotherReleaseIsNamed(t *testing.T) {
 	t.Parallel()
 	h := installedUnder(t, releaseverifier.UpdatePolicyManual)
 	h.reconfigure(releaseverifier.UpdatePolicyManual, "1.1.0")
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	h.wantApplied("1.0.0")
 	h.wantDomain("two.example.com")
 }

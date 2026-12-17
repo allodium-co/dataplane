@@ -224,7 +224,6 @@ resource "kubernetes_config_map" "install_config" {
   data = merge(
     {
       schema_version = tostring(local.install_config_schema_version)
-      handoff_ready  = "1"
       "install.json" = jsonencode(local.install_config)
       # The sum of the schema revisions of the CRDs the cluster has now, read
       # from the cluster so it never states more than was applied. A release

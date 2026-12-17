@@ -637,43 +637,6 @@ func TestPreserveFirstVerifiedAt(t *testing.T) {
 	}
 }
 
-func TestK8sReleaseStore_Delete(t *testing.T) {
-	t.Parallel()
-
-	t.Run("empty name errors", func(t *testing.T) {
-		t.Parallel()
-		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		defer srv.Close()
-
-		store := NewK8sReleaseStore(newTestK8sClient(srv), "allodium-updater")
-		if err := store.Delete(context.Background(), ""); err == nil {
-			t.Fatal("expected error for empty name, got nil")
-		}
-	})
-
-	t.Run("deletes and ignores 404", func(t *testing.T) {
-		t.Parallel()
-		statuses := []int{http.StatusOK, http.StatusNotFound}
-		idx := 0
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodDelete {
-				t.Errorf("method = %s, want DELETE", r.Method)
-			}
-			w.WriteHeader(statuses[idx])
-			idx++
-		}))
-		defer srv.Close()
-
-		store := NewK8sReleaseStore(newTestK8sClient(srv), "allodium-updater")
-		if err := store.Delete(context.Background(), "release-1.0.0"); err != nil {
-			t.Fatalf("Delete 200: %v", err)
-		}
-		if err := store.Delete(context.Background(), "release-1.0.0"); err != nil {
-			t.Fatalf("Delete 404: %v", err)
-		}
-	})
-}
-
 func TestK8sEventRecorder_Record(t *testing.T) {
 	t.Parallel()
 

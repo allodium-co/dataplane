@@ -24,7 +24,6 @@ type ReleaseStore interface {
 	Get(ctx context.Context, name string) (Release, bool, error)
 	List(ctx context.Context) ([]Release, error)
 	Upsert(ctx context.Context, rel Release) (Release, error)
-	Delete(ctx context.Context, name string) error
 }
 
 type K8sReleaseStore struct {
@@ -227,13 +226,6 @@ func (s *K8sReleaseStore) replaceStatus(ctx context.Context, rel Release) error 
 		return fmt.Errorf("replace release status %s: HTTP %d", rel.Metadata.Name, status)
 	}
 	return nil
-}
-
-func (s *K8sReleaseStore) Delete(ctx context.Context, name string) error {
-	if name == "" {
-		return errors.New("release name is required")
-	}
-	return s.client.Delete(ctx, s.itemPath(name))
 }
 
 type EventRecorder interface {

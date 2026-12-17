@@ -15,14 +15,14 @@ import (
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 )
 
-func factsData(ready, install string) map[string]string {
-	return map[string]string{SchemaVersionKey: "1", HandoffReadyKey: ready, InstallJSONKey: install}
+func factsData(install string) map[string]string {
+	return map[string]string{SchemaVersionKey: "1", InstallJSONKey: install}
 }
 
 func TestFactsHashFollowsTheMeaningOfTheFacts(t *testing.T) {
 	t.Parallel()
 	const base = `{"schemaVersion":1,"enabled":true,"domain":"a.example.com"}`
-	want, err := ParseFacts(factsData("1", base))
+	want, err := ParseFacts(factsData(base))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,16 +30,14 @@ func TestFactsHashFollowsTheMeaningOfTheFacts(t *testing.T) {
 		t.Fatalf("hash = %q", want.Hash)
 	}
 	cases := []struct {
-		name  string
-		data  map[string]string
-		same  bool
-		ready bool
+		name string
+		data map[string]string
+		same bool
 	}{
-		{"key order and whitespace", factsData("1", "{ \"domain\": \"a.example.com\",\n \"enabled\": true, \"schemaVersion\": 1 }"), true, true},
-		{"handoff marker", factsData("0", base), true, false},
-		{"no handoff marker", map[string]string{SchemaVersionKey: "1", InstallJSONKey: base}, true, false},
-		{"changed value", factsData("1", `{"schemaVersion":1,"enabled":true,"domain":"b.example.com"}`), false, true},
-		{"changed flag", factsData("1", `{"schemaVersion":1,"enabled":false,"domain":"a.example.com"}`), false, true},
+		{"key order and whitespace", factsData("{ \"domain\": \"a.example.com\",\n \"enabled\": true, \"schemaVersion\": 1 }"), true},
+		{"unknown ConfigMap key", map[string]string{SchemaVersionKey: "1", InstallJSONKey: base, "key_no_version_reads": "1"}, true},
+		{"changed value", factsData(`{"schemaVersion":1,"enabled":true,"domain":"b.example.com"}`), false},
+		{"changed flag", factsData(`{"schemaVersion":1,"enabled":false,"domain":"a.example.com"}`), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -48,12 +46,12 @@ func TestFactsHashFollowsTheMeaningOfTheFacts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if (got.Hash == want.Hash) != tc.same || got.HandoffReady != tc.ready {
-				t.Errorf("facts = %s ready %t, want same hash %t and ready %t", got.Hash, got.HandoffReady, tc.same, tc.ready)
+			if (got.Hash == want.Hash) != tc.same {
+				t.Errorf("hash = %s, want the same as %s: %t", got.Hash, want.Hash, tc.same)
 			}
 		})
 	}
-	if _, err := ParseFacts(factsData("1", "{")); !errors.Is(err, ErrInvalidInstallConfig) {
+	if _, err := ParseFacts(factsData("{")); !errors.Is(err, ErrInvalidInstallConfig) {
 		t.Errorf("broken facts: %v", err)
 	}
 	if _, err := hashFacts(1, "{"); !errors.Is(err, ErrInvalidInstallConfig) {
@@ -66,12 +64,12 @@ func TestReadFacts(t *testing.T) {
 	code := http.StatusOK
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(code)
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": factsData("1", `{"schemaVersion":1,"enabled":true}`)})
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": factsData(`{"schemaVersion":1,"enabled":true}`)})
 	}))
 	t.Cleanup(srv.Close)
 	reader := NewK8sReader(k8sclient.NewWithBaseURL(srv.URL, "", srv.Client()), "ns", "")
 	facts, err := reader.ReadFacts(t.Context())
-	if err != nil || !facts.HandoffReady || facts.Config.SchemaVersion != 1 {
+	if err != nil || facts.Config.SchemaVersion != 1 {
 		t.Fatalf("ReadFacts = %+v, %v", facts, err)
 	}
 	code = http.StatusNotFound
@@ -83,7 +81,7 @@ func TestReadFacts(t *testing.T) {
 func TestFactsOutsideTheRenderedConfig(t *testing.T) {
 	t.Parallel()
 	const install = `{"schemaVersion":1,"enabled":true}`
-	without, err := ParseFacts(factsData("1", install))
+	without, err := ParseFacts(factsData(install))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +98,7 @@ func TestFactsOutsideTheRenderedConfig(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			data := factsData("1", install)
+			data := factsData(install)
 			maps.Copy(data, tc.data)
 			got, err := ParseFacts(data)
 			if err != nil {

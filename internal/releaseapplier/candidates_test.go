@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
-	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
@@ -224,7 +223,7 @@ func TestTheNewestRefusalIsReportedAndFactsStillReachTheAppliedRelease(t *testin
 	h := newHarnessAt104(t)
 	h.feed.writeHold(release.Digest(h.publish("1.0.5", 5)))
 	h.publish("1.1.0", 6, withManifest(irreversible))
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	if status := h.wantBlocked(ReasonApprovalMissing); status.Target.Version != "1.1.0" {
 		t.Errorf("target = %+v, want 1.1.0", status.Target)
 	}
@@ -303,7 +302,7 @@ func TestAForgedSequenceDoesNotPassTheHalfInstalledGuard(t *testing.T) {
 	h.crashOn(http.MethodPatch, webPath)
 	h.api.drop(releasePath("1.1.0"))
 	h.promote("1.2.0", 99, digest)
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	h.wantBlocked(ReasonOperationIncomplete)
 	h.wantNoPlatformWrites()
 }

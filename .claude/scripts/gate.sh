@@ -561,8 +561,8 @@ run_tf() {
   step "check-updater-channel-validation"
   scripts/check-updater-channel-validation.sh || fail "check-updater-channel-validation"
 
-  # ConfigMap/install-config must carry handoff_ready=1, schema_version=1, and
-  # never contain any secret value or image reference. Same as ci.yml.
+  # ConfigMap/install-config must carry schema_version=1 and never contain any
+  # secret value or image reference. Same as ci.yml.
   step "check-install-config"
   scripts/check-install-config.sh || fail "check-install-config"
 

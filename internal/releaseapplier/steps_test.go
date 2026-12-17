@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
-	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
@@ -307,7 +306,7 @@ func TestReplicasYieldToAnAutoscaler(t *testing.T) {
 			h.publish("1.0.0", 1)
 			h.wantApplied("1.0.0")
 			h.api.edit(webPath, func(o map[string]any) { child(o, "metadata")["managedFields"] = tc.fields })
-			h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+			h.writeFacts("two.example.com")
 			h.wantApplied("1.0.0")
 			spec := child(h.api.lastBody(http.MethodPatch, webPath), "spec")
 			if _, sent := spec["replicas"]; sent == tc.yielded {
@@ -330,7 +329,7 @@ func TestClaimIsOnlyEverCreated(t *testing.T) {
 	h.wantApplied("1.0.0")
 	h.api.onRequest(nil)
 	h.api.forgetWrites()
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	h.wantApplied("1.0.0")
 	h.wantWritten("POST "+claims, false)
 	h.wantWritten("PATCH "+claimPath, false)
