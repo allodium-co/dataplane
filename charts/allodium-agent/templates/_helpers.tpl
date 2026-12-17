@@ -61,7 +61,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- /*
 Name of the Secret holding Trino's internal shared secret: the operator's
 compute.trinoInternalSecret.existingSecret, or the one the
-trino-internal-secret.yaml hook Job creates in-cluster. The hook Job and the
+trino-internal-secret.yaml Job creates in-cluster. That Job and the
 agent's TRINO_INTERNAL_SECRET_NAME both use it, so they cannot drift apart.
 */ -}}
 {{- define "agent.trinoInternalSecretName" -}}
@@ -69,7 +69,7 @@ agent's TRINO_INTERNAL_SECRET_NAME both use it, so they cannot drift apart.
 {{- end }}
 
 {{- /*
-Legacy Helm-managed Secret name from earlier releases. The hook Job adopts its
+Legacy Helm-managed Secret name from earlier releases. That Job adopts its
 value verbatim into agent.trinoInternalSecretName before Helm removes the
 legacy Secret on upgrade.
 */ -}}

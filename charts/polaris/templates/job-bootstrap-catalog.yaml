@@ -89,20 +89,13 @@ metadata:
   labels:
     {{- include "polaris.labels" . | nindent 4 }}
 spec:
-  # With restartPolicy Never each failed attempt is a failed pod, which is
-  # what Helm's wait_for_jobs counts: it fails the release only once
-  # status.failed > backoffLimit. Under OnFailure a failed attempt is a
-  # container restart, status.failed never moves, and the apply waits out
-  # its whole timeout instead of reporting the failure. Each attempt also
-  # keeps its own pod and log.
+  # With restartPolicy Never each failed attempt is a failed pod with its own
+  # log, and the Job is marked Failed once they are more than backoffLimit,
+  # which fails the install at once. Under OnFailure a failed attempt is only a
+  # container restart.
   backoffLimit: 3
-  # Must outlast the install's wait (the Terraform module's timeout = 600):
-  # Helm aborts the wait when a Job it is watching has been deleted. A day
-  # leaves time to read the log. After a successful revision, Helm deletes
-  # the Job on the next upgrade anyway: that upgrade's Job has a name of its
-  # own, so the new release no longer contains this one. A failed revision's
-  # Job is not in the last deployed release Helm compares against, so this TTL
-  # removes it.
+  # Must outlast the install, which reads the Job's outcome. A day leaves time
+  # to read the log.
   ttlSecondsAfterFinished: 86400
   template:
     metadata:

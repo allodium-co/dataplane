@@ -5,8 +5,8 @@
 # Usage:
 #   scripts/dev-release.sh publish   sign and serve a release of these images and charts
 #   scripts/dev-release.sh serve     serve a release the tenant's feed already offers
-#   scripts/dev-release.sh await     wait until the tenant's updater has installed it,
-#                                    and approve it if the updater asks for that
+#   scripts/dev-release.sh approve   approve it, where the tenant has an updater already
+#   scripts/dev-release.sh await     wait until the tenant's updater has installed it
 #   scripts/dev-release.sh record    write down in the cluster what it was built from
 #   scripts/dev-release.sh remove    stop serving the tenant's releases
 # make up-tenant runs all but remove, make dev-release runs publish, and
@@ -40,8 +40,8 @@
 # under dev-feed is served over plain HTTP: only public metadata, manifests and
 # charts may ever be written there.
 #
-# publish and serve write .local-charts/dev-release.env, which await, record and
-# scripts/up-tenant.sh source.
+# publish and serve write .local-charts/dev-release.env, which approve, await,
+# record and scripts/up-tenant.sh source.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -63,7 +63,7 @@ log() { echo "dev-release: $*" >&2; }
 die() { log "$*"; exit 1; }
 
 usage() {
-  echo "usage: $0 publish|serve|await|record|remove" >&2
+  echo "usage: $0 publish|serve|approve|await|record|remove" >&2
   exit 2
 }
 
@@ -470,47 +470,12 @@ condition_of() {
     else "\(.status.phase) reason=\(.status.reason // "none") target=\(.status.target.version // "none")" end' <<<"${1:-null}"
 }
 
-# $1: the Release, or nothing.
+# Said while there is still time to act on it.
 gate_of() {
+  local release
+  release="$(get_release "release-$VERSION" 2>/dev/null)" || return 0
   jq -r 'if (.status.gate.waitingFor // []) == [] then empty
-    else ", \(.metadata.name) waits for \(.status.gate.waitingFor | join(", "))" end' <<<"${1:-null}"
-}
-
-# $1: the Release. It is the awaited one, verified, and held up for approval.
-waits_for_approval() {
-  jq -e --arg version "$VERSION" --argjson sequence "$SEQUENCE" '
-    .status.verified == true and .status.version == $version and .status.sequence == $sequence
-    and ((.status.gate.waitingFor // []) | index("approval") != null)' <<<"${1:-null}" >/dev/null
-}
-
-# The name is not one that allodium-release approve or the documentation gives,
-# so it never takes the place of an approval a person made or wants to make.
-approval_of() {
-  jq '{apiVersion: "lakehouse.allodium.dev/v1alpha1", kind: "ReleaseApproval",
-    metadata: {name: "up-tenant-\(.status.version)"},
-    spec: {version: .status.version, digest: .status.digest,
-      pinnedRootFingerprint: .status.pinnedRootFingerprint, reason: "make up-tenant"}}' <<<"$1"
-}
-
-# A release with a migration that cannot be undone waits for an approval under
-# every policy. Whoever runs await chose exactly this release, so that choice is
-# the approval, but only of the manifest this stack signed: anything else under
-# its version is not what they chose.
-#
-# $1: the Release. An approval that cannot be created is tried again on the next
-# round, and its error is said once.
-approve_release() {
-  local digest error
-  digest="$(jq -r '.status.digest // "none"' <<<"$1")"
-  [ "$digest" = "${DIGEST:-}" ] \
-    || die "not approving $VERSION: the updater verified digest $digest, but the release this stack signed has ${DIGEST:-none on record}"
-  if error="$(approval_of "$1" | tenant_kubectl apply -f - 2>&1 >/dev/null)"; then
-    APPROVED=1
-    log "approved $VERSION ($DIGEST) with ReleaseApproval up-tenant-$VERSION, because it needs an approval and make up-tenant was run for it"
-  elif [ "$error" != "$APPROVAL_ERROR" ]; then
-    APPROVAL_ERROR="$error"
-    log "cannot approve $VERSION yet: $error"
-  fi
+    else ", \(.metadata.name) waits for \(.status.gate.waitingFor | join(", "))" end' <<<"${release:-null}"
 }
 
 describe_platform_state() {
@@ -552,6 +517,40 @@ load_release_env() {
     || die "$RELEASE_ENV is the release of $KUBE_CONTEXT/$TENANT, not of $wanted: publish it again"
 }
 
+# The module and the updater take this of the root as Terraform passes it, which
+# is without the file's last newline.
+root_fingerprint() {
+  local root
+  root="$(cat "$PINNED_ROOT")" || return 1
+  echo "sha256:$(printf '%s' "$root" | shasum -a 256 | cut -d' ' -f1)"
+}
+
+# A release with a migration that cannot be undone waits for an approval under
+# every policy. Whoever deploys this release chose it, so that choice is the
+# approval, of exactly the manifest this stack signed. It has to be there before
+# Terraform runs, because the apply waits for the release to be installed.
+#
+# A tenant without an updater needs none: its first install is not held up. The
+# name is not one that allodium-release approve or the documentation gives, so
+# it never takes the place of an approval a person made.
+cmd_approve() {
+  local namespace crd fingerprint
+  need jq kubectl
+  load_release_env
+  namespace="$(kubectl --context "$KUBE_CONTEXT" get namespace "tenant-$TENANT-updater" --ignore-not-found -o name)"
+  crd="$(kubectl --context "$KUBE_CONTEXT" get crd releaseapprovals.lakehouse.allodium.dev --ignore-not-found -o name)"
+  if [ -z "$namespace" ] || [ -z "$crd" ]; then
+    log "tenant $TENANT has no updater yet, so $VERSION needs no approval"
+    return 0
+  fi
+  fingerprint="$(root_fingerprint)"
+  jq -n --arg version "$VERSION" --arg digest "$DIGEST" --arg fingerprint "$fingerprint" '
+    {apiVersion: "lakehouse.allodium.dev/v1alpha1", kind: "ReleaseApproval",
+     metadata: {name: "up-tenant-\($version)"},
+     spec: {version: $version, digest: $digest, pinnedRootFingerprint: $fingerprint, reason: "make up-tenant"}}' \
+    | tenant_kubectl apply -f - >&2
+}
+
 # A status may predate the settings the last terraform apply changed, and the
 # release that is applied may be about to be rolled out again with them. So only
 # a reconcile that began after this did counts. The change in lastCheckedAt
@@ -559,8 +558,7 @@ load_release_env() {
 # drifts.
 cmd_await() {
   local timeout="${DEV_RELEASE_TIMEOUT:-1500}" settle="${DEV_RELEASE_SETTLE:-120}"
-  local state latest release before now seen="" since=0 outcome=""
-  APPROVED="" APPROVAL_ERROR=""
+  local state latest before now seen="" since=0 outcome=""
   [[ $timeout =~ ^[0-9]+$ ]] || die "DEV_RELEASE_TIMEOUT must be a number of seconds, got '$timeout'"
   [[ $settle =~ ^[0-9]+$ ]] || die "DEV_RELEASE_SETTLE must be a number of seconds, got '$settle'"
   need jq kubectl
@@ -575,14 +573,12 @@ cmd_await() {
       jq -r '"Dev release \(.status.applied.version) is installed: sequence=\(.status.applied.sequence) phase=\(.status.phase) previous=\(.status.previousApplied.version // "none")"' <<<"$state"
       return 0
     fi
-    release="$(get_release "release-$VERSION" 2>/dev/null)" || release=""
-    now="$(condition_of "$state")$(gate_of "$release")"
+    now="$(condition_of "$state")$(gate_of)"
     if [ "$now" != "$seen" ]; then
       log "$now"
       seen="$now"
       since="$SECONDS"
     fi
-    if [ -z "$APPROVED" ] && waits_for_approval "$release"; then approve_release "$release"; fi
     if is_stuck "$state" && [ $((SECONDS - since)) -ge "$settle" ]; then
       outcome="did not install $VERSION, and has stood still for ${settle}s"
       break
@@ -611,7 +607,7 @@ cmd_remove() {
 
 [ $# -eq 1 ] || usage
 command="$1"
-case "$command" in publish|serve|await|record|remove) ;; *) usage ;; esac
+case "$command" in publish|serve|approve|await|record|remove) ;; *) usage ;; esac
 
 : "${TENANT:?TENANT not set}"
 KUBE_CONTEXT="${KUBE_CONTEXT:-kind-allodium}"

@@ -66,21 +66,12 @@
 # when the storage chart runs the reader, and the gateway's Postgres check when
 # the gateway or the reader runs.
 #
-# Some policies render only with some values, so what is expected follows the
-# installed release: the script reads the Helm release that owns the compute
-# namespace's NetworkPolicies (their meta.helm.sh/release-name annotation) and
-# looks for the policy in `helm get manifest`, which still lists it after the
-# live object is deleted. The two apiserver-egress policies render only with
-# networkPolicy.apiServer.cidrs set, which the customer Terraform module always
-# sets; a missing one fails the run wherever the release renders it.
-# allow-gateway-postgres-egress renders only with the rules API, which the
-# module always turns on; where the release renders it the gateway must reach
-# Postgres, and where it does not, the gateway must be blocked from it. A
-# deleted live policy then fails the ALLOWED check instead of passing the
-# BLOCKED one. Where the release cannot be read, the gateway check follows
-# whether the gateway runs the rules API (AUTHZ_RULES_DB_HOST on its authz
-# container, which the chart sets under the same condition as the policy),
-# with a warning; never the live policy, which is what is under test.
+# The two apiserver-egress policies are Terraform's, and it always makes them, so
+# a missing one fails the run. allow-gateway-postgres-egress is there only with
+# the rules API: where the gateway runs it (AUTHZ_RULES_DB_HOST on its authz
+# container, which the chart sets under the same condition as the policy) the
+# gateway must reach Postgres, and where it does not, the gateway must be blocked
+# from it. The live policy never decides that, because it is what is under test.
 #
 # On kindnet, kind's default CNI, the BLOCKED checks prove nothing: kindnet
 # fails open. A pod missing from its nft set, or one its watch has not caught
@@ -100,11 +91,8 @@
 # tenant-<name>-issuer.
 # The object store's host and port come from S3_ENDPOINT:
 #   set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
-# REQUIRE_APISERVER_POLICIES decides whether a missing apiserver-egress policy
-# fails: 1 = both are required, 0 = neither is (a missing one is skipped),
-# unset = required where the release's manifest renders it. Reading the
-# manifest needs helm on PATH with access to the compute namespace's release;
-# when it cannot be read, a missing policy fails until this is set.
+# REQUIRE_APISERVER_POLICIES=0 skips a missing apiserver-egress policy, for an
+# install that Terraform did not make.
 
 set -euo pipefail
 
@@ -300,74 +288,15 @@ check_dns_forwarded() {
   fi
 }
 
-# read_release_manifest — read, once, the manifests of the Helm releases that
-# own the compute namespace's NetworkPolicies into RELEASE_MANIFEST, naming
-# them in RELEASES. On failure leaves the reason in MANIFEST_ERR and returns 1.
-MANIFEST_STATE=unread RELEASE_MANIFEST="" RELEASES="" MANIFEST_ERR=""
-read_release_manifest() {
-  local rel out
-  case "$MANIFEST_STATE" in
-    ok) return 0 ;;
-    err) return 1 ;;
-  esac
-  MANIFEST_STATE=err
-  if ! command -v helm >/dev/null 2>&1; then
-    MANIFEST_ERR="helm is not on PATH"
-    return 1
-  fi
-  RELEASES=$(kubectl get networkpolicy -n "$COMPUTE_NS" \
-    -o jsonpath='{range .items[*]}{.metadata.annotations.meta\.helm\.sh/release-name}{"\n"}{end}' 2>/dev/null \
-    | sed '/^$/d' | sort -u | tr '\n' ' ' || true)
-  RELEASES="${RELEASES% }"
-  if [ -z "$RELEASES" ]; then
-    MANIFEST_ERR="no NetworkPolicy in $COMPUTE_NS carries a meta.helm.sh/release-name annotation"
-    return 1
-  fi
-  for rel in $RELEASES; do
-    if ! out=$(helm get manifest "$rel" -n "$COMPUTE_NS" 2>&1); then
-      MANIFEST_ERR="helm get manifest $rel -n $COMPUTE_NS failed: $out"
-      return 1
-    fi
-    RELEASE_MANIFEST+="$out"$'\n'
-  done
-  MANIFEST_STATE=ok
-}
-
-# release_renders <policy> — whether the installed release renders the named
-# NetworkPolicy: 0 if it does, 1 if it does not, 2 if the release cannot be
-# read (the reason is in MANIFEST_ERR).
-release_renders() {
-  read_release_manifest || return 2
-  grep -qE "^[[:space:]]*name:[[:space:]]*['\"]?${1}['\"]?[[:space:]]*$" <<<"$RELEASE_MANIFEST" || return 1
-}
-
 # apiserver_policy_missing <policy> — report an apiserver-egress policy absent
-# from the compute namespace: a failure whenever Terraform's perimeter policies
-# are active or the chart rendered it, so a deleted policy cannot pass, and a
-# skip only on legacy installs that render none.
+# from the compute namespace, so a deleted policy cannot pass.
 apiserver_policy_missing() {
   local np="$1"
-  case "${REQUIRE_APISERVER_POLICIES:-}" in
-    1)
-      fail "no ${np}-perimeter or $np NetworkPolicy in $COMPUTE_NS, and REQUIRE_APISERVER_POLICIES=1 requires it"
-      return ;;
-    0)
-      echo "  (skip — no $np policy in $COMPUTE_NS; REQUIRE_APISERVER_POLICIES=0)"
-      return ;;
-  esac
-  if kubectl get networkpolicy default-deny-egress-perimeter -n "$COMPUTE_NS" >/dev/null 2>&1; then
-    fail "no ${np}-perimeter NetworkPolicy in $COMPUTE_NS, but default-deny-egress-perimeter is active (Terraform perimeter always provisions it) — the live policy is missing"
+  if [ "${REQUIRE_APISERVER_POLICIES:-1}" = 0 ]; then
+    echo "  (skip — no $np policy in $COMPUTE_NS; REQUIRE_APISERVER_POLICIES=0)"
     return
   fi
-  local rc=0
-  release_renders "$np" || rc=$?
-  if [ "$rc" = 2 ]; then
-    fail "no $np NetworkPolicy in $COMPUTE_NS, and cannot tell whether the chart rendered it ($MANIFEST_ERR) — set REQUIRE_APISERVER_POLICIES=1 or 0"
-  elif [ "$rc" = 0 ]; then
-    fail "no $np NetworkPolicy in $COMPUTE_NS, but release $RELEASES renders it (networkPolicy.apiServer.cidrs is set; the customer module always sets it) — the live policy was deleted"
-  else
-    echo "  (skip — no $np policy in $COMPUTE_NS, and release $RELEASES does not render it: networkPolicy.apiServer.cidrs is empty or networkPolicy.enabled is false)"
-  fi
+  fail "no ${np}-perimeter or $np NetworkPolicy in $COMPUTE_NS, and Terraform always makes one — the live policy is missing"
 }
 
 # ── Preflight ────────────────────────────────────────────────────────────────
@@ -489,28 +418,20 @@ if kubectl get service query-log-reader -n "$STORAGE_NS" >/dev/null 2>&1; then
   fi
 fi
 
-# Whether the gateway must reach Postgres in the storage namespace, as the
-# release renders allow-gateway-postgres-egress: 1 reachable, 0 blocked, empty
-# when no gateway probe runs. The gateway probe runs with the gateway or the
-# reader.
+# Whether the gateway must reach Postgres in the storage namespace: 1 reachable,
+# 0 blocked, empty when no gateway probe runs. The gateway probe runs with the
+# gateway or the reader.
 GATEWAY_PG=""
 if [ "$GATEWAY" = 1 ] || [ "$READER" = 1 ]; then
-  rc=0
-  release_renders allow-gateway-postgres-egress || rc=$?
-  case "$rc" in
-    0) GATEWAY_PG=1
-       pass "release $RELEASES renders allow-gateway-postgres-egress (the rules API): the gateway must reach Postgres" ;;
-    1) GATEWAY_PG=0
-       pass "release $RELEASES renders no allow-gateway-postgres-egress: the gateway must not reach Postgres" ;;
-    *) rules_db=$(kubectl get deployment -n "$COMPUTE_NS" -l app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway \
-         -o jsonpath='{.items[*].spec.template.spec.containers[?(@.name=="authz")].env[?(@.name=="AUTHZ_RULES_DB_HOST")].value}' 2>/dev/null || true)
-       if [ -n "$rules_db" ]; then
-         GATEWAY_PG=1
-       else
-         GATEWAY_PG=0
-       fi
-       warn "cannot read the release ($MANIFEST_ERR): the gateway's Postgres check follows whether the gateway runs the rules API (AUTHZ_RULES_DB_HOST ${rules_db:-unset}) instead" ;;
-  esac
+  rules_db=$(kubectl get deployment -n "$COMPUTE_NS" -l app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway \
+    -o jsonpath='{.items[*].spec.template.spec.containers[?(@.name=="authz")].env[?(@.name=="AUTHZ_RULES_DB_HOST")].value}')
+  if [ -n "$rules_db" ]; then
+    GATEWAY_PG=1
+    pass "the gateway runs the rules API: it must reach Postgres"
+  else
+    GATEWAY_PG=0
+    pass "the gateway does not run the rules API: it must not reach Postgres"
+  fi
 fi
 
 # Postgres admits the postgres-admin Jobs while the storage chart runs them

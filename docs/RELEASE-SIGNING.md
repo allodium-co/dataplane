@@ -925,8 +925,10 @@ it records what the release was built from in the ConfigMap `dev-release` in the
 tenant's updater namespace. A tenant that Helm installed is handed to the
 updater first, at the release that runs, which restarts nothing.
 
-`make dev-release TENANT=<name>` only publishes. A tenant that `make up-tenant`
-installed upgrades to it by itself, within a minute.
+`make up-tenant` also approves its release, so one with a migration that cannot
+be undone doesn't wait. `make dev-release TENANT=<name>` only publishes. A tenant
+that `make up-tenant` installed upgrades to that release by itself, within a
+minute, unless it needs an approval.
 
 `scripts/up-tenant.sh` and `scripts/dev-release.sh` do the work.
 

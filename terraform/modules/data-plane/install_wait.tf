@@ -271,6 +271,8 @@ data "kubernetes_resources" "platform_state" {
         "(${try(coalesce(self.objects[0].status.reason), "no reason given")}):",
         "${trimsuffix(try(coalesce(self.objects[0].status.message), "the release applier recorded no message, see its log in namespace ${var.updater_namespace}"), ".")}.",
         "Fix what it names and apply again: an apply waits for the updater until a release is installed.",
+        "After Failed, the updater tries the same release again only when its settings change or you ask for it:",
+        "kubectl -n ${var.updater_namespace} annotate platformstate platform lakehouse.allodium.dev/retry=\"$(date +%s)\" --overwrite",
       ])
     }
   }

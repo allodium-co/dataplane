@@ -437,7 +437,7 @@ resource "terraform_data" "install_checks" {
     }
     precondition {
       condition     = var.spark_s3_access_key == "" || var.spark_s3_access_key != var.s3_access_key
-      error_message = "spark_s3_access_key is the same key as s3_access_key. Spark needs a key of its own, so that retiring it at the object store leaves Polaris working: create a separate key with read and write access to s3_bucket for spark_s3_access_key. When upgrading from a release where Spark shared s3_access_key, rotate s3_access_key first and set the old key here, as the module README's \"Spark or row and column rules\" section describes."
+      error_message = "spark_s3_access_key is the same key as s3_access_key. Spark needs a key of its own, so that retiring it at the object store leaves Polaris working: create a separate key with read and write access to s3_bucket for spark_s3_access_key."
     }
     # Tool pods may reach only the ingress controller's namespace, so a
     # kernel dialling a Service in any other namespace never reaches the

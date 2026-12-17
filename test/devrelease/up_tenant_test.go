@@ -157,7 +157,7 @@ func (a applySettings) String() string {
 
 func normalPath(reset string) []string {
 	return []string{
-		"dev-release publish",
+		"dev-release publish", "dev-release approve",
 		applySettings{policy: "auto", version: published, admins: callerAdmins, reset: reset}.String(),
 		"dev-release await", "dev-release record",
 	}

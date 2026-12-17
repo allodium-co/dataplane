@@ -272,6 +272,7 @@ apply_terraform() (
 
 install_release() {
   bash "$REPO_ROOT/scripts/dev-release.sh" publish
+  bash "$REPO_ROOT/scripts/dev-release.sh" approve
   apply_terraform auto
   bash "$REPO_ROOT/scripts/dev-release.sh" await
   bash "$REPO_ROOT/scripts/dev-release.sh" record
