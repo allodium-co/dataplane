@@ -16,7 +16,7 @@ tests:
           pattern: 'exit 1\s*$'
 
   # Runs as a versioned release Job so upgrades create a new Job instead of
-  # mutating an immutable pod template, and fails fast under Helm wait_for_jobs.
+  # mutating an immutable pod template, and fails the install without a long wait.
   - it: runs as a versioned release Job with TTL and bounded retries
     asserts:
       - equal:

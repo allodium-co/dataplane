@@ -122,8 +122,8 @@ tests:
           path: spec.template.spec.imagePullSecrets
 
   - it: follows the setup Job's image, pull policy and pull secrets
-    # One override (the module's query_log_image) moves the Jobs and the
-    # reader together.
+    # One value, the image a release names, moves the Jobs and the reader
+    # together.
     set:
       <<: *base
       setup.image: registry.acme.internal/allodium/query-log@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef

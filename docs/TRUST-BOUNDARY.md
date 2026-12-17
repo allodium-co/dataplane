@@ -7,7 +7,8 @@ a marketing slogan. If any statement here is not true of the code, that is a
 
 Allodium is a managed, Databricks-style lakehouse: the **vendor hosts the
 control plane** (UI, identity, orchestration), and **you run the data plane** in
-your own environment via `terraform apply`. The trust boundary is defined by
+your own environment: your `terraform apply` sets it up, and an updater in
+your cluster installs it from signed releases. The trust boundary is defined by
 **what data is allowed to cross into the vendor control plane
 (`allodium-controlplane`)** — not by who operates what, and not by availability.
 
@@ -790,7 +791,7 @@ newer one is verified as installed, or when the install is pinned to another
 trusted root, the release's digests leave both `spec.verified` and
 `spec.components`. A digest stays in both when another listed release has it,
 and in `spec.components` when the baseline has it. The baseline is captured
-again only when the version Terraform configures changes.
+once, at the first check that could read the digest of every running image.
 
 The release verifier doesn't take the applier's record of the installed release
 on trust. The record counts only when the platform's Deployments and
@@ -805,7 +806,8 @@ already on the list, but can't bring one back by itself.
 
 Two limits remain. Whoever may edit the platform's workloads can forge the
 labels and annotations the verifier reads. And when the record is emptied and
-the verifier restarts, the version Terraform configures counts as installed.
+the verifier restarts, the install counts as a new one: the version that
+`release_version` names in Terraform is promoted without waiting.
 
 The issuer pods the platform's charts create pass all of these. A mutating
 webhook of your own, such as a service mesh or a monitoring agent that injects
@@ -833,19 +835,64 @@ namespace enforces the `restricted` level, and the storage and compute
 namespaces enforce `baseline`, which among other things rules out privileged
 containers, host namespaces and `hostPath` volumes.
 
-The updater namespace has two ServiceAccounts, and neither can read a Secret,
-change RBAC, impersonate anyone or open a shell in a pod:
+The updater namespace has three ServiceAccounts, and none of them can read a
+Secret through the API, change RBAC, impersonate anyone or open a shell in a pod
+(the exact rights are in
+[updater-rbac.json](../terraform/modules/data-plane/files/updater-rbac.json)):
 
 - `release-verifier` checks signed releases. It writes `Release` objects, the
   list of verified images and Events in its own namespace. In the platform
   namespaces it only reads.
-- `release-applier` may create, change and delete the platform's workloads,
-  Services, ConfigMaps and NetworkPolicies, within the limits of the policies
-  above. As with the agent, RBAC can't stop a workload it creates from mounting
-  a Secret by name; those policies protect the signing key and the platform's
-  ServiceAccounts. It may create storage claims, but not delete them. It can't
-  change what decides a release: the releases, the approvals, the list of images and
-  the install settings. Nothing runs as this account yet.
+- `release-applier` installs and upgrades the platform. It may create, change
+  and delete the platform's workloads, Services, ConfigMaps,
+  PodDisruptionBudgets and NetworkPolicies, and may create storage claims, but
+  not change or delete them. It can't change what decides a release: the
+  releases, the approvals, the list of images and the install settings.
+- `await-install` may read one object, the applier's record. The Job that makes
+  the first `terraform apply` wait for an installed release runs as it.
+
+Admission policies that refuse, not only warn, limit what the applier writes:
+
+- it changes and deletes only objects that belong to the platform, so not the
+  network rules Terraform set up;
+- it runs only images, by digest, that a promoted release lists, that ran when
+  the install was first checked, or that you allowed yourself;
+- it gives the token-signing key, and the platform's ServiceAccounts, only to
+  images that signed releases list for them, under the rules for pods above;
+- its Services are reachable only inside the cluster;
+- its NetworkPolicies open traffic only between pods of the platform's own
+  namespaces, never to or from an address.
+
+**What these limits leave open.** The updater chooses what runs in the platform
+namespaces, within those policies. So an attacker who controls the applier's pod
+can run and change workloads there:
+
+- As with the agent, RBAC can't stop a workload the applier creates from
+  mounting a Secret by name. Outside the issuer namespace the policies don't
+  limit a container's command either, and the listed images include some with a
+  shell. Such a workload can use the platform's other credentials, such as those
+  of the object store and the databases.
+- The attacker can change the gateway, the catalog and the access rules, and so
+  open the data plane to themselves for as long as they are in control.
+- They can't read or copy the token-signing key. They can run the issuer's own
+  image with it, with settings of their choice.
+
+That last limit rests on the list of verified images, which `release-verifier`
+writes. An attacker who controls the verifier's pod as well can put an image of
+their own on the list, and then take the key. Both pods run the same image, so a
+flaw in it can give them both. Protect the updater namespace like the issuer's.
+
+The updater's pods can reach your cluster's DNS and API server, and the verifier
+and the applier also the release feed. They have no route to the control plane.
+
+**What you trust the release signers with.** The updater installs what the keys
+under your pinned root have signed. A release holds every part of the platform,
+the agent included, so those who hold these keys decide what code runs in your
+data plane. With the default update policy, patches install by themselves after
+three days, and any other release waits for your approval. With `approve` or
+`manual` nothing is installed before you say so.
+[RELEASE-SIGNING.md](RELEASE-SIGNING.md) says how the keys are kept and what the
+updater checks.
 
 The updater namespace admits only pods that run the updater image pinned in
 Terraform, also when a cluster administrator creates them. But that policy

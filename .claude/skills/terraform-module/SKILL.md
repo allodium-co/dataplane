@@ -1,6 +1,6 @@
 ---
 name: terraform-module
-description: The customer-facing Terraform module (terraform/modules/data-plane), its three root configurations, how values flow from variables into the Helm charts, the public-registry shape it must have, and how to validate without touching any cluster. Use before changing anything under terraform/ in the dataplane repo.
+description: The customer-facing Terraform module (terraform/modules/data-plane), its three root configurations, how values flow from variables through the updater into the charts, the public-registry shape it must have, and how to validate without touching any cluster. Use before changing anything under terraform/ in the dataplane repo.
 ---
 
 # Terraform in dataplane
@@ -14,13 +14,20 @@ description: The customer-facing Terraform module (terraform/modules/data-plane)
 | `terraform/examples/allodium-reference-tiers` | Allodium's dev/uat, from a checkout | `../../modules/data-plane` |
 | `terraform/harness/e2e-local` | `scripts/tenant-tf.sh` only (`make up-tenant`, `down-tenant`), one Terraform workspace per tenant | `../../modules/data-plane` |
 
-The module installs OCI charts (`chart_registry` + `chart_version`), not the
-local `charts/` tree. `make up-tenant` first pushes the working tree's charts
-to a local registry (`make push-local-charts`), and passes the local images by
-digest and a signed dev release's feed and root through the harness's
-variables (`scripts/up-tenant.sh`). A chart change reaches a
-Terraform user only after a release, so the module and the charts share one
-version (see `release-pipeline`).
+The module runs no Helm and reads no chart. It creates the namespaces, RBAC,
+perimeter NetworkPolicies, Ingresses, Secrets and admission policies, and the
+updater: the Deployments `release-verifier` (`updater.tf`) and `release-applier`
+(`updater_applier.tf`), one image. The updater installs the platform from the
+signed release `release_version` names in `updater_feed_url`, and upgrades it as
+`update_policy` allows. The Job `await-install` (`install_wait.tf`) makes an apply
+end only when a release is installed, or fail with the updater's reason.
+
+`make up-tenant` signs the working tree's charts and the local images as a dev
+release and passes its feed and root through the harness's variables
+(`scripts/up-tenant.sh`). A chart change reaches a customer only in a signed
+release. A change to the module, its rights or its policies reaches one only when
+they apply a newer module version, so a release whose charts need it must say so
+in its `requires`.
 
 ## Version and updater image
 
@@ -40,13 +47,21 @@ repo plans that file alone.
 
 A customer-settable knob goes through this chain:
 
-`variables.tf` → `main.tf` `helm_release.*.values = [yamlencode({...})]` →
-umbrella values → subchart values.
+`variables.tf` → `install_config.tf` `local.install_config` → `install.json` in
+the ConfigMap `install-config` → `internal/installconfig` (Go), which the updater
+renders with → the charts' `install` value (`global.install` in a subchart) →
+templates.
 
-The keys inside `yamlencode` have to match the chart's values exactly. A typo
-renders without complaint and gets silently ignored, so `terraform validate`
-won't catch it. Grep the chart for the key you set. The `helm-charts` skill
-lists the other layers.
+The keys have to match what the Go types and the templates read.
+`terraform validate` doesn't check them. `scripts/check-install-config.sh` (tf
+section) checks the ConfigMap the module plans, and
+`scripts/check-install-render.sh` (helm section) renders the packaged charts with
+it. Neither notices a key that no template reads, so grep the charts for it. The
+`helm-charts` skill lists the other layers. No secret and no image goes into
+`install_config`: Secrets appear by name, and the signed release names the images.
+
+A change to `install.json` makes the updater install the current release again,
+with every Job. Anything that must not cause that stays out of it.
 
 Variable conventions, matching `variables.tf`:
 - `description` says what it is and where the value comes from, with an

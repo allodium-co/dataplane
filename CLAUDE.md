@@ -53,13 +53,23 @@ make scan                           # all scanners: gitleaks, govulncheck, trivy
   render passing `scripts/check-pullable-render.sh` (no `localhost/*` image,
   no `Never` pull policy, env-passed ones included), which must still refuse
   a few known-unpullable overrides. On the packaged release charts,
-  `scripts/check-install-render.sh` plans the Terraform module and fails when
-  Helm, with the module's values, renders any object differently from the
-  signed release.
+  `scripts/check-install-render.sh` proves that the updater can install the
+  signed release with the `install-config` the Terraform module plans: it
+  parses, every packaged chart renders with it, each object is in its
+  component's namespace, and each container, and each image the agent is told to
+  start, is one the release manifest lists, by digest.
 - **tf** — `scripts/check-crds.sh` (the chart's CRDs and the module's
   `modules/crds` copy are byte-identical, and a changed CRD bumps its
   `schema-revision`), `terraform fmt -check`, then `init -backend=false` + `validate` on
   every root, in a temp copy so no lock files land in the repo.
+  `scripts/check-install-refusals.sh` proves the module refuses at plan time,
+  with a message that says what to do, an install the updater could never
+  complete (missing or malformed updater inputs, absent or stale CRDs,
+  contradicting storage, Spark or tool inputs), each beside a plan that passes.
+  `scripts/check-updater-digest-order.sh --self-test` reads `terraform graph`
+  and fails when the policy that names the updater's one allowed digest isn't
+  the last thing to change before the updater's Deployments, since an apply that
+  stops between them would leave pods that can't restart.
   `examples/customer-root-module` is skipped until ALL-156/ALL-159 give it a
   resolvable module source — remove it from `TF_SKIP` (and the `skip` in
   `ci.yml`) when they do.

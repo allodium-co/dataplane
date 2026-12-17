@@ -1,6 +1,6 @@
 ---
 name: helm-charts
-description: How this repo's Helm charts are built, layered and tested — subcharts under charts/, the two published umbrellas under deployments/common/, their render fixtures, helm-unittest, and the security checklist every chart change is reviewed against. Use before changing any chart, values file or chart test in the dataplane repo.
+description: How this repo's Helm charts are built, layered and tested — subcharts under charts/, the three published umbrellas under deployments/common/, their render fixtures, helm-unittest, and the security checklist every chart change is reviewed against. Use before changing any chart, values file or chart test in the dataplane repo.
 ---
 
 # Helm charts in dataplane
@@ -11,8 +11,9 @@ description: How this repo's Helm charts are built, layered and tested — subch
 |---|---|---|
 | `charts/polaris`, `allodium-agent`, `allodium-dataplane-postgres` | Subcharts. The agent spawns Trino warehouses and Spark Connect clusters at runtime; neither has a chart | Yes, to GHCR, standalone and inside an umbrella |
 | `charts/keda` | Cluster infra | No |
-| `deployments/common/allodium-dataplane-compute` | Umbrella: polaris + agent, plus NetworkPolicies | Yes — what customers install |
+| `deployments/common/allodium-dataplane-compute` | Umbrella: polaris + agent, auth gateway and query log, plus pod-to-pod NetworkPolicies | Yes — every release installs it |
 | `deployments/common/allodium-dataplane-storage` | Umbrella: postgres | Yes |
+| `deployments/common/allodium-dataplane-issuer` | The token issuer and its Valkey, no subcharts | Yes |
 | `deployments/common/<umbrella>/ci/*-values.yaml` | Fixtures the gate and CI render the umbrella with, one render each. `render-values.yaml`: what the module always sets and the chart requires. `agent-only-values.yaml`: what the release smoke test renders | No — `.helmignore`d, never installed |
 
 The umbrellas pull subcharts with `file://../../../charts/<name>`. The
@@ -21,8 +22,14 @@ dependency pins in the umbrella `Chart.yaml` must match each subchart's
 the tag's version (see `release-pipeline`), so between releases the pins only
 need to agree with each other.
 
-Nothing installs the umbrellas with plain `helm`: customers and `make up-tenant`
-both go through `terraform/modules/data-plane`.
+Nothing installs the umbrellas with `helm`. The updater in the customer's cluster
+renders them from a signed release, at a customer and after `make up-tenant`
+alike, and applies the objects itself. So a chart can't rely on what only Helm
+does: hooks, `lookup`, `crds/`, or the release revision. The updater writes only
+the kinds its Role allows (`files/updater-rbac.json` in the module) and refuses a
+release that renders another kind: RBAC, Secrets, Ingresses and the NetworkPolicies
+that open an address belong in the Terraform module. CRDs come from the module's
+`modules/crds`. Every Job needs its step in the umbrella's `release-steps.json`.
 
 ## A value lives in up to three places
 
@@ -32,11 +39,13 @@ When you add or rename a value, follow it through every layer that sets it:
 2. `deployments/common/<umbrella>/values.yaml` — under the subchart's key
    (`polaris:`, `allodium-agent:`…). `fullnameOverride` is set here so service
    names stay stable across release names; don't remove it.
-3. `terraform/modules/data-plane/main.tf` — the `yamlencode({...})` values the
-   customer module passes. If customers should be able to set it, it also needs
-   a variable in `variables.tf` (see `terraform-module`).
+3. `local.install_config` in `terraform/modules/data-plane/install_config.tf` —
+   the install's settings, which the updater passes to every chart as `install`
+   and `global.install` (`internal/installconfig`). The templates read them there.
+   If customers should be able to set it, it also needs a variable in
+   `variables.tf` (see `terraform-module`).
 
-A rename that misses one layer still renders: Helm ignores unknown keys. So the
+A rename that misses one layer still renders: the templates ignore unknown keys. So the
 gate can't catch it, and you have to grep for the old key yourself:
 
 ```bash

@@ -310,6 +310,28 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
   valid hold to the next patch down, which may install at once if its waiting
   time has already passed.
 
+## How a release reaches an install
+
+Two Deployments in the install's updater namespace do this. The Terraform module
+creates them, with the feed's address, the pinned root and the update policy.
+
+1. The signers publish the release in the feed: the signed manifest, and under
+   `charts/` the chart archives it names by digest.
+2. `release-verifier` reads the feed every few minutes. It checks the signatures
+   up to the pinned root, the log proof, holds and revocations, and the
+   release's requirements, and renders the charts with the install's settings.
+   It records the result as a `Release`, and promotes the release when the
+   update policy, its soak and any approval allow it.
+3. `release-applier` checks a promoted release again by itself and installs it
+   step by step. It writes what it did to the `PlatformState`.
+
+The nodes pull the images by the digests in the manifest. Neither Helm, a chart
+registry nor Terraform takes part in installing a release: Terraform passes on
+the settings, in the ConfigMap `install-config`, and on a first install it waits
+until the `PlatformState` names an installed release. A first install takes only
+the version that `release_version` names, without a soak. The module's README
+describes the policies and an install from the customer's side.
+
 ## Changing the root an install pins
 
 The release applier remembers the highest feed metadata versions it accepted
@@ -331,11 +353,13 @@ the pin moves.
 - **Rotating to a newer root of the same repository** needs nothing extra. A
   refusal means the feed is serving older data, or that an unrelated root was
   pinned in between (see below).
-- **Moving to an unrelated root**, with its own releases and version numbers,
-  is refused with `rollback` or `invalid_revocation_list` when its versions are
+- **Moving to an unrelated root**, with its own releases and version numbers, is
+  refused with `rollback` or `invalid_revocation_list` when its versions are
   lower. Unless the release is also older than the applied one, the status
   message then ends with the setting that allows it,
-  `APPLIER_RESET_FLOOR_FOR_ROOT=<fingerprint of the pinned root>`.
+  `APPLIER_RESET_FLOOR_FOR_ROOT=<fingerprint of the pinned root>`. In Terraform
+  that is the module's input `updater_reset_floor_for_root`, with the
+  fingerprint as its value.
 
 What the setting does:
 
@@ -412,8 +436,8 @@ says what is needed. One of them is about the record itself:
 | `not_promoted` | The `PlatformState` names a release that the release verifier has not promoted under the pinned root, for example because it still soaks. A `ReleaseApproval` alone does not replace the promotion. | Wait. The release is installed by itself once the verifier promotes it. If the pinned root changed during an update and a newer release is out, set the policy to `manual` and `release_version` to the release the message names. |
 
 **The watch period.** After the last step the applier watches the platform for 5
-minutes before it records the release as applied. `APPLIER_WATCH_PERIOD` (or
-`--watch-period`) changes that. In this time:
+minutes before it records the release as applied. The module's input
+`updater_watch_period` changes that. In this time:
 
 - a container that keeps crashing fails the release at once;
 - a pod that the cluster does not let run blocks the release, and the watch
@@ -434,8 +458,9 @@ kubectl -n <updater namespace> annotate platformstate platform \
   lakehouse.allodium.dev/retry="$(date +%s)" --overwrite
 ```
 
-A newer release is installed without this. A release that was rolled back is not
-tried again, with or without the annotation.
+A newer release, or a changed setting of the install, needs no annotation.
+Applying Terraform again without a change doesn't make the applier try again. A
+release that was rolled back is not tried again, with or without the annotation.
 
 **Events and metrics.** Each new outcome creates one Event on the
 `PlatformState`. The metrics port serves `/metrics` with
@@ -478,9 +503,8 @@ until their pods are gone (step `stop-jobs`). Then it runs the steps of the old
 release, removes what only the failed release had, and watches the platform like
 after an update.
 
-**Turning it off.** Set `APPLIER_AUTOMATIC_ROLLBACK=false` (or
-`--automatic-rollback=false`). A failed release then stays as it is until you
-act.
+**Turning it off.** Set the module's input `updater_automatic_rollback` to
+`false`. A failed release then stays as it is until you act.
 
 **Going back by hand.** Under the `manual` policy, set `release_version` back to
 the version in `status.applied` while the update is unfinished or failed. This
@@ -707,7 +731,7 @@ the updater namespace, and makes the list again at every check of the feed:
 
 | Field | What it holds |
 |---|---|
-| `spec.baseline` | What the running pods used when the version configured in Terraform was first seen. It is captured again only when that version changes. |
+| `spec.baseline` | What the pods ran at the first check that could read the digest of every running image. On a new install no pod runs yet, so it is usually empty. It is captured once. |
 | `spec.verified` | The images of the releases in `spec.verifiedReleases`: those promoted, and the one that is installed. |
 | `spec.components` | The baseline and the verified images together. Admission reads this field. |
 
@@ -744,9 +768,10 @@ pinned root.
 
 - Whoever may edit the workloads in the platform namespaces can forge these
   labels and annotations.
-- When the record is emptied and the verifier restarts, the version configured
-  in Terraform counts as installed. Starting over without a backup, described
-  below, relies on this.
+- When the record is emptied and the verifier restarts, the install counts as a
+  new one: the verifier promotes `release_version`, without a soak. The marks on
+  the workloads still hold. Starting over without a backup, described below,
+  relies on this.
 - An `ImageAllowList` CRD without `spec.baseline` can't store the baseline. The
   verifier then uses the listed images that no signed release on the list has,
   never takes in new pods, and logs a warning. An image that a running pod and a
@@ -786,7 +811,7 @@ The Terraform module installs a ValidatingAdmissionPolicy and binding,
 
 **When a repair is needed.** The applier reports `Blocked` with the reason
 `trust_record_unreadable`. It applies nothing until the record is repaired.
-`APPLIER_RESET_FLOOR_FOR_ROOT` does not lift this. If the status message asks
+`updater_reset_floor_for_root` does not lift this. If the status message asks
 you to upgrade the CRD, do that first; the record itself may be fine.
 
 **Who can do it.** Only a cluster administrator of your cluster. The updater
@@ -803,7 +828,12 @@ kubectl -n <updater namespace> get platformstate platform -o yaml > platform.yam
 
 To restore it:
 
-1. Stop the release applier.
+1. Stop the release applier:
+
+   ```bash
+   kubectl -n <updater namespace> scale deployment release-applier --replicas=0
+   ```
+
 2. Remove `metadata.resourceVersion` and `metadata.uid` from `platform.yaml`.
 3. Write the status as the applier's ServiceAccount. Your account needs the
    right to impersonate it:
@@ -814,7 +844,7 @@ To restore it:
      -f platform.yaml
    ```
 
-4. Start the applier again.
+4. Start the applier again, with `--replicas=1`.
 
 The policy stays on for everyone else during the repair. If audit logging is on,
 the API server's audit log names you as well as the ServiceAccount.
@@ -827,11 +857,12 @@ backup was made.
 
 Do this only when there is no backup. The policy stays on here too.
 
-1. Stop the release applier.
-2. Set `release_version` to the version that runs now and run
-   `terraform apply`. If that starts the applier, stop it again. When an update
-   stopped halfway and two versions run, use the older one. It needs a
-   `ReleaseApproval`.
+1. Stop the release applier, as above.
+2. Set `release_version` to the version that runs and run `terraform apply`.
+   That starts the applier, so stop it again. When the record names no installed
+   release, the apply waits for one and then fails; `release_version` is set all
+   the same. When an update stopped halfway and two versions run, use the older
+   one. It needs a `ReleaseApproval`.
 3. Save an empty record as `platform.yaml`:
 
    ```yaml
@@ -848,10 +879,9 @@ Do this only when there is no backup. The policy stays on here too.
    unknown and promotes nothing, because it has read the earlier record.
 6. Start the applier again. It installs `release_version` and records it.
 
-Without a record, the verifier takes the `chart_version` set in Terraform as the
-installed release. When that is older than what runs, and what runs may only be
-installed over a release later than `chart_version`, the verifier refuses to
-promote it, with `requirements` in the gate. This repair does not work then.
+Without a record, the verifier takes the install for a new one. It promotes only
+`release_version`, without a soak, and doesn't check which earlier release that
+one needs. Under the `approve` policy it also needs its `ReleaseApproval`.
 
 An install that the applier took over from Helm is taken over again here. That
 works only when what runs matches `release_version` and the current settings.
@@ -885,17 +915,20 @@ administrators only:
 
 ## Dev releases
 
-`make up-tenant` publishes the charts and images it deploys as a signed release
-on channel `dev`, version `0.0.0-dev.<unix seconds>`, and succeeds only when
-the tenant's release verifier reports it verified and available. Terraform
-still installs the charts, from the same archives the release signs, so the
-install is exactly what the signed release renders. The verifier checks only
-releases newer than the one it is told runs, so on channel `dev` the Terraform
-module tells it `0.0.0-base.<unix seconds>`, which is older than every dev
-release. The seconds are those of the installed chart: the verifier records the
-running images as its baseline again only when that version changes.
-`make dev-release TENANT=<name>` publishes without deploying.
-`scripts/dev-release.sh` does the work.
+`make up-tenant` packages this checkout's charts, signs them together with the
+images it deploys as a release on channel `dev`, version
+`0.0.0-dev.<unix seconds>`, and serves it on the tenant's own feed. Then it
+applies the tenant's Terraform, and the tenant's updater installs the release,
+as at any customer. It succeeds only when that release is installed and the
+updater is at rest, within 25 minutes (`DEV_RELEASE_TIMEOUT` changes that). Last
+it records what the release was built from in the ConfigMap `dev-release` in the
+tenant's updater namespace. A tenant that Helm installed is handed to the
+updater first, at the release that runs, which restarts nothing.
+
+`make dev-release TENANT=<name>` only publishes. A tenant that `make up-tenant`
+installed upgrades to it by itself, within a minute.
+
+`scripts/up-tenant.sh` and `scripts/dev-release.sh` do the work.
 
 - **One root per local stack.** The first publish for a kind cluster generates
   its keys and a root that only that stack's tenants pin. Root and targets are
@@ -904,7 +937,8 @@ running images as its baseline again only when that version changes.
   any root not marked `dev` or `staging` it refuses them.
 - **Never in Sigsum.** The log is public and permanent, so the root is in mode
   `warn` and holds no submitter key. The verifier reports `missing_log_proof`
-  as a warning on every dev release.
+  as a warning on every dev release, and the harness sets
+  `updater_allow_unenforced_sigsum` so that the updater installs it.
 - **State** is in `${XDG_STATE_HOME:-~/.local/state}/allodium`:
   `dev-release/<kube context>/` holds the keys and the root, and
   `dev-feed/<kube context>/<tenant>/` each tenant's feed, which the container
@@ -914,9 +948,9 @@ running images as its baseline again only when that version changes.
   publish create a new root. It resets the rollback floor for that stack only,
   since no other stack trusts it. Run `make up-tenant` for each of its tenants
   afterwards, which installs the new root.
-- **`RELEASE_FEED=staging`** on `make up-tenant` publishes nothing and points
-  the verifier at the public staging feed. The default is `dev`, or `staging`
-  when `KUBE_CONTEXT` is not a kind cluster.
+- **kind only.** `make up-tenant` refuses a `KUBE_CONTEXT` that is not a kind
+  cluster's, and `RELEASE_FEED` takes no other value than `dev`: a local tenant
+  trusts only its own stack's root.
 
 ## Repository Layout
 

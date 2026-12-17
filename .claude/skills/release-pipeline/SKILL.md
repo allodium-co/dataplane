@@ -16,7 +16,9 @@ including its Go source and history. Customers get:
 | Spark Connect image | `ghcr.io/allodium-co/dataplane/spark-connect:<ver>` (also `:latest` and the moving `:spark-<upstream spark ver>`); the agent chart pins `SPARK_IMAGE` as `spark-connect@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `spark-connect-image`, before `publish` |
 | marimo tool image | `ghcr.io/allodium-co/dataplane/marimo:<ver>` (also `:latest`); the agent chart pins it as `marimo@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `marimo-image`, before `publish` |
 | query-log image | `ghcr.io/allodium-co/dataplane/query-log:<ver>` (also `:latest`); `allodium-dataplane-postgres` (`setup.image`: setup Job, retention CronJob, reader) and the compute umbrella (`queryLog.service.image`: the query-log service) pin it as `query-log@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `query-log-image`, before `publish` |
-| Charts (3 standalone + 2 umbrellas) | `oci://ghcr.io/allodium-co/dataplane/charts/<chart>` | `.github/workflows/publish-charts.yml` → `scripts/publish-charts.sh` |
+| Issuer image | `ghcr.io/allodium-co/dataplane/issuer:<ver>` (also `:latest`); the issuer umbrella pins it by digest | `.github/workflows/publish-charts.yml`, job `issuer-image`, before `publish` |
+| Updater image | `ghcr.io/allodium-co/dataplane/release-verifier:<ver>` (also `:latest`); the module archive names it by digest in `files/release.json`, and no chart does | `.github/workflows/publish-charts.yml`, job `release-verifier-image`, before `publish` |
+| Charts (3 standalone + 3 umbrellas) | `oci://ghcr.io/allodium-co/dataplane/charts/<chart>` | `.github/workflows/publish-charts.yml` → `scripts/publish-charts.sh` |
 | Terraform module | `allodium-data-plane-module-<ver>.tar.gz` and its `.sigstore.json` on the tag's GitHub Release (the mirror `allodium-co/terraform-kubernetes-allodium-dataplane` and the Registry address are still to come) | `.github/workflows/publish-charts.yml`, jobs `module` → `module-check` → `module-sign` → `module-publish` → `module-public-pull`, with `scripts/module-release.sh` |
 
 The background is on ALL-140 (decision comment). The chain is ALL-156 (real
@@ -114,8 +116,16 @@ A `v*.*.*` tag triggers everything. The version is the tag without its `v`.
   archive to a draft release (its own, or one a person wrote) and publishes it;
   it never changes a published release. GitHub locks a release when it is
   published, so everything is uploaded to the draft first.
-- The module's `chart_version` input is that same version, so module and chart
-  releases share one number.
+- The module and the platform release of one tag share its number, but an install
+  has a version of each. The module states its own in `files/release.json`. Its
+  `release_version` input names the platform release to install first; after that
+  the updater upgrades the platform without a new module. A release that needs a
+  newer module or CRDs says so in `requires` and is `Blocked` until they are
+  applied.
+- Customers get a release from the signed feed, not from the tag: the tag makes
+  an unsigned manifest, and nobody installs it before the signers have published
+  it there (`docs/RELEASE-SIGNING.md`). The charts in GHCR are for `helm pull`;
+  no install reads them.
 - **Ordering:** the mirror push has to run after the image and charts are
   published. Otherwise the mirror tag points at charts that don't exist yet.
   In one workflow that means `needs:`; across workflows it means
@@ -127,8 +137,8 @@ overwritten at release. Don't hand-bump them in a feature PR.
 ## Public packages from a private repo
 
 - A package pushed from a private repo starts out **private**. GHCR creates
-  one package per image or chart name: that's 4 images (agent, spark-connect,
-  marimo, query-log) plus 5 charts, and each has to be made public **once**. Later versions
+  one package per image or chart name: that's 6 images (agent, spark-connect,
+  marimo, query-log, issuer, release-verifier) plus 6 charts, and each has to be made public **once**. Later versions
   inherit the setting.
 - Changing visibility is **UI-only** (package → Settings → Change visibility).
   There's no REST endpoint, and the org must allow public packages. An agent
