@@ -642,8 +642,9 @@ one, unless the policy is `manual`, `release_version` names it, and a
   Job. It never allows a wrong one. To go on, install a release with a higher
   version, or let an administrator remove the annotation.
 - An edited record can show a half-installed release as applied, with the status
-  `Idle`. `status.drift` then names the objects that differ, but not a migration
-  Job that never ran.
+  `Idle`. `status.drift` then names the objects that differ. It does not name
+  steps that were skipped: **the status can be `Idle` and the drift empty although
+  a migration never ran.** See "Checking that a migration ran" below.
 - Run one replica of the applier. The lock that keeps a second one out is part of
   the `PlatformState`. If someone forges it and two appliers run at once, one may
   overwrite a mark of the other. This case is not tested.
@@ -723,6 +724,24 @@ pinned root.
   verifier then uses the listed images that no signed release on the list has,
   never takes in new pods, and logs a warning. An image that a running pod and a
   release share then leaves with the release. Upgrade the CRD.
+
+**Checking that a migration ran.** Do this when somebody may have edited the
+record during an update. List the Jobs in the platform namespaces and look for the
+migration Job of the release. It ran when it is `Complete` and was created after
+the update began:
+
+```bash
+kubectl -n <platform namespace> get jobs
+```
+
+A finished Job can also be gone because its time to live has passed, so a missing
+Job does not prove that the migration was skipped. The event `ReleaseApplied` does
+not prove that it ran, because an edited record can also skip single steps.
+
+To repair it, or when you are not sure, change a setting. The applier then installs
+the recorded release again with all its steps, also the migration Jobs. A newer
+release that has the same migration runs its Job too. Meanwhile the older release
+stays refused.
 
 ## Repairing the applier's record
 

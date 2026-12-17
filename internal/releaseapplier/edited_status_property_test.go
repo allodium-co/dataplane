@@ -19,7 +19,6 @@ import (
 
 const (
 	secondWebPath   = deploymentsPath + "/api"
-	migrateStepName = "migrate-app"
 	longAgo         = "2020-01-01T00:00:00Z"
 	farAhead        = "2126-01-01T00:00:00Z"
 	watchStepIndex  = 4
@@ -100,11 +99,11 @@ type releaseName struct {
 
 type editedUpdate struct {
 	*harness
-	shape          updateShape
-	old            AppliedRelease
-	next           AppliedRelease
-	migrated       bool
-	notLeftAnymore []releaseName
+	shape    updateShape
+	old      AppliedRelease
+	next     AppliedRelease
+	migrated bool
+	finished []releaseName
 }
 
 func newEditedUpdate(t *testing.T, shape updateShape) *editedUpdate {
@@ -113,7 +112,7 @@ func newEditedUpdate(t *testing.T, shape updateShape) *editedUpdate {
 	old, next := shape.begin(h, shape)
 	u := &editedUpdate{harness: h, shape: shape, old: old, next: next}
 	if _, found := h.api.object(statePath); found {
-		u.notLeftAnymore = []releaseName{{old.Version, old.Digest}}
+		u.finished = []releaseName{{old.Version, old.Digest}}
 	}
 	h.api.onStatus = u.noticeClosedOperation
 	return u
@@ -122,7 +121,7 @@ func newEditedUpdate(t *testing.T, shape updateShape) *editedUpdate {
 func (u *editedUpdate) noticeClosedOperation(before, after map[string]any) {
 	wasOpen, isOpen := before["operation"] != nil, after["operation"] != nil
 	if wasOpen && !isOpen {
-		u.notLeftAnymore = append(u.notLeftAnymore, releaseName{text(after, "applied", "version"), text(after, "applied", "digest")})
+		u.finished = append(u.finished, releaseName{text(after, "applied", "version"), text(after, "applied", "digest")})
 	}
 }
 
@@ -139,21 +138,19 @@ func (u *editedUpdate) noticeMigration() {
 	u.migrated = true
 }
 
-func (u *editedUpdate) noticeLastChangeOfWorkloads(verb, path string) {
+func (u *editedUpdate) noticeEndOfWatch(verb, path string) {
 	state, found := u.api.object(statePath)
 	if !found || verb != http.MethodPatch || !strings.HasPrefix(path, deploymentsPath) {
 		return
 	}
-	step := text(state, "status", "operation", "stepName")
-	beforeMigrationWithoutReturn := u.shape.cannotUndo && step == migrateStepName
-	if step == watchStepName || beforeMigrationWithoutReturn {
-		u.notLeftAnymore = append(u.notLeftAnymore, releaseName{text(state, "status", "operation", "version"), text(state, "status", "operation", "digest")})
+	if text(state, "status", "operation", "stepName") == watchStepName {
+		u.finished = append(u.finished, releaseName{text(state, "status", "operation", "version"), text(state, "status", "operation", "digest")})
 	}
 }
 
 func (u *editedUpdate) notice(verb, path string) {
 	u.noticeMigration()
-	u.noticeLastChangeOfWorkloads(verb, path)
+	u.noticeEndOfWatch(verb, path)
 }
 
 type source string
@@ -477,14 +474,14 @@ func (u *editedUpdate) brokenByIdle() []string {
 	}
 	applied := u.status().Applied
 	if applied == nil {
-		if len(u.notLeftAnymore) > 0 {
-			return []string{"Idle without a record although a release may not be left anymore"}
+		if len(u.finished) > 0 {
+			return []string{"Idle without a record although a release was finished"}
 		}
 		return nil
 	}
 	var broken []string
-	if !slices.Contains(u.notLeftAnymore, releaseName{applied.Version, applied.Digest}) {
-		broken = append(broken, "Idle although the recorded release neither finished nor reached its migration without return")
+	if !slices.Contains(u.finished, releaseName{applied.Version, applied.Digest}) && !u.wasCutShortAtItsMigrationWithoutReturn(*applied) {
+		broken = append(broken, "Idle although the recorded release was never finished")
 	}
 	if !slices.Contains([]releaseName{{u.old.Version, u.old.Digest}, {u.next.Version, u.next.Digest}}, releaseName{applied.Version, applied.Digest}) {
 		broken = append(broken, "Idle although no such release exists")
@@ -498,6 +495,23 @@ func (u *editedUpdate) brokenByIdle() []string {
 		}
 	}
 	return broken
+}
+
+func (u *editedUpdate) wasCutShortAtItsMigrationWithoutReturn(recorded AppliedRelease) bool {
+	isNext := recorded.Version == u.next.Version && recorded.Digest == u.next.Digest
+	return u.shape.cannotUndo && isNext && u.everyWorkloadIsNextAndOneIsMarked() && (u.migrationIsMissing() || u.version(migratePath) == u.next.Version)
+}
+
+func (u *editedUpdate) migrationIsMissing() bool {
+	_, found := u.api.object(migratePath)
+	return !found
+}
+
+func (u *editedUpdate) everyWorkloadIsNextAndOneIsMarked() bool {
+	workloads := []string{webPath, secondWebPath}
+	mark := markerOf(u.next.Version, u.next.Digest)
+	return !slices.ContainsFunc(workloads, func(path string) bool { return u.version(path) != u.next.Version }) &&
+		slices.ContainsFunc(workloads, func(path string) bool { return u.marker(path) == mark })
 }
 
 func (u *editedUpdate) returnAttempts() map[string]func() {
@@ -534,7 +548,7 @@ func (u *editedUpdate) wentBackAfterIdle() []string {
 		return nil
 	}
 	u.api.drop(releasePath(u.next.Version))
-	settled, finished := u.api.savedObjects(u.t), slices.Clone(u.notLeftAnymore)
+	settled, finished := u.api.savedObjects(u.t), slices.Clone(u.finished)
 	var broken []string
 	attempts := u.returnAttempts()
 	for _, name := range slices.Sorted(maps.Keys(attempts)) {
@@ -547,7 +561,7 @@ func (u *editedUpdate) wentBackAfterIdle() []string {
 			broken = append(broken, "the old release came back by "+name)
 		}
 		u.api.restoreObjects(settled)
-		settled, u.notLeftAnymore = u.api.savedObjects(u.t), slices.Clone(finished)
+		settled, u.finished = u.api.savedObjects(u.t), slices.Clone(finished)
 	}
 	return broken
 }

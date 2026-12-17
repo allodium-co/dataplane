@@ -765,3 +765,60 @@ func (h *applierHarness) wantBlockedUnchanged(running string) {
 	h.wantPlatform(before)
 	h.wantWorkloadsLabelled(running)
 }
+
+func (h *applierHarness) cutShortBetweenMarkAndMigration() {
+	h.t.Helper()
+	var away atomic.Bool
+	away.Store(true)
+	h.refuseCalls(func(call apiCall) bool { return away.Load() && call.createsJob("migrate") })
+	h.tickThatCrashes()
+	away.Store(false)
+	h.settleWorkloads()
+}
+
+func (h *applierHarness) wantMigrationRan(want bool) {
+	h.t.Helper()
+	if _, ran := h.find(jobResource, h.computeNS, "migrate"); ran != want {
+		h.t.Fatalf("the migration Job exists = %t, want %t", ran, want)
+	}
+}
+
+func TestMigrationSkippedByAnEditedRecordStillRunsLater(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		running string
+		lead    func(h *applierHarness)
+	}{
+		"with a settings change": {"1.1.0", func(h *applierHarness) { h.changeDomain("two.acme.internal") }},
+		"with a newer release that has the same migration": {"1.1.1", func(h *applierHarness) {
+			h.approve("1.1.1", h.offer("1.1.1", 3, contracting), "")
+		}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newUpdateHarness(t)
+			old := *h.status().Applied
+			h.approve("1.0.0", release.Digest(old.Digest), "")
+			digest := h.offer("1.1.0", 2, contracting)
+			h.approve("1.1.0", digest, "")
+			h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Digest = unapprovedDigest })
+			h.cutShortBetweenMarkAndMigration()
+			h.wantMarked("1.1.0", digest)
+			h.editStatus(func(status *releaseapplier.PlatformStatus) {
+				status.Operation, status.Failure = nil, nil
+				claimInstalled(status, appliedFrom(old, "1.1.0", 2, digest))
+			})
+			h.wantApplied("1.1.0")
+			h.clock.advance(6 * time.Minute)
+			if drift := h.checkedDrift(); drift.Drifted {
+				t.Errorf("drift = %+v, want none: a Job that is gone is not drift", drift)
+			}
+			h.wantMigrationRan(false)
+			tc.lead(h)
+			old.ConfigHash = h.wantApplied(tc.running).Applied.ConfigHash
+			h.wantMigrationRan(true)
+			h.wantNoReturnTo(old, tc.running)
+		})
+	}
+}
