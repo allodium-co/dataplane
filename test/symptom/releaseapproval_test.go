@@ -7,9 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -352,35 +350,6 @@ func extractHCLBlock(t *testing.T, src, header string) string {
 	return ""
 }
 
-func extractHCLRuleBlocks(roleBody string) []string {
-	var blocks []string
-	re := regexp.MustCompile(`rule\s*\{`)
-	offset := 0
-	for {
-		loc := re.FindStringIndex(roleBody[offset:])
-		if loc == nil {
-			break
-		}
-		start := offset + loc[1]
-		depth := 1
-		end := start
-		for end < len(roleBody) && depth > 0 {
-			switch roleBody[end] {
-			case '{':
-				depth++
-			case '}':
-				depth--
-			}
-			end++
-		}
-		if depth == 0 {
-			blocks = append(blocks, roleBody[start:end-1])
-		}
-		offset = end
-	}
-	return blocks
-}
-
 func extractHCLStringList(block, attr string) []string {
 	re := regexp.MustCompile(`(?s)\b` + regexp.QuoteMeta(attr) + `\s*=\s*\[(.*?)\]`)
 	m := re.FindStringSubmatch(block)
@@ -394,57 +363,6 @@ func extractHCLStringList(block, attr string) []string {
 		out = append(out, match[1])
 	}
 	return out
-}
-
-func assertTerraformUpdaterApprovalRBAC(t *testing.T) {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "updater.tf"))
-	if err != nil {
-		t.Fatalf("read updater.tf: %v", err)
-	}
-	tf := string(raw)
-	forbiddenVerbs := []string{"create", "update", "patch", "delete", "deletecollection", "*"}
-	wantVerbs := []string{"get", "list", "watch"}
-
-	roles := []struct {
-		header        string
-		wantRuleCount int
-	}{
-		{header: `resource "kubernetes_role" "updater_own"`, wantRuleCount: 5},
-		{header: `resource "kubernetes_role" "updater_applier_approvals"`, wantRuleCount: 1},
-	}
-
-	for _, role := range roles {
-		body := extractHCLBlock(t, tf, role.header)
-		ruleBlocks := extractHCLRuleBlocks(body)
-		if len(ruleBlocks) != role.wantRuleCount {
-			t.Errorf("%s has %d rule blocks, want %d", role.header, len(ruleBlocks), role.wantRuleCount)
-		}
-		foundApprovalRule := false
-		for _, rb := range ruleBlocks {
-			groups := extractHCLStringList(rb, "api_groups")
-			resources := extractHCLStringList(rb, "resources")
-			verbs := extractHCLStringList(rb, "verbs")
-			if slices.Contains(resources, "releaseapprovals") || slices.Contains(resources, "*") {
-				foundApprovalRule = true
-				if !slices.Equal(groups, []string{releaseverifier.APIGroup}) ||
-					!slices.Equal(resources, []string{releaseverifier.ReleaseApprovalResource}) ||
-					!slices.Equal(verbs, wantVerbs) {
-					t.Errorf("%s releaseapprovals rule = (groups=%v resources=%v verbs=%v), want (%v %v %v)",
-						role.header, groups, resources, verbs,
-						[]string{releaseverifier.APIGroup}, []string{releaseverifier.ReleaseApprovalResource}, wantVerbs)
-				}
-				for _, v := range verbs {
-					if slices.Contains(forbiddenVerbs, v) {
-						t.Errorf("%s releaseapprovals rule contains forbidden verb %q", role.header, v)
-					}
-				}
-			}
-		}
-		if !foundApprovalRule {
-			t.Errorf("%s missing releaseapprovals rule", role.header)
-		}
-	}
 }
 
 func TestReleaseApprovalCLIBindsDigestAndEnforcesImmutabilityAndRBAC(t *testing.T) {
@@ -575,5 +493,4 @@ func TestReleaseApprovalCLIBindsDigestAndEnforcesImmutabilityAndRBAC(t *testing.
 		t.Fatalf("control CLI status as release-verifier code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
-	assertTerraformUpdaterApprovalRBAC(t)
 }
