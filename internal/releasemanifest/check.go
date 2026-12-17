@@ -158,7 +158,7 @@ func unlistedUses(component string, uses []ImageUse, listed map[string]string) [
 			continue
 		}
 		seen[key] = true
-		errs = append(errs, fmt.Errorf("%w: component %s: %s: %s", ErrImageNotListed, component, use.Where, use.Ref))
+		errs = append(errs, fmt.Errorf("%w: component %s: %s: %q", ErrImageNotListed, component, use.Where, use.Ref))
 	}
 	return errs
 }

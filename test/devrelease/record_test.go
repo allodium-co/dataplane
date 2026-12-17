@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -26,15 +25,6 @@ fi
 	mkcertStub = `#!/usr/bin/env bash
 echo /unused
 `
-	kubectlStub = `#!/usr/bin/env bash
-case " $* " in
-  *" apply "*) cat >"$APPLIED" ;;
-  *" get "*)
-    checked=before
-    if [ -f "$APPLIED" ]; then checked=after; fi
-    echo "{\"status\":{\"version\":\"0.0.0-dev.7\",\"sequence\":7,\"verified\":true,\"phase\":\"Available\",\"lastCheckedAt\":\"$checked\"}}" ;;
-esac
-`
 )
 
 func digest(char string) string { return "sha256:" + strings.Repeat(char, 64) }
@@ -49,49 +39,45 @@ func writeFile(t *testing.T, path, content string, mode os.FileMode) {
 	}
 }
 
-func recordedAfterAwait(t *testing.T, registryTags map[string]string, sourceTag, deployedAgentDigest string) map[string]string {
-	t.Helper()
-	checkout := t.TempDir()
-	for _, name := range []string{"dev-release.sh", "local-images.sh"} {
-		script, err := os.ReadFile(filepath.Join("..", "..", "scripts", name))
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		writeFile(t, filepath.Join(checkout, "scripts", name), string(script), 0o600)
-	}
-	for name, stub := range map[string]string{"curl": curlStub, "mkcert": mkcertStub, "kubectl": kubectlStub} {
-		writeFile(t, filepath.Join(checkout, "bin", name), stub, 0o700)
-	}
-	for tag, served := range registryTags {
-		writeFile(t, filepath.Join(checkout, "tags", tag), served, 0o600)
-	}
-	images := fmt.Sprintf(`{"allodium-agent":"%s/allodium-agent@%s"}`, imageRegistry, deployedAgentDigest)
-	writeFile(t, filepath.Join(checkout, ".local-charts", "dev-release.env"), strings.Join([]string{
-		"TENANT=acme", "KUBE_CONTEXT=kind-test", "VERSION=0.0.0-dev.7", "SEQUENCE=7",
+func (c *checkout) publishedRelease(sourceTag, images string) {
+	c.t.Helper()
+	c.write(".local-charts/dev-release.env", strings.Join([]string{
+		"TENANT=" + tenant, "KUBE_CONTEXT=" + kubeContext, "VERSION=" + installed, "SEQUENCE=7", "DIGEST=" + digest("d"),
 		"SOURCE_COMMIT=" + headCommit, "SOURCE_TAG=" + sourceTag, "IMAGES='" + images + "'", "",
-	}, "\n"), 0o600)
+	}, "\n"))
+}
 
-	applied := filepath.Join(checkout, "applied.json")
-	cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(checkout, "scripts", "dev-release.sh"), "await") //nolint:gosec // G204: runs a copy of this repository script
-	cmd.Env = append(os.Environ(),
-		"PATH="+filepath.Join(checkout, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"XDG_STATE_HOME="+checkout, "TENANT=acme", "KUBE_CONTEXT=kind-test", "DEV_RELEASE_TIMEOUT=10",
-		"REGISTRY_TAGS="+filepath.Join(checkout, "tags"), "APPLIED="+applied)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("dev-release.sh await: %v\n%s", err, out)
+func newPublishedCheckout(t *testing.T, sourceTag, agentDigest string) (c *checkout, images string) {
+	t.Helper()
+	c = newCheckout(t, "dev-release.sh", "local-images.sh")
+	c.stub("curl", curlStub)
+	c.stub("mkcert", mkcertStub)
+	c.env = append(c.env, "REGISTRY_TAGS="+filepath.Join(c.dir, "tags"))
+	images = fmt.Sprintf(`{"allodium-agent":"%s/allodium-agent@%s"}`, imageRegistry, agentDigest)
+	c.publishedRelease(sourceTag, images)
+	return c, images
+}
+
+func recordedSource(t *testing.T, registryTags map[string]string, sourceTag, deployedAgentDigest string) map[string]string {
+	t.Helper()
+	c, images := newPublishedCheckout(t, sourceTag, deployedAgentDigest)
+	for tag, served := range registryTags {
+		c.write(filepath.Join("tags", tag), served)
 	}
-	raw, err := os.ReadFile(applied)
-	if err != nil {
-		t.Fatalf("read the applied ConfigMap: %v", err)
+	c.inCluster(updaterNS, platformState, object{"status": object{"applied": applied(installed, 7, "")}})
+	if out, err := c.run("dev-release.sh", "record"); err != nil {
+		t.Fatalf("dev-release.sh record: %v\n%s", err, out)
 	}
 	var configMap struct {
 		Data map[string]string `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &configMap); err != nil {
+	if err := json.Unmarshal([]byte(c.read("applied")), &configMap); err != nil {
 		t.Fatalf("decode the applied ConfigMap: %v", err)
 	}
-	if configMap.Data["images"] != images {
-		t.Errorf("images = %s, want %s", configMap.Data["images"], images)
+	for key, want := range map[string]string{"images": images, "version": installed, "sequence": "7"} {
+		if configMap.Data[key] != want {
+			t.Errorf("%s = %s, want %s", key, configMap.Data[key], want)
+		}
 	}
 	return configMap.Data
 }
@@ -114,12 +100,41 @@ func TestDevReleaseRecordsASourceOnlyForTheAgentBuiltFromIt(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			data := recordedAfterAwait(t, tt.registryTags, tt.sourceTag, tt.deployedAgent)
+			data := recordedSource(t, tt.registryTags, tt.sourceTag, tt.deployedAgent)
 			for key, want := range map[string]string{"sourceTag": tt.wantTag, "sourceCommit": tt.wantCommit} {
 				got, present := data[key]
 				if !present || got != want {
 					t.Errorf("%s = %q (present: %t), want %q", key, got, present, want)
 				}
+			}
+		})
+	}
+}
+
+func TestDevReleaseRecordsOnlyWhatIsInstalled(t *testing.T) {
+	tests := []struct {
+		name   string
+		images string
+		state  object
+		want   string
+	}{
+		{"nothing is installed", `{}`, object{"status": object{"phase": "Failed"}}, "is not the release that tenant acme runs"},
+		{"another version is installed", `{}`, object{"status": object{"applied": applied("0.0.0-dev.6", 6, "")}}, "is not the release"},
+		{"another sequence is installed", `{}`, object{"status": object{"applied": applied(installed, 6, "")}}, "is not the release"},
+		{"the release was only served again", "", object{"status": object{"applied": applied(installed, 7, "")}}, "was only served, not published"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newPublishedCheckout(t, headTag, digest("a"))
+			c.publishedRelease(headTag, tt.images)
+			c.inCluster(updaterNS, platformState, tt.state)
+			out, err := c.run("dev-release.sh", "record")
+			if err == nil {
+				t.Fatalf("dev-release.sh record succeeded:\n%s", out)
+			}
+			wantMentions(t, out, tt.want)
+			if c.read("applied") != "" {
+				t.Errorf("it wrote %s", c.read("applied"))
 			}
 		})
 	}

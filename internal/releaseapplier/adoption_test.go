@@ -352,6 +352,7 @@ func TestDifferingFields(t *testing.T) {
 		{"bound claim", claimType, `{"size":"1"}`, `{"size":"1","storageClassName":"new-default"}`, `{"size":"1","storageClassName":"old-default","volumeName":"v"}`, nil},
 		{"claim of another class", claimType, `{"storageClassName":"fast"}`, `{"storageClassName":"fast"}`, `{"storageClassName":"slow"}`, []string{"spec.storageClassName"}},
 		{"restarted", deploymentType, `{}`, `{"template":{"metadata":{}}}`, `{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"t"}}}}`, nil},
+		{"restarted by kubectl and for a new certificate", deploymentType, `{}`, `{"template":{"metadata":{}}}`, `{"template":{"metadata":{"annotations":{"allodium.co/tls-sha256":"d","kubectl.kubernetes.io/restartedAt":"t"}}}}`, nil},
 		{"restarted and annotated", deploymentType, `{}`, `{"template":{"metadata":{"annotations":{"a":"1"}}}}`, `{"template":{"metadata":{"annotations":{"a":"2","kubectl.kubernetes.io/restartedAt":"t"}}}}`, []string{"spec.template.metadata.annotations.a"}},
 		{"rendered restart mark", deploymentType, `{}`, `{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"a"}}}}`, `{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"b"}}}}`, []string{"spec.template.metadata.annotations.kubectl.kubernetes.io/restartedAt"}},
 	} {

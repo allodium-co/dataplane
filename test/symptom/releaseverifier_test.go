@@ -1421,7 +1421,7 @@ func assertStagingRootRole(t *testing.T, root *metadata.Metadata[metadata.RootTy
 func TestStagingRootParsesWithReleaseTrust(t *testing.T) {
 	const wantDigest = release.Digest("sha256:d40f58e79c25878983fbfe8ea287667cc7a4985fc55e775f646309177766b09a")
 
-	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "files", "staging-root.json"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "examples", "allodium-reference-tiers", "staging-root.json"))
 	if err != nil {
 		t.Fatalf("read staging-root.json: %v", err)
 	}
@@ -1449,39 +1449,31 @@ func TestStagingRootParsesWithReleaseTrust(t *testing.T) {
 	}
 }
 
-func extractUpdaterNamespaceMapEntries(t *testing.T, updaterTF string) []string {
+func namespaceMapEntries(t *testing.T, expression string) []string {
 	t.Helper()
-	deployIdx := strings.Index(updaterTF, `resource "kubernetes_deployment" "updater"`)
-	if deployIdx < 0 {
-		t.Fatal("updater.tf missing resource kubernetes_deployment.updater")
+	list := regexp.MustCompile(`(?s)^join\(\s*","\s*,\s*\[(.*)\]\s*\)$`).FindStringSubmatch(expression)
+	if list == nil {
+		t.Fatalf("VERIFIER_NAMESPACE_MAP = %q, want join(\",\", [...])", expression)
 	}
-	re := regexp.MustCompile(`(?s)env\s*\{\s*name\s*=\s*"VERIFIER_NAMESPACE_MAP"\s*value\s*=\s*join\(\s*","\s*,\s*\[(.*?)\]\s*\)\s*\}`)
-	m := re.FindStringSubmatch(updaterTF[deployIdx:])
-	if len(m) < 2 {
-		t.Fatal("updater.tf deployment/release-verifier missing VERIFIER_NAMESPACE_MAP env block with join(\",\", [...])")
-	}
-	itemRe := regexp.MustCompile(`"([^"]+)"`)
-	matches := itemRe.FindAllStringSubmatch(m[1], -1)
-	entries := make([]string, 0, len(matches))
-	for _, match := range matches {
-		entries = append(entries, match[1])
+	var entries []string
+	for _, item := range regexp.MustCompile(`"([^"]+)"`).FindAllStringSubmatch(list[1], -1) {
+		entries = append(entries, item[1])
 	}
 	return entries
 }
 
 func TestUpdaterModuleSetsLogicalRoleNamespaceMap(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "updater.tf"))
-	if err != nil {
-		t.Fatalf("read updater.tf: %v", err)
-	}
-	gotEntries := extractUpdaterNamespaceMapEntries(t, string(raw))
 	wantEntries := []string{
 		"issuer=${kubernetes_namespace.pl_issuer.metadata[0].name}",
 		"storage=${kubernetes_namespace.pl_storage.metadata[0].name}",
 		"compute=${kubernetes_namespace.pl_compute.metadata[0].name}",
 	}
-	if !slices.Equal(gotEntries, wantEntries) {
-		t.Fatalf("updater.tf VERIFIER_NAMESPACE_MAP entries = %q, want %q", gotEntries, wantEntries)
+	var gotEntries []string
+	for deployment, env := range updaterDeploymentEnvs(t) {
+		gotEntries = namespaceMapEntries(t, env["VERIFIER_NAMESPACE_MAP"])
+		if !slices.Equal(gotEntries, wantEntries) {
+			t.Fatalf("%s VERIFIER_NAMESPACE_MAP entries = %q, want %q", deployment, gotEntries, wantEntries)
+		}
 	}
 
 	renderedEnv := strings.Join(gotEntries, ",")

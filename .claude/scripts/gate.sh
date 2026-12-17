@@ -508,9 +508,9 @@ run_helm() {
     step "release-manifest.sh dry run (generate + check)"
     if VERSION="0.0.0-ci" SOURCE_TAG="v0.0.0-ci" PREVIOUS_TAG=none \
       scripts/release-manifest.sh "$pkg" "$rend/release" >/dev/null; then
-      # What Helm renders from the Terraform module's values must equal what
-      # the release verifier renders from that manifest, or the updater can
-      # never take the install over. Same as ci.yml.
+      # That release must render with what the Terraform module hands the
+      # updater, with only images the manifest lists, or the updater can never
+      # install it. Same as ci.yml.
       step "check-install-render.sh"
       export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$HOME/.terraform.d/plugin-cache}"
       mkdir -p "$TF_PLUGIN_CACHE_DIR"
@@ -565,6 +565,19 @@ run_tf() {
   # secret value or image reference. Same as ci.yml.
   step "check-install-config"
   scripts/check-install-config.sh || fail "check-install-config"
+
+  # The module must refuse, at plan time, an install the updater could never
+  # complete: missing release inputs, a reset for another root, absent or stale
+  # CRDs. Same as ci.yml.
+  step "check-install-refusals"
+  scripts/check-install-refusals.sh || fail "check-install-refusals"
+
+  # The policy that names the one updater image digest must be the last thing
+  # to change before the updater Deployments, or an apply that fails half-way
+  # leaves pods that can't restart. The self-test proves the check can fail.
+  # Same as ci.yml.
+  step "check-updater-digest-order --self-test"
+  scripts/check-updater-digest-order.sh --self-test || fail "check-updater-digest-order"
 
   # The release workflow stamps the module with its version and updater image
   # and checks the archive with module-release.sh. This runs both on the module

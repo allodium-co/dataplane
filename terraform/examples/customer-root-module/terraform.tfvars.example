@@ -1,5 +1,15 @@
 kubeconfig_path = "~/.kube/config"
-chart_version   = "0.1.0"
+
+# The release to install first. The updater then installs patches by itself;
+# set update_policy to change that.
+release_version = "CHANGE_ME"
+
+# The signed release feed, and what its host resolves to: the feed publishes
+# the list at <updater_feed_url>/egress-cidrs.json. Save the feed's
+# metadata/1.root.json as root.json beside this file, after comparing its
+# SHA-256 with the published one: every release is verified against it.
+updater_feed_url   = "CHANGE_ME"
+updater_feed_cidrs = ["CHANGE_ME/32"]
 
 s3_endpoint   = "https://s3.example.com"
 s3_access_key = "CHANGE_ME"

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/allodium-co/dataplane/internal/installwait"
 	"github.com/allodium-co/dataplane/internal/releaseapplier"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
@@ -18,6 +19,7 @@ func TestRoute(t *testing.T) {
 		rest []string
 	}{
 		{"apply", []string{"apply", "--once"}, releaseapplier.RunCLI, []string{"--once"}},
+		{"await-install", []string{"await-install", "--settle", "1m"}, installwait.RunCLI, []string{"--settle", "1m"}},
 		{"run", []string{"run", "--once"}, releaseverifier.RunCLI, []string{"run", "--once"}},
 		{"apply as an argument", []string{"diff", "apply"}, releaseverifier.RunCLI, []string{"diff", "apply"}},
 		{"nothing", nil, releaseverifier.RunCLI, nil},

@@ -1,13 +1,28 @@
 # Allodium data plane — Terraform module
 
-Installs the Allodium data plane into a Kubernetes cluster you control: the
-storage and compute Helm charts (published to a public OCI registry), the
-namespaces they live in, and the Secret that seeds the reconciler agent's
-control-plane credential.
+Installs the Allodium data plane into a Kubernetes cluster you control, and
+keeps it up to date. Two things do the work:
+
+- **Terraform** creates what the platform needs around it: the namespaces,
+  permissions, network rules, Ingresses, Secrets and admission policies.
+- **The updater**, which Terraform installs in your cluster, installs and
+  upgrades the platform itself. It reads signed releases from a feed you
+  choose, checks each one against a root of trust you pin, and applies it.
+
+The first `terraform apply` ends when the updater has installed a release. See
+"First install" below for how to start and what to do when it fails, and "The
+updater" for upgrades.
+
+An install made with version `v0.3.0` or older can't be upgraded: install it
+again.
 
 ## What it installs
 
-- Three namespaces: `storage_namespace` (default
+Terraform creates every namespace, ServiceAccount, Role, admission policy and
+Ingress in this list, and the updater the workloads, Services and
+PodDisruptionBudgets. Each creates NetworkPolicies of its own.
+
+- Three namespaces for the platform: `storage_namespace` (default
   `allodium-dataplane-storage`), `compute_namespace` (default
   `allodium-dataplane-compute`) and `issuer_namespace` (default
   `allodium-dataplane-issuer`). They must all differ. All three are labelled
@@ -15,30 +30,34 @@ control-plane credential.
   enforces a level on each: `restricted` in the issuer namespace, `baseline`
   in the storage and compute namespaces. The level's version is pinned to
   `v1.30`, so a cluster upgrade doesn't change what is refused.
-- The `allodium-dataplane-storage` chart (Postgres) into the storage
-  namespace, with a setup Job that runs on every install and upgrade to
-  create and update its roles and databases, a daily CronJob that
-  expires old query history, and the query-log reader, which serves the
-  history back to browsers through the auth gateway. See "Query history"
-  below.
-- The `allodium-dataplane-compute` chart (the Polaris catalog and the
-  reconciler agent) into the compute namespace. The agent runs the Trino
-  warehouses your users create, and their Spark Connect clusters when
-  `spark_enabled` is true; none are installed by default. See "Spark or row
-  and column rules" below.
-- The `allodium-dataplane-issuer` chart into `issuer_namespace`: two issuer
-  replicas with a `PodDisruptionBudget` (`maxUnavailable: 1`), soft node
-  spread, and a 10-second graceful drain window; its dedicated single-replica
-  TLS Valkey backed by a `1Gi` `ReadWriteOnce` PersistentVolumeClaim
-  (`issuer-valkey-data`, on `storage_class`) with AOF persistence
-  (`appendfsync always`) so refresh families, single-use codes, break-glass
-  links and DPoP replay keys survive restarts without reopening replay; its
-  ES256 signing key and private-CA internal endpoint (`:8443`). Issuer pod
-  readiness checks signing, internal TLS and the service-account snapshot
-  independently of Valkey, so `/jwks.json` and `/internal/machine-token` stay
-  available during a Valkey restart while Valkey-backed OAuth endpoints return
-  `503` with `Retry-After` and expose `issuer_valkey_up`.
-- The browser auth gateway, part of the compute chart: an Envoy proxy with a
+- A namespace for the updater, `updater_namespace` (default
+  `allodium-dataplane-updater`), which must differ from the other three, with
+  default-deny ingress and egress. It holds two Deployments of one replica
+  each: `release-verifier`, which checks releases and changes nothing in the
+  platform, and `release-applier`, which installs the releases the verifier
+  promoted. The Job `await-install` makes the first apply wait for them.
+- Postgres, in the storage namespace, with a setup Job that runs each time the
+  updater installs a release or changed settings, to create and update its
+  roles and databases, a daily CronJob that expires old query history, and the
+  query-log reader, which serves the history back to browsers through the auth
+  gateway. See "Query history" below.
+- The Polaris catalog and the reconciler agent, in the compute namespace. The
+  agent runs the Trino warehouses your users create, and their Spark Connect
+  clusters when `spark_enabled` is true; none are installed by default. See
+  "Spark or row and column rules" below.
+- The token issuer, in `issuer_namespace`: two issuer replicas with a
+  `PodDisruptionBudget` (`maxUnavailable: 1`), soft node spread, and a 10-second
+  graceful drain window; its dedicated single-replica TLS Valkey backed by a
+  `1Gi` `ReadWriteOnce` PersistentVolumeClaim (`issuer-valkey-data`, on
+  `storage_class`) with AOF persistence (`appendfsync always`) so refresh
+  families, single-use codes, break-glass links and DPoP replay keys survive
+  restarts without reopening replay; its ES256 signing key and private-CA
+  internal endpoint (`:8443`). Issuer pod readiness checks signing, internal TLS
+  and the service-account snapshot independently of Valkey, so `/jwks.json` and
+  `/internal/machine-token` stay available during a Valkey restart while
+  Valkey-backed OAuth endpoints return `503` with `Retry-After` and expose
+  `issuer_valkey_up`.
+- The browser auth gateway, in the compute namespace: an Envoy proxy with a
   token verifier beside it, a Valkey replay cache for its DPoP proofs, and a
   wildcard Ingress for `*.<dataplane_domain>` and `*.<tools_domain>`. It is
   the single entry point for browser traffic: it checks each request's
@@ -53,7 +72,7 @@ control-plane credential.
   Polaris only from the gateway, the warehouse coordinators and, while Spark
   is on, Spark drivers, and Valkey only from the gateway. See "Network
   policies" below.
-- The query log, part of the compute chart: an OpenTelemetry Collector that
+- The query log, in the compute namespace: an OpenTelemetry Collector that
   records every finished Trino query as one log record, with a
   PersistentVolumeClaim (`query-log-collector-queue`) for its disk queue,
   and the query-log service, which stores each record in the data plane's
@@ -67,23 +86,22 @@ control-plane credential.
   and nothing that could pass as the gateway.
 - A ValidatingAdmissionPolicy and binding
   `allodium-updater-pod-fence.<updater_namespace>` (cluster-scoped) that check
-  every pod created or changed in the three namespaces, whoever creates it.
-  A pod may take the token-signing key, or run under a ServiceAccount that
-  holds permissions or identifies a platform component, only with the image
-  digests that signed releases list for it, which are in the `ImageAllowList`
-  resource under `spec.verified`; digests captured from running pods
-  (`spec.baseline`) or set in `updater_extra_allowed_digests` don't count.
-  A pod that takes the signing key, or runs under one of those
-  ServiceAccounts in the issuer namespace, may not override its containers'
-  command or use exec hooks or probes, may set only `ISSUER_` environment
-  variables and no service links, and may mount only Secrets, ConfigMaps and
-  projected volumes, under `/etc/issuer/` or at the ServiceAccount token path.
-  A webhook that injects a sidecar or variables into these pods breaks those
-  rules; exclude the issuer namespace from it. The policy warns and writes audit
-  annotations; it doesn't refuse pods yet. `spec.verified` is empty until a
-  release is promoted or is verified as installed; the default `manual`
-  policy promotes only the version you name in `release_version`. Until then the policy warns about
-  the platform's own pods too, and that is not a sign of misuse.
+  every pod created or changed in the three namespaces, whoever creates it. A
+  pod may take the token-signing key, or run under a ServiceAccount that holds
+  permissions or identifies a platform component, only with the image digests
+  that signed releases list for it, which are in the `ImageAllowList` resource
+  under `spec.verified`; digests captured from running pods (`spec.baseline`) or
+  set in `updater_extra_allowed_digests` don't count. A pod that takes the
+  signing key, or runs under one of those ServiceAccounts in the issuer
+  namespace, may not override its containers' command or use exec hooks or
+  probes, may set only `ISSUER_` environment variables and no service links, and
+  may mount only Secrets, ConfigMaps and projected volumes, under `/etc/issuer/`
+  or at the ServiceAccount token path. A webhook that injects a sidecar or
+  variables into these pods breaks those rules; exclude the issuer namespace
+  from it. The policy warns and writes audit annotations; it doesn't refuse pods
+  yet. `spec.verified` is empty until the verifier promotes the first release,
+  and until then the policy warns about any pod that should be listed, which is
+  not a sign of misuse.
 - A ValidatingAdmissionPolicy and binding
   `allodium-updater-state-fence.<updater_namespace>` (cluster-scoped) that
   protect the release applier's record, the `PlatformState` in
@@ -97,31 +115,41 @@ control-plane credential.
   pinned updater image, whoever creates it. Init and debug containers count
   too. A webhook that injects a sidecar or an init container must exclude this
   namespace, or Kubernetes refuses the updater's pods.
-- A ServiceAccount `release-applier` in `updater_namespace`, with a Role of the
-  same name there and in each of the three platform namespaces, and a
-  NetworkPolicy `allow-applier-egress`. Nothing uses this account: the module
-  runs no pod as it. In the platform namespaces it may create, change and
-  delete Deployments, StatefulSets, Jobs, CronJobs, Services, ConfigMaps,
-  PodDisruptionBudgets and NetworkPolicies, and create
-  PersistentVolumeClaims but not change or delete them. In
-  `updater_namespace` it reads releases, approvals, the image list and the
-  install settings, and writes only its own `PlatformState` and Events. It has
-  no access to Secrets, Roles, ServiceAccounts or Ingresses, and can't create
-  pods directly or open a shell in one. `files/updater-rbac.json` has the exact
-  rules.
+- Two ValidatingAdmissionPolicies and bindings (cluster-scoped) that refuse
+  what the release applier may not write: the applier fence, which lets it
+  change only the platform's own objects and run only images that signed
+  releases or `updater_extra_allowed_digests` list, and the NetworkPolicy
+  fence, which lets it write only rules between pods, never one that names an
+  address. Another policy warns about a pod in those namespaces whose image is
+  in neither list. The outputs give their names.
+- Three ServiceAccounts in `updater_namespace`, each with only the rights it
+  needs. `files/updater-rbac.json` has the exact rules.
+  - `release-verifier` reads the platform namespaces, and writes the releases
+    it checked and the list of allowed images in its own.
+  - `await-install` may read one object, the `PlatformState`.
+  - `release-applier` installs the platform. In the platform namespaces it may
+    create, change and delete Deployments, StatefulSets, Jobs, CronJobs,
+    Services, ConfigMaps, PodDisruptionBudgets and NetworkPolicies, and create
+    PersistentVolumeClaims but not change or delete them. In `updater_namespace`
+    it reads releases, approvals, the image list and the install settings, and
+    writes only its own `PlatformState` and Events. It has no access to Secrets,
+    Roles, ServiceAccounts or Ingresses, and can't create pods directly or open
+    a shell in one. It can run a workload that mounts a Secret of its namespace,
+    as the platform's own workloads do.
 - A ClusterRole and ClusterRoleBinding `allodium-gateway-tokenreview-<compute
   namespace>` (cluster-scoped) that let the auth gateway create TokenReviews
   and nothing else. The gateway uses them to check the token each warehouse
   presents when it fetches its access rules. The warehouses run as a
   ServiceAccount, `allodium-warehouse`, that holds no permissions.
-- A ClusterRole and ClusterRoleBinding `allodium-issuer-tokenreview-<issuer
-  namespace>` (cluster-scoped) that let the data-plane issuer create
-  TokenReviews and nothing else, to verify the gateway's projected
-  ServiceAccount token on `/internal/machine-token`. Service-account secrets
-  are generated in-cluster by the issuer chart's pre-install/pre-upgrade hook
-  Job, which writes only salted hashes into `Secret/issuer-service-accounts`
-  in `issuer_namespace` and creates a one-time `Secret/issuer-sa-secret-<client_id>`
-  for the operator to read once and delete (never entering Terraform state).
+- A ClusterRole and ClusterRoleBinding
+  `allodium-issuer-tokenreview-<issuer namespace>` (cluster-scoped) that let the
+  data-plane issuer create TokenReviews and nothing else, to verify the
+  gateway's projected ServiceAccount token on `/internal/machine-token`.
+  Service-account secrets are generated in-cluster by a Job of the release,
+  which writes only salted hashes into `Secret/issuer-service-accounts` in
+  `issuer_namespace` and creates a one-time
+  `Secret/issuer-sa-secret-<client_id>` for the operator to read once and delete
+  (never entering Terraform state).
 - A namespaced Role and RoleBinding `issuer-event-writer` in
   `issuer_namespace` on the same `issuer` ServiceAccount that let the
   data-plane issuer create Kubernetes `Event` objects in `issuer_namespace`
@@ -135,16 +163,14 @@ control-plane credential.
   register with your control-plane workspace.
 - Generated passwords for the Postgres roles Polaris, the query log and the
   gateway's access-rule store connect as, each created once inside the cluster
-  by the storage chart's pre-install/pre-upgrade hook (using its own
-  narrowly-scoped ServiceAccount `postgres-role-secrets` in the storage
-  namespace, never in Terraform state), each in a Secret (key `password`):
-  `polaris-db-password`, `query-log-writer-password` and
-  `access-rules-verifier-password` in both namespaces,
-  `query-log-reader-password` and `query-log-maintainer-password` in the
-  storage namespace only. Those Secrets are kept across upgrades and Helm
-  uninstalls (like the Postgres PVC) and deleted when the namespaces are
-  destroyed. The admin password (`postgres_password`) is only in the storage
-  namespace.
+  by a Job of the release (using its own narrowly-scoped ServiceAccount
+  `postgres-role-secrets` in the storage namespace, never in Terraform state),
+  each in a Secret (key `password`): `polaris-db-password`,
+  `query-log-writer-password` and `access-rules-verifier-password` in both
+  namespaces, `query-log-reader-password` and `query-log-maintainer-password` in
+  the storage namespace only. Those Secrets are kept across upgrades (like the
+  Postgres PVC) and deleted when the namespaces are destroyed. The admin
+  password (`postgres_password`) is only in the storage namespace.
 - A Secret `object-store-credentials` in the compute namespace holding
   `s3_access_key` and `s3_secret_key`. Polaris reads them from it, and so
   does Trino in `catalog_only` mode; Spark never does. See "Storage
@@ -161,63 +187,70 @@ control-plane credential.
   start, so after you change the bundle, restart the agent in the compute
   namespace.
 - A Secret `issuer-jwks-ca-cert` (key `ca.crt`, public CA certificate only)
-  mirrored in-cluster into both the compute and storage namespaces by the
-  issuer release's pre-install/pre-upgrade hook Job (Terraform never reads
-  the issuer's CA or Secrets). Every token verifier (the gateway, Polaris, the
-  Trino warehouses, the Spark Connect drivers, and the query-log reader)
-  trusts only this private CA when fetching the issuer's key set.
+  mirrored in-cluster into both the compute and storage namespaces by a Job of
+  the release (Terraform never reads the issuer's CA or Secrets). Every token
+  verifier (the gateway, Polaris, the Trino warehouses, the Spark Connect
+  drivers, and the query-log reader) trusts only this private CA when fetching
+  the issuer's key set.
 - Only when `tool_gateway_ca_bundle` is set: a ConfigMap `tool-gateway-ca`
   (key `ca.crt`) in the compute namespace holding that CA bundle, mounted
   read-only into the tool containers only. A ConfigMap, not a Secret: it
   holds public certificates only.
-- Only when `image_registry_credentials` is set: a Secret `image-pull` of
-  type `kubernetes.io/dockerconfigjson` in each namespace, holding those
+- Only when `image_registry_credentials` is set: a Secret `image-pull` of type
+  `kubernetes.io/dockerconfigjson` in each of the four namespaces, holding those
   pull credentials. See "Using a private mirror" below.
-- Not the cluster's CRDs (`clusterspecs.lakehouse.allodium.dev` and
-  `tenantspecs.lakehouse.allodium.dev`) after the first install. They are
-  shared by every tenant on the cluster; the `modules/crds` submodule applies
-  and upgrades them. See "Cluster CRDs and upgrades" below.
+- Not the cluster's CRDs. They are shared by every tenant on the cluster, and
+  neither this module nor the updater installs them: the `modules/crds`
+  submodule applies and upgrades them. See "Cluster CRDs and upgrades" below.
 
-Both charts are pulled from an OCI registry (`chart_registry`) at a pinned
-version (`chart_version`) — never a local chart tree, so this module has no
-filesystem dependency on anything outside itself.
+This module reads no file outside its own directory. The releases come from
+`updater_feed_url`, with the charts they consist of, and their images from a
+container registry.
 
 ## Requirements
 
 - Terraform 1.7 or newer.
-- Kubernetes 1.30 or newer. The compute and agent charts declare
-  `kubeVersion: ">=1.30.0-0"`, because the Spark admission policy is a
-  ValidatingAdmissionPolicy (`admissionregistration.k8s.io/v1`), GA in 1.30.
-  On an older cluster Helm refuses the compute release, so the apply fails
-  before anything runs, rather than running Spark without the policy.
+- The `kubernetes` provider, `~> 2.27`. The module needs no other.
+- Kubernetes 1.30 or newer. The module's admission policies are
+  ValidatingAdmissionPolicies (`admissionregistration.k8s.io/v1`), GA in 1.30.
+  An older cluster doesn't have that API, so the module can't be planned on it.
+- The cluster's CRDs, applied before this module is planned. See "First
+  install" below.
 - If your cluster injects sidecars or init containers into pods (a service
-  mesh, for example), exclude the issuer namespace: its pods may run nothing
-  that is injected (see `allodium-updater-pod-fence` above). Exclude the
-  storage and compute namespaces too, or make sure what it injects meets their
-  Pod Security level: Kubernetes refuses a pod that doesn't.
-  Always exclude `updater_namespace`: a pod there that runs any image but the
-  pinned updater image is refused.
-- The credentials Terraform's Helm and Kubernetes providers use must be able
-  to create namespaces, ValidatingAdmissionPolicies and their bindings, and
-  ClusterRoles and ClusterRoleBindings, all cluster-scoped. To bind the
+  mesh, for example), exclude these namespaces from it:
+  - `updater_namespace`, always: a pod there that runs any image but the
+    pinned updater image is refused.
+  - `issuer_namespace`: its pods may run nothing that is injected (see
+    `allodium-updater-pod-fence` above).
+  - `compute_namespace`: see the last point of this list.
+
+  Exclude `storage_namespace` too, or make sure what is injected there meets
+  its Pod Security level, and list the sidecar's image digest in
+  `updater_extra_allowed_digests`. Otherwise every pod that gets the sidecar is
+  reported as running an image that no release lists.
+- The credentials Terraform's Kubernetes provider uses must be able to create,
+  change and delete namespaces, ValidatingAdmissionPolicies and their bindings,
+  PriorityClasses, and ClusterRoles and ClusterRoleBindings, all cluster-scoped.
+  In the four namespaces they must be able to do the same with ServiceAccounts,
+  Roles, RoleBindings, Secrets, ConfigMaps, NetworkPolicies, Ingresses,
+  ResourceQuotas, Deployments, Jobs and the `ImageAllowList`, and to read and
+  list `PlatformStates`. They must be able to list `customresourcedefinitions`
+  (`apiextensions.k8s.io`), cluster-wide, for the check of the CRDs. To bind the
   gateway's role, Kubernetes also requires those credentials to hold what it
-  grants (`create` on `tokenreviews.authentication.k8s.io`), or the `bind`
-  verb on it. The same holds for the gateway's ClusterSpec role (`get`,
-  `list` and `watch` on `clusterspecs.lakehouse.allodium.dev`), which the
-  credentials already hold when they can create the agent's Role.
-  It holds for the Roles of the two updater ServiceAccounts too: the
-  credentials need the rights in `files/updater-rbac.json`, or the `escalate`
-  verb on Roles and the `bind` verb on these. A cluster administrator has all
-  of this.
+  grants (`create` on `tokenreviews.authentication.k8s.io`), or the `bind` verb
+  on it. The same holds for the gateway's ClusterSpec role (`get`, `list` and
+  `watch` on `clusterspecs.lakehouse.allodium.dev`), which the credentials
+  already hold when they can create the agent's Role. It holds for the Roles of
+  the three updater ServiceAccounts too, and for every other Role the module
+  creates: the credentials need the rights those Roles grant (the updater's are
+  in `files/updater-rbac.json`), or the `escalate` and `bind` verbs on Roles. A
+  cluster administrator has all of this.
 - No operator in the cluster that may create pods, Deployments, tokens or
   Secrets in every namespace, unless you trust it like a cluster
   administrator. The module gives nobody else access to the updater's
   accounts, but such an operator can act as them. The External Secrets
   Operator's chart gives it these rights by default; limit it to the
   namespaces and accounts it needs.
-- The credentials the Kubernetes provider uses must be able to list
-  `customresourcedefinitions` (`apiextensions.k8s.io`), cluster-wide, for the
-  CRD schema check (see "Cluster CRDs and upgrades" below).
 - A CNI that enforces NetworkPolicy, including egress policy on traffic from
   a pod to its own node. Without that, every pod in the data plane can reach
   any service listening on its node's address, such as the kubelet, and the
@@ -261,17 +294,20 @@ filesystem dependency on anything outside itself.
 ```hcl
 # Once per cluster, before any tenant: see "Cluster CRDs and upgrades".
 module "crds" {
-  source  = "allodium-co/allodium-dataplane/kubernetes//modules/crds"
-  version = "0.1.0"
+  source = "https://github.com/allodium-co/dataplane/releases/download/vX.Y.Z/allodium-data-plane-module-X.Y.Z.tar.gz//modules/crds?checksum=sha256:<digest>"
 }
 
 module "data_plane" {
-  source  = "allodium-co/allodium-dataplane/kubernetes"
-  version = "0.1.0"
+  source = "https://github.com/allodium-co/dataplane/releases/download/vX.Y.Z/allodium-data-plane-module-X.Y.Z.tar.gz?checksum=sha256:<digest>"
 
   depends_on = [module.crds]
 
-  chart_version = "0.1.0"
+  # The release to install first, the feed it comes from, and the root every
+  # release is verified against: see "First install".
+  release_version     = "X.Y.Z"
+  updater_feed_url    = "https://releases.example.com/stable"
+  updater_feed_cidrs  = ["198.51.100.10/32"]
+  updater_pinned_root = file("${path.module}/root.json")
 
   s3_endpoint        = "https://s3.eu-west-1.amazonaws.com"
   s3_access_key      = var.s3_access_key
@@ -295,89 +331,294 @@ module "data_plane" {
   workspace_origin = "https://acme.app.allodium.io"
   tls              = { secret_name = "lakehouse-tls" }
 }
-```
 
-Each release also publishes the module as an archive on its GitHub Release.
-Use that archive as the `source`, in place of the two `source` and `version`
-pairs above:
-
-```hcl
-module "crds" {
-  source = "https://github.com/allodium-co/dataplane/releases/download/vX.Y.Z/allodium-data-plane-module-X.Y.Z.tar.gz//modules/crds?checksum=sha256:<digest>"
-}
-
-module "data_plane" {
-  source = "https://github.com/allodium-co/dataplane/releases/download/vX.Y.Z/allodium-data-plane-module-X.Y.Z.tar.gz?checksum=sha256:<digest>"
-
-  # ... the inputs above ...
+output "installed_release" {
+  value = module.data_plane.installed_release
 }
 ```
 
-See "Versioning" for the digest and the signature.
+The `source` is the module archive that each release publishes on its GitHub
+Release. Put its version and SHA-256 in both places; "Versioning" says where the
+digest comes from and how to check the signature.
 
-This module does not configure the `helm` or `kubernetes` providers itself —
-configure both yourself, pointed at the cluster you want the data plane
-installed into, before calling the module. For example:
+This module does not configure the `kubernetes` provider itself. Configure it in
+your root module, pointed at the cluster you want the data plane installed into:
 
 ```hcl
 provider "kubernetes" {
   config_path = "~/.kube/config"
 }
-
-provider "helm" {
-  kubernetes {
-    config_path = "~/.kube/config"
-  }
-}
 ```
+
+## First install
+
+You need five things from the release you install and the feed it is published
+on:
+
+| Input | Where it comes from |
+|---|---|
+| `release_version` | The release to install first, such as `1.2.3`. It must be in the feed, on the channel `updater_channel` names (`stable` by default). Use the module archive of that release or of a newer one. |
+| `updater_feed_url` | The base URL of the signed release feed. |
+| `updater_feed_cidrs` | The addresses the feed's host resolves to. A published feed lists them in `egress-cidrs.json` at its base URL. The updater can reach nothing else outside the cluster, apart from the API server, so an address that is missing here stops installs and upgrades. |
+| `updater_pinned_root` | The feed's first root of trust, the file `metadata/1.root.json` under its base URL. Save it as `root.json` beside your root module and pass its content with `file()`. |
+| `updater_image` | The updater's own image. Leave it out when you use the module archive of a release, which names the image built with it in `files/release.json`. Set it when you pull that image from a mirror, or use the module from a git checkout, which names none. |
+
+Whoever holds the keys in the pinned root decides what runs in your data plane.
+So compare the file's SHA-256 with the one published for the feed, which you get
+from another place than the feed itself:
+
+```bash
+curl -fsSL -o root.json "<updater_feed_url>/metadata/1.root.json"
+shasum -a 256 root.json
+curl -fsSL "<updater_feed_url>/egress-cidrs.json"
+```
+
+For a test install there is a public staging feed:
+`https://allodium-co.github.io/releases/staging`. The SHA-256 of its root is
+`d40f58e79c25878983fbfe8ea287667cc7a4985fc55e775f646309177766b09a`. A staging
+root doesn't require a proof that each release was logged publicly, so the
+updater installs under it only with `updater_allow_unenforced_sigsum = true`.
+Leave that at `false` for a data plane that holds real data.
+
+### Two applies on a new cluster
+
+```bash
+terraform init
+terraform apply -target=module.crds
+terraform apply
+```
+
+The first apply installs the CRDs. Terraform can't plan the rest before they
+exist, because the module creates and reads objects of those kinds. It is needed
+once per cluster. Later, with `depends_on = [module.crds]`, one apply is enough,
+also when the CRDs change.
+
+Some inputs name a Secret that you create yourself, in a namespace that the
+module creates. For those, apply the namespaces together with the CRDs, create
+the Secrets, and then run the second apply:
+
+```bash
+terraform apply -target=module.crds \
+  -target=module.data_plane.kubernetes_namespace.pl_compute \
+  -target=module.data_plane.kubernetes_namespace.pl_issuer
+```
+
+| Input | Namespace the Secret belongs in |
+|---|---|
+| `tls.secret_name` | `compute_namespace`, and `issuer_namespace` under the same name, unless `issuer_tls_secret_name` names another one there |
+| `tools_tls_secret_name` | `compute_namespace` |
+| `idp.client_secret_ref` | `issuer_namespace` |
+| `issuer_signing_key_secret_name` | `issuer_namespace` |
+| `query_log_exporter_env` | `compute_namespace` |
+
+### What the apply waits for
+
+The second apply ends when a release is installed, or fails with the reason the
+updater gives. It waits up to 25 minutes for that answer, and up to 35 when the
+pod that waits can't start. A longer `updater_watch_period` adds its extra time
+to both. When the updater can't go on and nothing changes for three minutes, the
+apply ends early.
+
+The updater installs `release_version` at once, whatever `update_policy` says.
+Only with `approve`, or with `updater_cosign_public_keys` set, does it first
+wait for a `ReleaseApproval` (see "Approving a release" below). Create it while
+the apply waits.
+
+A failed apply says `No release is installed`, then the updater's state:
+
+- **`Blocked`**: something has to change first, such as a feed or an image that
+  can't be reached, or a node without room. Fix what the message names. The
+  updater tries again by itself every 30 seconds, also after Terraform gave up.
+  Apply again to wait for it.
+- **`Failed`**: the release didn't install, for example because one of its Jobs
+  failed. The updater doesn't try it again by itself. Fix the cause, tell the
+  updater to try again, and then apply again:
+
+  ```bash
+  kubectl -n <updater_namespace> annotate platformstate platform \
+    lakehouse.allodium.dev/retry="$(date +%s)" --overwrite
+  ```
+
+  You don't need the annotation when the fix is another `release_version`, or a
+  changed input that the platform is installed with.
+- **Anything else**, such as `Applying`: it wasn't done in time. Apply again,
+  and the apply waits again.
+
+`docs/RELEASE-SIGNING.md` in the dataplane repository explains each reason,
+under "When an update does not go well".
+
+## The updater
+
+### Which releases it installs
+
+After the first install the updater reads the feed every
+`updater_poll_interval`. `update_policy` decides which newer releases it
+installs by itself:
+
+| `update_policy` | A patch, such as 1.2.5 to 1.2.6 | Any other newer release |
+|---|---|---|
+| `patch-auto` (default) | By itself, after `updater_soak` (72 hours) | After you approve it |
+| `auto` | By itself, after `updater_soak` | By itself, after `updater_minor_soak` (168 hours) plus the delay the release sets for `updater_ring` |
+| `approve` | After you approve it | After you approve it |
+| `manual` | Only when `release_version` names it | Only when `release_version` names it |
+
+So with the default, fixes reach your data plane without you doing anything,
+three days after the updater first saw them, at any time of day. An upgrade can
+restart parts of the platform. To choose the moment yourself, use `approve` or
+`manual`.
+
+Under every policy:
+
+- A release with a migration that can't be undone, which your install doesn't
+  have yet, needs your approval.
+- A release that needs approval also waits `updater_soak` plus the ring delay,
+  counted from when the updater first verified it. `skipSoak` in the approval
+  ends that wait. Under `manual` nothing waits.
+- A lower version than the installed one is never installed.
+- With `updater_cosign_public_keys` set, every release also needs a
+  `ReleaseApproval` signed with one of those keys. Keep the one of the installed
+  release: it is checked again when you change settings.
+
+`release_version` has no effect after the first install, except under `manual`.
+
+### Approving a release
+
+List the releases the updater has checked, and read what the approval has to
+name from the one you want:
+
+```bash
+kubectl -n <updater_namespace> get releases.lakehouse.allodium.dev
+kubectl -n <updater_namespace> get releases.lakehouse.allodium.dev <name> \
+  -o jsonpath='{.status.version}{"\n"}{.status.digest}{"\n"}{.status.pinnedRootFingerprint}{"\n"}'
+```
+
+Then create the approval with `kubectl apply`:
+
+```yaml
+apiVersion: lakehouse.allodium.dev/v1alpha1
+kind: ReleaseApproval
+metadata:
+  name: approve-1.3.0
+  namespace: allodium-dataplane-updater # updater_namespace
+spec:
+  version: "1.3.0"
+  digest: "sha256:<from the release>"
+  pinnedRootFingerprint: "sha256:<from the release>"
+  # skipSoak: true     # install it without waiting
+```
+
+An approval can't be changed after you create it, only deleted. Whoever may
+create one decides what is installed, so give that right to administrators only.
+
+### Following an upgrade
+
+Only the first install makes Terraform wait. After that, `terraform apply`
+returns when Terraform's own objects are changed, and the updater does the rest
+in the cluster. So under `manual`, an apply that raises `release_version`
+returns before the upgrade is done. To see how it goes:
+
+```bash
+kubectl -n <updater_namespace> get platformstate platform
+```
+
+`Applied` is the installed release and `Target` the one being installed. `Phase`
+is `Applying` during an upgrade and `Idle` when there is nothing to do.
+`Blocked` and `Failed` mean what they mean for a first install;
+`.status.message` says what is wrong. To wait for a version:
+
+```bash
+kubectl -n <updater_namespace> wait platformstate/platform \
+  --for=jsonpath='{.status.applied.version}'=1.3.0 --timeout=30m
+```
+
+The output `installed_release` gives the installed version too, as of the last
+apply or `terraform apply -refresh-only`. During an upgrade, and after a failed
+one, it is the release before it.
+
+After the last step the updater watches the platform for `updater_watch_period`,
+five minutes by default, before it records the release as installed. When an
+upgrade fails, the updater puts the previous release back, unless the failed one
+made a change that the previous one can't run with, or
+`updater_automatic_rollback` is `false`. It then waits for a newer release.
+
+### Changing settings
+
+The same holds for an input that the platform is installed with, such as
+`s3_access_key` or `query_history_retention_months`. After the apply, the
+updater sees the new value within about half a minute, installs the current
+release again with it, setup Jobs included, and watches the platform. When this
+document says that something happens after an apply, it is this. A value the
+platform can't run with doesn't fail the apply: it shows in the `PlatformState`.
+
+PersistentVolumeClaims are the exception. The updater creates a claim that is
+missing and never changes one that exists. So `storage_class`,
+`postgres_storage_size`, `query_log_storage_class` and
+`query_log_queue_size_gib` have to be right at the first install. Don't change
+them afterwards: the volumes stay as they are, and Kubernetes refuses the change
+to PostgreSQL's StatefulSet, so the updater can't install anything until you set
+the old value back.
+
+### Upgrading the module
+
+The updater's own image, its rights and the admission policies come from this
+module, so they change only when you apply a newer version of it. A release can
+require a minimum version of the module or of the CRDs. It is then `Blocked`,
+and its message says so. Put the newer version in the `source` of both modules
+and apply.
+
+### Moving to another feed
+
+Every release is verified against the root you pin, so `updater_feed_url` may
+point at your own copy of the feed without a new root. Moving to a feed with an
+unrelated root, such as from staging to production, changes
+`updater_pinned_root` as well and may need `updater_reset_floor_for_root`: see
+"Changing the root an install pins" in `docs/RELEASE-SIGNING.md`.
+
+## Removing the data plane
+
+`terraform destroy` deletes the four namespaces and everything in them: the
+platform, your users' warehouses, clusters and notebooks, the PostgreSQL with
+the catalog, the access rules and the query history, the issuer's signing key,
+and every volume claim. Whether the disks behind the claims are deleted too
+depends on the reclaim policy of your StorageClass. Your bucket and the files in
+it stay, but without the catalog nothing says which file belongs to which table.
+Back up PostgreSQL first when you need any of it.
+
+Stop your users' warehouses, Spark clusters and notebooks before you destroy.
+Terraform removes the NetworkPolicies and the permissions before the namespaces
+are gone, so for that time your users' code would run without them.
+
+When `modules/crds` is in the same root, `terraform destroy` also deletes the
+CRDs, and with them the warehouses and clusters of every tenant on the cluster.
+See that module's README for how to keep them.
 
 ## Cluster CRDs and upgrades
 
 The agent stores the warehouses and Spark Connect clusters your users create
-as ClusterSpec resources. Their CRD and the TenantSpec CRD are
-cluster-scoped and shared by every tenant on the cluster, so this module
-does not own them: destroying one tenant would delete every tenant's
-resources. Helm installs them with the compute chart's first install and
-never upgrades them, so a cluster keeps the schema of its first install
-until something else applies a newer one. A stale schema silently drops the
-fields a newer agent writes.
+as ClusterSpec resources, and the updater keeps its releases, approvals, image
+list and record in resources of its own. Their CRDs are cluster-scoped and
+shared by every tenant on the cluster, so this module does not own them:
+destroying one tenant would delete every tenant's resources. The updater has no
+rights on them either, and no chart installs them. A stale schema silently drops
+the fields a newer agent or updater writes.
 
 The [`modules/crds`](modules/crds/README.md) submodule applies and upgrades
 the CRDs. Apply it **once per cluster**, before the data-plane module of any
 tenant, keep it on the same version as this module, and make each tenant
-depend on it:
-
-```hcl
-module "crds" {
-  source  = "allodium-co/allodium-dataplane/kubernetes//modules/crds"
-  version = "0.2.0"
-}
-
-module "data_plane" {
-  source  = "allodium-co/allodium-dataplane/kubernetes"
-  version = "0.2.0"
-
-  # ... the tenant's inputs ...
-
-  depends_on = [module.crds]
-}
-```
+depend on it, as in "Usage" above. Whoever owns the cluster's CRDs can apply the
+files in `modules/crds/crds` with `kubectl` instead.
 
 If each tenant on a cluster has its own Terraform root, put `modules/crds`
 in a separate, cluster-level root instead, and apply it before any tenant's.
 Never put it in a root that is applied once per tenant.
 
 Each CRD carries a `lakehouse.allodium.dev/schema-revision` annotation that
-increases whenever the CRD changes. At plan time this module reads the
-revision on the cluster and compares it with the one it was built against.
-When a CRD on the cluster is older (a CRD without the annotation counts as
-revision 0), the plan fails before anything is installed, naming each stale
-CRD with its installed and required revision: upgrading would run the new
-agent against a schema that drops its new fields. Apply `modules/crds` for
-the cluster first, or have whoever owns the cluster's CRDs apply them with
+increases whenever the CRD changes. At plan time this module reads the revision
+on the cluster and compares it with the one it was built against. When a CRD is
+missing, or older than that (a CRD without the annotation counts as revision 0),
+nothing is installed and the error names each one. Apply `modules/crds` for the
+cluster first, or have whoever owns the cluster's CRDs apply them with
 `kubectl apply --server-side --force-conflicts --field-manager=allodium-dataplane-crds`.
-A CRD that is not on the cluster yet passes the check, since the compute
-chart installs the current one on its first install.
 
 With `depends_on = [module.crds]`, when the CRDs change in the same run the
 check reads them only after they are applied, so it runs at apply time
@@ -386,27 +627,14 @@ rather than at plan time.
 The module also writes the sum of the cluster's revisions to the
 `install-config` ConfigMap in `updater_namespace`, as `crd_revision`. A signed
 release states the sum it needs, and the release verifier shows a release that
-needs a higher one, or any at all while the key is missing, as `Blocked`. Its
-status names the requirement, what the release needs and what the install
-has. To unblock it, apply `modules/crds` and then this module again, both in
-the version that comes with the release.
+needs a higher one as `Blocked`. Its status names the requirement, what the
+release needs and what the install has. To unblock it, apply `modules/crds` and
+then this module again, both in the version that comes with the release.
 
 A released module also writes its own version there, as `module_version`. A
 signed release can require a minimum module version, and is `Blocked` in the
 same way while the install has a lower one or the key is missing. The key is
 missing when the module came from a git checkout rather than a release.
-
-The sum is read before the compute chart runs. If you let that chart install
-the CRDs instead of applying `modules/crds` first, the key is `0` after the
-first apply, and releases stay `Blocked` until you apply this module once more.
-
-### Upgrading from 0.1.0 or a Helm-installed cluster
-
-A cluster installed by module version 0.1.0, or by a plain `helm install` of
-the charts, already has the CRDs, without a schema revision. Before the
-first apply of `modules/crds`, import each CRD once into the state of the
-root that holds it; the submodule's README gives the [import commands](modules/crds/README.md#upgrading-a-cluster-first-installed-by-helm).
-Until then, an upgrade of this module on that cluster fails the CRD check.
 
 ## Inputs
 
@@ -414,16 +642,19 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 
 | Name | Description |
 |---|---|
-| `chart_version` | Pinned semver of the published `allodium-dataplane-compute`/`allodium-dataplane-storage` charts to install. Moves together with this module's own `version` — see below. |
+| `release_version` | Version of the release to install first, under every `update_policy`, such as `1.2.3` or `1.2.3-rc.1`, without a leading `v`. It must be published in `updater_feed_url` on `updater_channel`. Under `manual`, raise it to upgrade; under the other policies it has no effect once a release is installed. See "First install" above. |
+| `updater_feed_url` | `http(s)` base URL of the signed release feed, without a trailing slash. Every release in it is verified against `updater_pinned_root`, so it may be your own copy of the published feed. |
+| `updater_feed_cidrs` | CIDR(s) the feed's host resolves to, the only addresses outside the cluster the updater may reach apart from the API server. A published feed lists its own in `egress-cidrs.json` at its base URL. At least one entry; a wrong or stale one stops installs and upgrades. |
+| `updater_pinned_root` | Content of the feed's `metadata/1.root.json`, e.g. `file("${path.module}/root.json")`: the TUF root that every release is verified against. Compare its SHA-256 with the published one first. See "First install" above. |
 | `s3_endpoint` | URL of your S3-compatible object store, `scheme://host[:port]` with no path (e.g. `https://s3.eu-west-1.amazonaws.com`, `http://10.0.20.15:9000`). Use `http` only for a store reached over a private network: credentials and table data then cross it unencrypted. |
 | `s3_access_key` | Access key ID for the object store, with read and write access to the bucket. Polaris always uses it; the Trino warehouses only in `catalog_only` mode. The Spark Connect clusters never do: they use `spark_s3_access_key`. In `vended` mode Polaris uses it to request table-scoped credentials, so it must be allowed STS AssumeRole on the store. Changing it restarts Polaris, which interrupts catalog requests for a few seconds. Sensitive; must not be empty. |
 | `s3_secret_key` | Secret access key for `s3_access_key`. Sensitive; must not be empty. |
 | `s3_bucket` | Existing bucket that holds this data plane's tables; the catalog's warehouse location is `s3://<s3_bucket>`. A valid S3 bucket name: 3-63 characters of `a-z`, `0-9`, `.` and `-`. |
 | `object_store_cidrs` | CIDR(s) the `s3_endpoint` host resolves to, each address as `/32` (IPv4) or `/128` (IPv6), or your provider's published ranges. At least one entry. See "Egress" below. |
-| `postgres_password` | Password of the Postgres admin (superuser) role, `pgadmin`. Only the storage chart's setup Job connects with it; Polaris and the query-log service connect as their own roles with generated passwords, and nothing in the compute namespace holds this one. Postgres takes it once, when it initialises its volume, and every storage upgrade logs in with it, so changing it later fails the upgrade: first set the new password on the role yourself (`ALTER ROLE pgadmin PASSWORD '…'` as `pgadmin` in the Postgres pod), then apply. Sensitive. |
+| `postgres_password` | Password of the Postgres admin (superuser) role, `pgadmin`. Only the Postgres setup Job connects with it; Polaris and the query-log service connect as their own roles with generated passwords, and nothing in the compute namespace holds this one. Postgres takes it once, when it initialises its volume, and the setup Job of every install logs in with it, so changing it here alone fails the next one: first set the new password on the role yourself (`ALTER ROLE pgadmin PASSWORD '…'` as `pgadmin` in the Postgres pod), then apply. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
 | `control_plane_cidrs` | CIDR(s) of the control plane's gRPC endpoint (`control_plane_endpoint`). Only the reconciler agent may reach these CIDRs; no compute workload or token verifier does. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
-| `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent, the Polaris bootstrap Job, Spark Connect drivers, the auth gateway (to check warehouse identity tokens) and the data-plane issuer (to emit break-glass Warning Events in `issuer_namespace`) may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6). On a managed cluster whose endpoint addresses can change, list the narrowest range that holds only the API endpoint, such as GKE's control-plane range or, on EKS, subnets you dedicate to the cluster's control-plane network interfaces. Never a range shared with nodes or other workloads: drivers run your users' code, which could then reach anything listening on those ports in it. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
+| `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the updater, the agent, the Jobs that create Secrets, Spark Connect drivers, the auth gateway (to check warehouse identity tokens) and the data-plane issuer (to emit break-glass Warning Events in `issuer_namespace`) may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6). On a managed cluster whose endpoint addresses can change, list the narrowest range that holds only the API endpoint, such as GKE's control-plane range or, on EKS, subnets you dedicate to the cluster's control-plane network interfaces. Never a range shared with nodes or other workloads: drivers run your users' code, which could then reach anything listening on those ports in it. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
 | `jwt_audience` | Audience (`aud`) the access tokens minted by the in-cluster issuer must carry for this data plane. Must not be empty. |
@@ -436,23 +667,21 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 
 | Name | Default | Description |
 |---|---|---|
-| `chart_registry` | `ghcr.io/allodium-co/dataplane/charts` | OCI registry + path hosting the published charts, no `oci://` prefix. One value is right for every install; override only to pull from a private mirror. |
 | `s3_region` | `us-east-1` | Region the object store expects in signed requests, e.g. `eu-west-1`. Most S3-compatible stores accept the default. Must not be empty or contain whitespace. |
 | `storage_credential_mode` | `vended` | How the Trino warehouses get access to table files. `vended`: the warehouses hold no key, and Polaris vends each query credentials scoped to its tables; needs STS AssumeRole on the store. `catalog_only`: for stores without STS (e.g. Cloudflare R2, Backblaze B2), and weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide key, so file reads are not scoped. See "Storage credentials" below. |
 | `s3_sts_endpoint` | `""` (on AWS `https://sts.<s3_region>.amazonaws.com`, elsewhere STS at `s3_endpoint`) | STS endpoint Polaris calls in `vended` mode, when the store's STS does not answer at `s3_endpoint`. `scheme://host[:port]`, no path. Its host must resolve within `object_store_cidrs`; its port is opened alongside `s3_endpoint`'s. Refused in `catalog_only` mode. |
 | `s3_role_arn` | `""` | IAM role Polaris assumes to vend credentials, e.g. `arn:aws:iam::123456789012:role/acme-lakehouse-polaris`. Required on AWS in `vended` mode; the role must read and write the bucket, and `s3_access_key` must be allowed to assume it. Refused in `catalog_only` mode. |
 | `catalog_admin_group` | `""` | **Deprecated**, removed in a later release: leave it empty. Grant `catalog:admin` through `idp_mapping.catalog_admin_subjects` or `idp_mapping.role_bindings` instead. Until then this input is still honoured beside that role: when set, the members of this IdP group also administer the catalog (e.g. `lakehouse-admins`). 1-64 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit; `service_admin`, `ALL`, `trino-catalog-reader` and `spark-catalog-writer` are refused. See "Catalog administrator" below. |
 | `drop_with_purge` | `true` | Whether a `DROP TABLE` may purge, which is the only way SQL engines drop a table: it then deletes the table's files. `false` refuses every `DROP TABLE` sent through a warehouse; views can be dropped either way. See "Dropping tables and views" below. |
-| `postgres_storage_size` | `50Gi` | Postgres PVC size. |
-| `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs: Postgres, the issuer's Valkey AOF volume, the query-log Collector queue and the per-user tool volumes. |
-| `storage_namespace` | `allodium-dataplane-storage` | Namespace created for the storage chart (Postgres). A DNS-1123 label; must differ from `compute_namespace` and `issuer_namespace`. |
-| `compute_namespace` | `allodium-dataplane-compute` | Namespace created for the compute chart (Polaris, the agent, the auth gateway and your users' Trino warehouses and Spark Connect clusters). A DNS-1123 label; must differ from `storage_namespace` and `issuer_namespace`. |
-| `issuer_namespace` | `allodium-dataplane-issuer` | Namespace created for the issuer chart (the in-cluster token issuer, its ES256 signing key and its private-CA JWKS endpoint). A DNS-1123 label; must differ from `compute_namespace` and `storage_namespace`. |
+| `postgres_storage_size` | `50Gi` | Size of the volume claim for Postgres. Fixed at the first install: see "Changing settings" above. |
+| `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs: Postgres, the issuer's Valkey AOF volume, the query-log Collector queue and the per-user tool volumes. Fixed at the first install: see "Changing settings" above. |
+| `storage_namespace` | `allodium-dataplane-storage` | Namespace created for Postgres and the query-log reader. A DNS-1123 label; must differ from `compute_namespace` and `issuer_namespace`. |
+| `compute_namespace` | `allodium-dataplane-compute` | Namespace created for the compute part (Polaris, the agent, the auth gateway and your users' Trino warehouses and Spark Connect clusters). A DNS-1123 label; must differ from `storage_namespace` and `issuer_namespace`. |
+| `issuer_namespace` | `allodium-dataplane-issuer` | Namespace created for the issuer (the in-cluster token issuer, its ES256 signing key and its private-CA JWKS endpoint). A DNS-1123 label; must differ from `compute_namespace` and `storage_namespace`. |
 | `issuer_tls_secret_name` | `""` (`tls.secret_name`) | Optional `kubernetes.io/tls` Secret in `issuer_namespace` holding the certificate for `login.<dataplane_domain>` when using customer-managed TLS (`tls.secret_name`). Empty reuses `tls.secret_name`; leave empty with `tls.cert_manager`. |
 | `tools_tls_secret_name` | `""` (`tls.secret_name`) | Optional `kubernetes.io/tls` Secret in `compute_namespace` holding the certificate for `*.<tools_domain>` when using customer-managed TLS (`tls.secret_name`). Empty reuses `tls.secret_name`, whose certificate must then cover `*.<tools_domain>` too. Refused with `tls.cert_manager`, which issues one certificate for both, and when `tools_domain` equals `dataplane_domain`. See "Tools domain" below. |
-| `issuer_signing_key_secret_name` | `""` (generated in-cluster) | Optional existing Secret in `issuer_namespace` holding the ES256 signing key under `active.pem` (and optional `*.pub.pem` overlap keys during rotation). Empty lets the issuer generate, preserve and rotate `Secret/issuer-signing-keys` in-cluster with zero private keys in Helm releases or Terraform state. See "Issuer signing key custody and rotation" below. |
+| `issuer_signing_key_secret_name` | `""` (generated in-cluster) | Optional existing Secret in `issuer_namespace` holding the ES256 signing key under `active.pem` (and optional `*.pub.pem` overlap keys during rotation). Empty lets the issuer generate, preserve and rotate `Secret/issuer-signing-keys` in-cluster, with no private key in Terraform state. See "Issuer signing key custody and rotation" below. |
 | `issuer_signing_key_rotation` | `{ enabled = true, schedule = "*/10 * * * *", max_key_age = "2160h", publish_wait = "20m", retire_wait = "75m" }` | Automatic in-cluster ES256 signing key rotation via CronJob for the issuer-managed key (ignored when `issuer_signing_key_secret_name` is set). Set `enabled = false` to disable scheduled rotation while keeping manual `kubectl exec` rotation available. See "Issuer signing key custody and rotation" below. |
-| `issuer_image` | `""` (published image) | Image for the in-cluster token issuer, as one full reference, to pull from a mirror or run a local build: `registry.example.com/allodium/issuer@sha256:<digest>`. Empty uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/issuer`). |
 | `idp_mapping` | `{}` (fail closed) | Customer-held mapping from upstream IdP groups and subjects to Allodium Polaris groups (`groups`), data-plane roles (`role_bindings.by_group`, `role_bindings.by_subject`), catalog admin subjects (`catalog_admin_subjects`), and service-account bindings (`service_accounts`). Stored in ConfigMap `issuer-idp-mapping` in `issuer_namespace`, outside the agent's Role. Validated at plan time and on issuer load/reload: Allodium group names must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and cannot be `service_admin`, `ALL`, `trino-catalog-reader`, or `spark-catalog-writer`; roles must come from the data-plane role enum; and `service_accounts` keys must match `svc-<name>` and cannot grant `workspace:admin` or `catalog:admin`. |
 | `idp` | `null` | Upstream OIDC identity provider for the in-cluster issuer: `{ issuer, client_id, client_secret_ref = { name, key }, ca_bundle, preset, hosted_domain, subject_claim, username_claim, groups_claim, scopes, egress_cidrs, egress_ports, egress_proxy }`. `client_secret_ref` names an existing Secret in `issuer_namespace` (never defaulted). `preset` is `generic`, `entra`, `okta`, or `google`; `hosted_domain` is required when `preset = "google"`. Requires `egress_cidrs` or `egress_proxy` under default-deny egress. Null leaves interactive sign-in off (endpoints fail closed). |
 | `agent_id` | `""` (defaults to `workspace_id`) | Stable identifier for this agent instance; override only when running multiple agent instances against one workspace. |
@@ -461,9 +690,6 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `spark_s3_access_key` | `""` | Spark's own access key ID, with read and write access to the bucket. Required when `spark_enabled` is `true`, and must differ from `s3_access_key`. With `spark_enabled = false`, a key set here is Spark's retired key: rules are refused until the object store refuses it. Sensitive. |
 | `spark_s3_secret_key` | `""` | Secret access key for `spark_s3_access_key`. Set both or neither. Sensitive. |
 | `spark_executor_quota` | `{ pods = 20, cpu = "40", memory = "160Gi" }` | Cap on the Spark executor pods all of your users' Spark Connect clusters hold at once, as `{ pods, cpu, memory }`. It covers the whole data plane, not each cluster. Your users' code in the Spark drivers starts the executors, so the cap bounds the compute it can claim on your cluster and your cloud bill. When it is reached, further executors are refused, and Spark jobs run with fewer executors or wait for running ones to finish, and the cluster's status says the quota is full. A cluster whose single executor needs more CPU or memory than the whole quota is refused, with a status saying so. Spark drivers, Trino warehouses and tool sessions are not counted. Every executor sets its CPU and memory requests equal to its limits. `cpu` and `memory` are Kubernetes quantities, e.g. `"500m"` or `"12.5"` CPU, `"512Mi"` memory; `pods` is a whole number of at least 1. |
-| `agent_image` | `{}` (published image) | Image for the agent, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/allodium-agent` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/allodium-agent`), without a tag or digest, and `tag` to pin a different version. |
-| `spark_image` | `{}` (published image) | Image for the Spark Connect clusters the agent spawns, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/spark-connect` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/spark-connect`), without a tag or digest, and `tag` to pin a different version. |
-| `tool_images` | `{}` (published images) | Images for the per-user tool sessions the agent starts, keyed by tool (`marimo` is the one tool today), each pinned by digest: `{ marimo = "registry.example.com/allodium/marimo@sha256:<digest>" }`. A tool left out uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/marimo`, pinned by the digest built from the same tag). Tags are refused: the agent's tool catalog accepts digests only. Keys are DNS labels. |
 | `tool_gateway_address` | `"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"` | `host:port` a notebook kernel dials for the gateway's public names (`wh-<id>.<dataplane_domain>`, `catalog.<dataplane_domain>`), sending the real name as SNI and Host: normally the ingress controller's in-cluster Service on 443, since `*.<dataplane_domain>` usually does not resolve inside the cluster. The port must be 443; the module rejects any other (see "Domain and TLS"). Tool pods may reach only `ingress_controller_namespace`, so the Service must run there: a Service name `<service>.<namespace>.svc[.<cluster domain>]` in any other namespace fails the plan. Set this when your controller's Service has another name or namespace, e.g. `my-ingress-controller.kube-system.svc.cluster.local:443`. An IP or another host name is not checked. Empty: the kernel resolves `*.<dataplane_domain>` itself. See "Ingress controller" below. |
 | `tool_gateway_ca_bundle` | `""` | PEM CA certificate(s) that signed the certificate for `*.<dataplane_domain>` (see `tls`), needed only when it does not chain to a public root (a private or self-signed issuer). Mounted read-only into the tool containers only, where the notebook kernel trusts it for its calls to the gateway. Public certificates only; a private key is refused. Empty: system roots. |
 | `ingress_controller_namespace` | `ingress-nginx` | Namespace your ingress controller's pods run in, e.g. `kube-system` on RKE2. The gateway admits traffic only from it, and tool pods may reach it on 443, so a wrong value drops every browser request. Both rules cover every pod in the namespace, so prefer one that holds only the controller. A DNS-1123 label. See "Ingress controller" below. |
@@ -476,24 +702,26 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `query_log_egress` | `[]` | Egress for the Collector to reach those destinations, as `[{ cidrs, ports }]` (TCP). CIDR-only, like the other egress inputs; each entry needs at least one CIDR and one port. Only the Collector gets it. |
 | `query_log_metrics_namespaces` | `[]` | Namespaces whose pods may scrape the Collector's own metrics on port 8888, e.g. your Prometheus's. Needed to alert on dropped events. |
 | `query_log_queue_size_gib` | `2` | Size of the Collector's disk-queue PVC in GiB, at least 2. Size it for the destination outage you want to ride out. |
-| `query_log_storage_class` | `""` (`storage_class`) | StorageClass for the Collector's disk-queue PVC. Empty uses `storage_class`. |
+| `query_log_storage_class` | `""` (`storage_class`) | StorageClass for the Collector's disk-queue PVC. Empty uses `storage_class`. Fixed at the first install. |
 | `query_history_retention_months` | `12` | Months of query history Postgres keeps, a whole number from 1 to 120. A row is kept at least this long and at most about a month longer, from when it was stored. See "Query history" below. |
-| `query_log_image` | `""` (published image) | Image for the query-log service and the storage chart's setup and retention Jobs, as one full reference, to pull from a mirror or run a local build: `registry.example.com/allodium/query-log@sha256:<digest>`. Empty uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/query-log`). |
 | `allow_rules_without_network_policy_enforcement` | `false` | **Test clusters only.** The gateway refuses to create row filters and column masks while a canary pod that Polaris must not admit can reach it, since that means the cluster does not enforce NetworkPolicy and the rules could be read around. `true` accepts them anyway, for a cluster whose network plugin does not enforce NetworkPolicy (such as kind's kindnet); any pod in the compute namespace can then reach Polaris and every protected table's files. Never set it on a cluster that holds real data. See "Network policies" below. |
-| `image_registry_credentials` | `{}` | Pull credentials for registries that require authentication, as `{ <registry> = { username, password } }`, keyed by the registry host with an optional port exactly as it starts an image reference (`registry.example.com`, `registry.example.com:5000`), with no scheme, path or trailing slash. Used for every image the module installs, or the agent starts, from that registry. Stored in Terraform state and in a Secret `image-pull` in each namespace. Sensitive; username and password must not be empty. See "Using a private mirror" below. |
-| `updater_namespace` | `allodium-dataplane-updater` | Namespace created for the read-only release verifier, its `Release` CRs, its pinned TUF root ConfigMap, and its `ImageAllowList` resource. Must differ from `compute_namespace`, `storage_namespace`, and `issuer_namespace`. |
-| `updater_image` | `""` (the release's image) | Image for the read-only release verifier, as one digest-pinned reference (`repository@sha256:<64 hex>`), to pull from a mirror or run a local build. Empty uses the image built with this module's release. The module in a git checkout is not a release and has no such image, so there this is required: see "Versioning" below. |
-| `updater_pinned_root` | `""` (bundled staging root) | Optional JSON-encoded signed TUF root metadata (`signed._type == "root"`). Empty uses `files/staging-root.json`, the published staging root from `https://allodium-co.github.io/releases/staging/metadata/1.root.json`. See "Release verifier" below. |
-| `updater_min_sequence` | `1` | Minimum acceptable release sequence number for rollback protection. Whole number >= 1. |
-| `update_policy` | `manual` | Which verified releases are promoted: `manual` (only `release_version`), `approve` (every release needs a `ReleaseApproval`), `patch-auto` (a patch such as 1.2.5 to 1.2.6 promotes itself, any other release needs a `ReleaseApproval`), or `auto` (every release promotes itself). Under every policy, a release with an irreversible or contract migration that the install does not have yet needs a `ReleaseApproval`, a lower version than the installed one is never promoted, and a first install takes only `release_version`. The read-only verifier performs no cluster mutations regardless of mode. |
-| `updater_soak` | `72h` | How long a patch, or a release that needs approval, waits after it was first verified before it is promoted, as a Go duration. Not applied under `manual` or to a first install. |
-| `updater_minor_soak` | `168h` | The same for every other release. |
-| `updater_feed_url` | `""` (offline mode) | Optional HTTP(S) base URL of the signed TUF release feed to poll. Empty keeps the verifier offline (allow-list reconciliation and drift scanning only) so customer installs never silently dial staging. See "Release verifier" below. |
-| `updater_feed_cidrs` | `[]` (no feed egress) | Optional IPv4/IPv6 CIDRs the release verifier and the release applier may dial to reach `updater_feed_url` under default-deny egress. For the public staging feed, use `https://allodium-co.github.io/releases/staging/egress-cidrs.json`. |
-| `updater_channel` | `stable` | Release channel the verifier tracks: `stable`, `beta`, or `dev`. |
-| `updater_image_registry` | `""` (`ghcr.io/allodium-co/dataplane`) | Registry and path first-party images are run from, e.g. `registry.example.com/allodium`. Set it when the image inputs name a mirror, so the verifier does not report every mirrored image as a change. |
-| `updater_poll_interval` | `5m` | How often the release verifier polls the feed and scans platform namespaces for image drift, as a positive Go duration. |
-| `updater_extra_allowed_digests` | `[]` | Optional list of extra `sha256:<64 hex>` image digests written into the `ImageAllowList` resource under `spec.extra`. |
+| `image_registry_credentials` | `{}` | Pull credentials for registries that require authentication, as `{ <registry> = { username, password } }`, keyed by the registry host with an optional port exactly as it starts an image reference (`registry.example.com`, `registry.example.com:5000`), with no scheme, path or trailing slash. Used for every image the data plane runs, or the agent starts, from that registry, the updater's own included. Stored in Terraform state and in a Secret `image-pull` in each of the four namespaces. Sensitive; username and password must not be empty. See "Using a private mirror" below. |
+| `updater_namespace` | `allodium-dataplane-updater` | Namespace created for the updater: the release verifier, the release applier, the pinned root, and the `Release`, `ImageAllowList` and `PlatformState` resources they keep. `ReleaseApprovals` go in it too. Must differ from `compute_namespace`, `storage_namespace`, and `issuer_namespace`. |
+| `updater_image` | `""` (the module release's image) | Image of the updater itself, as one digest-pinned reference (`repository@sha256:<64 hex>`), to pull it from a mirror or run a local build. The platform's images come from `updater_image_registry` instead. Empty uses the image built with this module's release. The module in a git checkout is not a release and names no image, so there this is required: see "Versioning" below. |
+| `updater_min_sequence` | `1` | Lowest release sequence number the updater accepts, for rollback protection. Whole number >= 1. |
+| `update_policy` | `patch-auto` | Which releases the updater installs by itself once the first one is installed: `patch-auto` (a patch such as 1.2.5 to 1.2.6, after `updater_soak`; any other release needs a `ReleaseApproval`), `auto` (a patch after `updater_soak`, any other release after `updater_minor_soak` plus the ring delay), `approve` (every release needs a `ReleaseApproval`), or `manual` (only `release_version`, without a soak). See "Which releases it installs" above for the rules that hold under every policy. |
+| `updater_automatic_rollback` | `true` | Whether the updater puts the previous release back when an upgrade fails, as long as the failed release changed nothing that an older one can't run with. `false` leaves the failed upgrade in place for you to look at. |
+| `updater_watch_period` | `""` (five minutes) | How long a release must stay healthy after its last step before the updater records it as installed, as a positive Go duration (`10m`). A release that turns unhealthy within it counts as failed. |
+| `updater_ring` | `standard` | Rollout ring: `early`, `standard` or `late`. A release may set a delay per ring, which comes on top of the soak for every release that is not a patch. |
+| `updater_soak` | `72h` | How long a patch, or a release that needs approval, waits after the updater first verified it before it is installed, as a Go duration. A `ReleaseApproval` with `skipSoak` ends the wait. Not applied under `manual` or to a first install. |
+| `updater_minor_soak` | `168h` | The same for a release that is not a patch and needs no approval, which only `auto` has. |
+| `updater_cosign_public_keys` | `[]` | PEM-encoded public keys (ECDSA P-256 or P-384, or Ed25519) of your own. When set, every release, the first one too, needs a `ReleaseApproval` whose `cosignature` one of these keys made. Keep the approval of the installed release: it is checked again when settings change. |
+| `updater_allow_unenforced_sigsum` | `false` | Accept an `updater_pinned_root` that doesn't require a proof that each release was logged publicly. Only development and staging roots lack the requirement. Leave it `false` for a data plane that holds real data. |
+| `updater_reset_floor_for_root` | `""` | Fingerprint of `updater_pinned_root` (`sha256:<64 hex>`), to let a newly pinned, unrelated root start at lower feed versions and release sequences than the updater accepted under other roots. The updater prints the value to set when it needs one. Set it back to `""` once a release is installed under that root. |
+| `updater_channel` | `stable` | Release channel the updater follows: `stable`, `beta`, or `dev`. |
+| `updater_image_registry` | `""` (`ghcr.io/allodium-co/dataplane`) | Registry and path that Allodium's own images are pulled from, with no scheme or trailing slash, e.g. `registry.example.com/allodium`. Third-party images are not affected. See "Using a private mirror" below. |
+| `updater_poll_interval` | `5m` | How often the release verifier reads the feed and looks for images that no release lists, as a positive Go duration of at most `15m`. |
+| `updater_extra_allowed_digests` | `[]` | Extra image digests (`sha256:<64 hex>`) to allow in the platform namespaces, such as the sidecar of a service mesh. They are kept in the `ImageAllowList` under `spec.extra`. They never count for a pod that takes the token-signing key or runs under a platform ServiceAccount. |
 
 None of these defaults embed a secret — every credential-shaped input has no
 default, or an empty one, and is marked sensitive.
@@ -502,20 +730,20 @@ default, or an empty one, and is marked sensitive.
 
 | Name | Description |
 |---|---|
-| `storage_namespace` | Namespace the storage chart is installed into. |
-| `compute_namespace` | Namespace the compute chart (and the agent) is installed into. |
-| `issuer_namespace` | Namespace the issuer chart (in-cluster token issuer) is installed into. |
-| `storage_release_name` | Helm release name for the storage chart. |
-| `compute_release_name` | Helm release name for the compute chart. |
-| `issuer_release_name` | Helm release name for the issuer chart. |
-| `chart_version` | Chart version actually deployed. |
-| `updater_namespace` | Namespace the read-only release verifier is installed into. |
-| `updater_allowlist_name` | Name of the `ImageAllowList` resource in `updater_namespace` holding the verified image-digest allow-list. |
+| `storage_namespace` | Namespace Postgres and the query-log reader run in. |
+| `compute_namespace` | Namespace Polaris, the agent, the auth gateway and your users' warehouses, clusters and notebooks run in. |
+| `issuer_namespace` | Namespace the in-cluster token issuer runs in. |
+| `installed_release` | Version of the release the updater has installed, as of the last apply or refresh. During an upgrade, and after a failed one, the release before it. |
+| `updater_namespace` | Namespace the updater (the release verifier and the release applier) runs in. |
+| `updater_allowlist_name` | Name of the `ImageAllowList` resource in `updater_namespace` holding the allowed image digests. |
+| `updater_install_config_name` | Name of the ConfigMap in `updater_namespace` holding the settings, without secrets, that the updater installs the platform with. |
 | `updater_admission_policy_name` | Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking platform image digests for this install. |
 | `updater_applier_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy fencing mutations by the release applier for this install. |
 | `updater_pod_fence_policy_name` | Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install. |
 | `updater_networkpolicy_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy restricting the release applier to pod-to-pod NetworkPolicies of an allowed shape. |
 | `updater_state_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy that lets only the release applier write its PlatformState record, and lets nobody delete it while its namespace stays. |
+| `privileged_service_accounts` | Map of the platform's privileged ServiceAccounts, keyed by `<namespace>/<service_account>`, with `namespace`, `service_account` and `component`. |
+| `issuer_idp_mapping_configmap` | Name of the ConfigMap in `issuer_namespace` holding `idp_mapping`. |
 
 No secret or credential value is exposed as an output.
 
@@ -554,24 +782,21 @@ query that reads or writes a table.
 table files.
 
 - `vended` (the default): the warehouses hold no object-store key. For each
-  query, Polaris vends short-lived credentials scoped to the tables it
-  reads: read-only for a user with `TABLE_READ_DATA`, read-write with write
-  privileges. So a user's catalog grants decide which files they can read,
-  not only which tables they can load. The warehouses cache no table files
-  in this mode, since a cached file would be served without the credentials
-  that scope the read, so a coordinator reads a table's metadata files from
-  the store on every query, which adds to query planning time. The first
-  upgrade to a version without the cache restarts every running warehouse
-  in this mode once, and ends the queries running on it. Polaris gets those credentials
-  through STS AssumeRole with `s3_access_key`. S3-compatible stores such as
-  MinIO, RustFS and Ceph usually answer STS at `s3_endpoint` itself; if
-  yours answers elsewhere, set `s3_sts_endpoint`. On AWS, set `s3_role_arn`
-  to a role that can read and write the bucket and that `s3_access_key` may
-  assume: the module refuses an AWS `s3_endpoint` in this mode without one.
-  AWS answers STS only at its own endpoint, so there the module points
-  Polaris at `https://sts.<s3_region>.amazonaws.com` unless
-  `s3_sts_endpoint` names another; list its addresses in
-  `object_store_cidrs`.
+  query, Polaris vends short-lived credentials scoped to the tables it reads:
+  read-only for a user with `TABLE_READ_DATA`, read-write with write privileges.
+  So a user's catalog grants decide which files they can read, not only which
+  tables they can load. The warehouses cache no table files in this mode, since
+  a cached file would be served without the credentials that scope the read, so
+  a coordinator reads a table's metadata files from the store on every query,
+  which adds to query planning time. Polaris gets those credentials through STS
+  AssumeRole with `s3_access_key`. S3-compatible stores such as MinIO, RustFS
+  and Ceph usually answer STS at `s3_endpoint` itself; if yours answers
+  elsewhere, set `s3_sts_endpoint`. On AWS, set `s3_role_arn` to a role that can
+  read and write the bucket and that `s3_access_key` may assume: the module
+  refuses an AWS `s3_endpoint` in this mode without one. AWS answers STS only at
+  its own endpoint, so there the module points Polaris at
+  `https://sts.<s3_region>.amazonaws.com` unless `s3_sts_endpoint` names
+  another; list its addresses in `object_store_cidrs`.
 - `catalog_only`: for stores without STS, such as Cloudflare R2 or
   Backblaze B2. Polaris still decides which tables each user can load, but
   the warehouses read files with the bucket-wide `s3_access_key`, so file
@@ -590,10 +815,10 @@ modes. They never hold `s3_access_key`, so Spark's key can be retired
 without touching Polaris.
 
 Polaris reads `s3_access_key` only when it starts, so changing it or
-`s3_secret_key` restarts Polaris on its own during the apply, which
-interrupts catalog requests for a few seconds. In `catalog_only` mode the
-running warehouses read the key only when they start too: stop and start
-each from the workspace after the apply.
+`s3_secret_key` restarts Polaris soon after the apply, which interrupts catalog
+requests for a few seconds. In `catalog_only` mode the running warehouses read
+the key only when they start too: stop and start each from the workspace once
+Polaris has restarted.
 
 Where your object store supports it, add a bucket policy that admits
 requests only from your cluster's egress addresses. A key copied out of the
@@ -604,12 +829,13 @@ the warehouse's own catalog principal, which holds no grants, so a single
 read that runs longer than the credentials' lifetime fails rather than
 continuing.
 
-The module owns the catalog's storage configuration. Every install and
-upgrade writes it again from these inputs, so a mode change reaches an
-existing catalog, and a location or setting added to it by hand through
-Polaris's management API is replaced. A change Polaris won't make in place,
-such as a warehouse location other than the one the catalog was created
-with, fails the apply and names the bootstrap Job.
+The module owns the catalog's storage configuration. Every time the updater
+installs a release or changed settings, it writes it again from these inputs, so
+a mode change reaches an existing catalog, and a location or setting added to it
+by hand through Polaris's management API is replaced. A change Polaris won't
+make in place, such as a warehouse location other than the one the catalog was
+created with, fails the bootstrap Job: the `PlatformState` is then `Failed` with
+the reason `job_failed` and names it.
 
 ## Spark or row and column rules
 
@@ -638,8 +864,8 @@ Setting `spark_enabled = false` and applying:
 
 - The agent stops every running Spark cluster. The jobs running on them are
   lost. It refuses to start new ones.
-- The catalog bootstrap Job removes Spark's catalog principal, its roles
-  and its credential, in the same apply.
+- The catalog bootstrap Job removes Spark's catalog principal, its roles and its
+  credential, soon after the apply.
 - Polaris stops admitting connections from Spark drivers.
 
 ### Starting to use rules
@@ -679,50 +905,21 @@ catalog, Spark clusters refuse to start. Delete every rule first, from the
 workspace. A refused cluster shows the same message whatever the reason, so
 the control plane never learns whether Spark is off or rules are in use.
 
-### Upgrading from a release where Spark shared `s3_access_key`
-
-Every data plane before this release gave the Spark clusters the shared
-`s3_access_key`, so any Spark user could have copied the key Polaris still
-uses. This release also turns Spark off unless you set `spark_enabled`.
-
-To leave Spark off, and use rules:
-
-1. Create a new key for Polaris. Set `s3_access_key` and `s3_secret_key` to
-   it.
-2. Set the old shared key as `spark_s3_access_key` and
-   `spark_s3_secret_key`, with `spark_enabled = false`.
-3. Apply. Polaris restarts on its own, for a few seconds. In `catalog_only`
-   mode, stop and start the running warehouses too.
-4. Retire the old key at the object store, and continue from step 2 of
-   "Starting to use rules".
-
-To keep Spark:
-
-1. Delete every row filter and column mask first. While any rule exists, no
-   Spark cluster starts, and every running one restarts on this upgrade.
-2. Create a new key for Polaris and another for Spark. Set `s3_access_key`
-   and `s3_secret_key` to Polaris's, `spark_s3_access_key` and
-   `spark_s3_secret_key` to Spark's, and `spark_enabled = true`.
-3. Apply. Polaris restarts on its own, for a few seconds. In `catalog_only`
-   mode, stop and start the running warehouses too. Running Spark clusters
-   restart on their own with Spark's new key.
-4. Delete the old shared key at the object store.
-
 ## Network policies
 
-The compute chart locks its namespace down with NetworkPolicies: default-deny
-egress and ingress, with narrow allows. The agent, the Polaris bootstrap Job,
-Spark Connect drivers, the auth gateway and the data-plane issuer (in
-`issuer_namespace`) may reach the Kubernetes API, and
-only at `api_server_cidrs`: the agent to run your workloads and report usage,
-the bootstrap Job to store the catalog's credentials in a Secret, a driver to
-start its executors, which it may do only within the Spark admission policy,
-the gateway to check the identity token each warehouse presents when it
-fetches its access rules, which is all its cluster role allows, and the
-data-plane issuer to record break-glass Warning Events in `issuer_namespace`,
-which is all its namespaced role allows.
-NetworkPolicy sees the API server's endpoint address, not the `kubernetes`
-Service ClusterIP, so a CIDR that misses the endpoints blocks the agent.
+The compute namespace is locked down with NetworkPolicies: default-deny egress
+and ingress, with narrow allows. The agent, the Polaris bootstrap Job, Spark
+Connect drivers, the auth gateway and the data-plane issuer (in
+`issuer_namespace`) may reach the Kubernetes API, and only at
+`api_server_cidrs`: the agent to run your workloads and report usage, the
+bootstrap Job to store the catalog's credentials in a Secret, a driver to start
+its executors, which it may do only within the Spark admission policy, the
+gateway to check the identity token each warehouse presents when it fetches its
+access rules, which is all its cluster role allows, and the data-plane issuer to
+record break-glass Warning Events in `issuer_namespace`, which is all its
+namespaced role allows. NetworkPolicy sees the API server's endpoint address,
+not the `kubernetes` Service ClusterIP, so a CIDR that misses the endpoints
+blocks the agent.
 
 A driver runs your users' code, so whatever `api_server_cidrs` covers on
 6443 and 443 is reachable from that code. List the API server endpoint's own
@@ -730,16 +927,16 @@ addresses (`/32`, `/128`), not a node or VPC subnet, where an ingress
 controller's host port, another cluster's API server or a load balancer could
 be listening on the same ports.
 
-On Cilium, if your API server runs on the cluster's own nodes (a
-self-managed control plane, kubeadm or kind), Cilium's `policy-cidr-match-mode`
-must include `nodes`. By default Cilium treats a node's address as the node
-(the `host` and `kube-apiserver` identities), not as a CIDR, so the ipBlock on
+On Cilium, if your API server runs on the cluster's own nodes (a self-managed
+control plane, kubeadm or kind), Cilium's `policy-cidr-match-mode` must include
+`nodes`. By default Cilium treats a node's address as the node (the `host` and
+`kube-apiserver` identities), not as a CIDR, so the ipBlock on
 `api_server_cidrs` never matches it, and no standard NetworkPolicy rule can
 select it. Without the setting, the Polaris bootstrap Job cannot store the
-catalog's credentials, the compute release times out and `terraform apply`
-fails. The agent then waits for those credentials and never starts. Spark
-Connect drivers reach the API server through the same kind of rule, so they
-would be denied too. Set it in Cilium's Helm values:
+catalog's credentials, the install fails and `terraform apply` gives the reason.
+The agent then waits for those credentials and never starts. Spark Connect
+drivers reach the API server through the same kind of rule, so they would be
+denied too. Set it in Cilium's Helm values:
 
 ```yaml
 policyCIDRMatchMode:
@@ -779,7 +976,7 @@ egress to it.
 
 Row filters and column masks depend on these policies being enforced:
 they hold only while nothing but the catalog's own clients reaches
-Polaris. So the compute chart runs a small canary pod, which Polaris's
+Polaris. So the data plane runs a small canary pod, which Polaris's
 policy does not admit and whose own egress to Polaris is open, and the
 gateway asks it whether it can connect. While it can, the cluster is not
 enforcing NetworkPolicy, and the gateway refuses to create row filters
@@ -807,21 +1004,20 @@ The allows around the auth gateway:
   request port.
 - Valkey admits traffic only from the gateway.
 
-The coordinator and Valkey policies are part of the gateway, not of the
-namespace lockdown, so they apply even if the chart's own lockdown is turned
-off. A NetworkPolicy can't tell one warehouse from another, so any
+A NetworkPolicy can't tell one warehouse from another, so any
 warehouse's pods can reach any coordinator in the namespace.
 
 The gateway and Valkey talk TLS only, and the gateway verifies Valkey's
-certificate against a CA a pre-install/pre-upgrade hook Job generates in-cluster,
-in the Secret `gateway-valkey-tls-cert` in the compute namespace. The CA's
-private key is never kept. Both certificates last ten years and rotate by
-themselves: any upgrade of the compute chart within a year of their expiry
-replaces both. To rotate on demand, delete `gateway-valkey-tls-cert` just before
-an upgrade: until it runs, neither a Valkey pod nor a gateway pod that has to
-start again can, for want of the Secret.
+certificate against a CA that a Job generates in-cluster, in the Secret
+`gateway-valkey-tls-cert` in the compute namespace. The CA's private key is
+never kept. Both certificates last ten years and rotate by themselves: the Job
+runs each time the updater installs a release or changed settings, and within a
+year of their expiry it replaces both. To rotate on demand, delete
+`gateway-valkey-tls-cert` and make the updater run its Jobs, as in "Making the
+updater run its Jobs" below. Until the Job has run, neither a Valkey pod nor a
+gateway pod that has to start again can, for want of the Secret.
 
-A rotation costs a short outage, never a replay. The hook Job annotates the
+A rotation costs a short outage, never a replay. The Job annotates the
 Valkey Deployment so Valkey restarts with the new certificate at once, but the
 new CA takes a minute or so to reach the running gateway pods. Until it does,
 the gateway can't verify Valkey, takes itself out of service, and every request
@@ -829,7 +1025,7 @@ through it gets a 503, not only those with a DPoP proof. After that, Valkey's
 cache is empty, so requests with a DPoP proof get a 503 for one more replay
 window.
 
-The certificates are valid from the moment the hook Job generates them, by the
+The certificates are valid from the moment the Job generates them, by the
 cluster's clock.
 
 ## Cluster DNS
@@ -934,10 +1130,8 @@ Collector's own pod log, never their content.
 
 The Collector accepts events without authentication, so only warehouse
 coordinators may reach its event port: a pod that could reach it could forge
-records. Like the coordinator and Valkey policies, this one applies even if
-the chart's own lockdown is turned off. The Collector itself may reach DNS,
-the compute namespace and the destinations you open with
-`query_log_egress`, nothing else.
+records. The Collector itself may reach DNS, the compute namespace and the
+destinations you open with `query_log_egress`, nothing else.
 
 ### Sending it somewhere
 
@@ -981,11 +1175,11 @@ module "data_plane" {
   doesn't start without it.
 - The `sending_queue` line queues the exporter's records on the Collector's
   disk, up to `queue_size` bytes, and holds back new events rather than
-  dropping them when full, like the chart's own exporters. Leave it out and
+  dropping them when full, like the data plane's own exporters. Leave it out and
   records waiting for the destination are held in memory and lost when the
   Collector restarts. Keep `sizer = "bytes"`: without it the queue counts
   requests, and its disk use has no bound. Every queue shares the one PVC,
-  and the chart's own two exporters may fill three quarters of it, so your
+  and the data plane's own two exporters may fill three quarters of it, so your
   exporters' `queue_size` together must fit in the remaining quarter.
 
 ### The disk queue
@@ -993,21 +1187,15 @@ module "data_plane" {
 Records an exporter hasn't delivered yet wait in a queue on a
 PersistentVolumeClaim, `query-log-collector-queue` (`query_log_queue_size_gib`,
 2 GiB by default, on `query_log_storage_class` or else `storage_class`), so a
-Collector restart or a destination outage doesn't lose them. The chart's
-own exporters each queue up to three eighths of it, measured in bytes, so
-long queries fill it only as fast as their size. A full queue
-doesn't drop a record: the Collector stops answering Trino until there is
-room, and Trino retries, for about five minutes, then drops the event (see
-below). Size the PVC for the outage you want to ride out. The PVC belongs to
-the compute release, so destroying the module deletes it, and any record
-still in it. Its StorageClass and size are fixed once it exists: changing
-`query_log_storage_class` or `storage_class`, or shrinking
-`query_log_queue_size_gib`, fails the next apply, and growing it needs a
-StorageClass with `allowVolumeExpansion`.
-
-The first upgrade to a version with the query log restarts every running
-warehouse once, onto a coordinator that sends its queries to the Collector,
-and ends the queries running on it.
+Collector restart or a destination outage doesn't lose them. The data plane's
+own exporters each queue up to three eighths of it, measured in bytes, so long
+queries fill it only as fast as their size. A full queue doesn't drop a record:
+the Collector stops answering Trino until there is room, and Trino retries, for
+about five minutes, then drops the event (see below). Size the PVC for the
+outage you want to ride out before the first install: its StorageClass and size
+are fixed once it exists, and changing the inputs later doesn't change it (see
+"Changing settings" above). Destroying the module deletes it, and any record
+still in it.
 
 An event still waiting in a coordinator's retries is lost when that
 coordinator stops, with its warehouse or on a restart; nothing counts it.
@@ -1036,9 +1224,9 @@ storage namespace so the compute namespace, where the agent and your users'
 code run, holds only the insert-only role's credential, never one that can
 read the history.
 
-**Roles.** The storage chart's setup Job, the only thing that connects as the
-admin `pgadmin`, creates these roles, none of them a superuser, and sets the
-passwords of those that log in from the Secrets this module generates:
+**Roles.** The Postgres setup Job, the only thing that connects as the admin
+`pgadmin`, creates these roles, none of them a superuser, and sets the
+passwords of those that log in from the generated Secrets:
 
 | Role | May |
 |---|---|
@@ -1049,28 +1237,22 @@ passwords of those that log in from the Secrets this module generates:
 | `access_rules_owner` | Owns `access_rules`, the database of the catalogs' row filters and column masks, its tables and the trigger that records every change. Cannot log in. |
 | `access_rules_verifier` | Connect to `access_rules`, read and change rules, and read their history; never write, change or delete a history row, which the trigger writes with who made the change and when. The gateway's verifier, in the compute namespace, connects as it to serve the rules API. |
 
-**Polaris no longer connects as the superuser.** It connects as `polaris`.
-The first upgrade to a version with the query history moves `polaris_db`
-and every object in it from `pgadmin` to `polaris`, once, then restarts
-Polaris once onto its new role.
-
 **Every database loses `PUBLIC`'s CONNECT.** The setup Job revokes it on
 every database that allows connections, so each role reaches only its own
 database. A role of your own that relied on `PUBLIC` to connect, rather
-than a grant of its own, can no longer connect: grant it `CONNECT` on its
+than a grant of its own, can't connect: grant it `CONNECT` on its
 database explicitly.
 
-**Retention.** Rows go into one partition per calendar month (UTC) of when
-they were stored, and a daily CronJob drops a month's partition whole once
-all of it is older than `query_history_retention_months` (12 by default, at
-most 120). So a row is kept at least that many months and at most about one
-more, counted from when it was stored, not from when its query ran: a record
-the Collector delivers late still lands in a partition that is kept. Nothing
-else deletes rows. Lowering the input deletes data during that apply: the
-storage release's setup Job runs retention as part of the upgrade, so going
-from 12 to 3 drops the nine oldest months' partitions before the apply
-finishes. Raise it before history you want to keep falls out of the new
-period, never after.
+**Retention.** Rows go into one partition per calendar month (UTC) of when they
+were stored, and a daily CronJob drops a month's partition whole once all of it
+is older than `query_history_retention_months` (12 by default, at most 120). So
+a row is kept at least that many months and at most about one more, counted from
+when it was stored, not from when its query ran: a record the Collector delivers
+late still lands in a partition that is kept. Nothing else deletes rows.
+Lowering the input deletes data soon after the apply: the Postgres setup Job
+runs retention when the updater installs the new setting, so going from 12 to 3
+drops the nine oldest months' partitions within minutes. Raise it before history
+you want to keep falls out of the new period, never after.
 
 **At-least-once.** The service commits each batch before it answers the
 Collector, and the Collector retries a batch it got no answer for, from its
@@ -1087,24 +1269,31 @@ it would be stored again.
 and never enters Terraform state. To rotate one, delete its Secret in the
 storage namespace (`polaris-db-password`, `query-log-writer-password`,
 `query-log-reader-password`, `query-log-maintainer-password` or
-`access-rules-verifier-password`), upgrade the storage release (for example
-with `helm upgrade --reuse-values` or `terraform apply -replace='module.data_plane.helm_release.pl_storage'` — or on the next chart upgrade), and restart the workload that reads it at start:
+`access-rules-verifier-password`), make the updater run its Jobs, and restart
+the workload that reads it at start:
 
 ```bash
 kubectl -n <storage-namespace> delete secret query-log-writer-password
-helm upgrade allodium-dataplane-storage ... --reuse-values
+# make the updater run its Jobs, see below, and wait until it is Idle
 kubectl -n <compute-namespace> rollout restart deployment/query-log
 ```
 
-The storage release's pre-upgrade hook creates a fresh password in the storage
-Secret and syncs the matching Secret in the compute namespace (for `polaris`,
-`query_log_writer` and `access_rules_verifier`), and its post-upgrade setup
-Job sets the new password on the Postgres role. Restart `deployment/polaris`
-for `polaris-db-password`, `deployment/query-log` for
-`query-log-writer-password`, or `deployment/query-log-reader` in the storage
-namespace for `query-log-reader-password`. The retention CronJob picks up
+One Job creates a fresh password in the storage Secret and syncs the matching
+Secret in the compute namespace (for `polaris`, `query_log_writer` and
+`access_rules_verifier`), and the setup Job sets the new password on the
+Postgres role. Restart `deployment/polaris` for `polaris-db-password`,
+`deployment/query-log` for `query-log-writer-password`, or
+`deployment/query-log-reader` in the storage namespace for
+`query-log-reader-password`. The retention CronJob picks up
 `query-log-maintainer-password` on its next run, and the gateway reads
 `access-rules-verifier-password` on every new connection without a restart.
+
+**Making the updater run its Jobs.** The updater runs the platform's Jobs when
+it installs a release, and when it installs changed settings. Deleting a Secret
+doesn't start it. So change an input that the platform is installed with and
+apply: raising `query_history_retention_months` by one, for example, changes
+nothing else at once. Keep the new value, or set it back in a later apply, which
+runs the Jobs once more. Then follow it as in "Following an upgrade" above.
 
 ### Alerting on dropped events
 
@@ -1469,42 +1658,55 @@ notebook code can also reach anything else there that listens on 443.
 
 ## Using a private mirror
 
-To pull Allodium's images from a registry of your own, copy them there and
-point the image inputs at it:
-
-- `agent_image`: the agent.
-- `spark_image`: the Spark Connect clusters the agent starts.
-- `tool_images`: the tool sessions the agent starts, each pinned by digest.
-- `query_log_image`: the query-log service, and the storage chart's setup
-  Job, retention CronJob and query-log reader.
-
-When the registry requires authentication, also set
-`image_registry_credentials`, keyed by the registry exactly as it starts the
-image references:
+To pull Allodium's images from a registry of your own, copy them there and name
+it in two inputs:
 
 ```hcl
-agent_image     = { repository = "registry.example.com/allodium/allodium-agent" }
-spark_image     = { repository = "registry.example.com/allodium/spark-connect" }
-tool_images     = { marimo = "registry.example.com/allodium/marimo@sha256:<digest>" }
-query_log_image = "registry.example.com/allodium/query-log@sha256:<digest>"
+module "data_plane" {
+  # ...
 
-image_registry_credentials = {
-  "registry.example.com" = { username = "allodium-pull", password = var.registry_token }
+  # Allodium's images of the release: allodium-agent, issuer, marimo, query-log
+  # and spark-connect.
+  updater_image_registry = "registry.example.com/allodium"
+  # The updater's own image.
+  updater_image = "registry.example.com/allodium/release-verifier@sha256:<digest>"
+
+  # Only when the registry requires authentication.
+  image_registry_credentials = {
+    "registry.example.com" = { username = "allodium-pull", password = var.registry_token }
+  }
 }
 ```
 
-The module then creates a `kubernetes.io/dockerconfigjson` Secret named
-`image-pull` in each namespace and gives it to every pod that runs one of
-these images; the agent hands it on to the Trino, Spark and tool pods it
-starts. The credentials are stored in Terraform state and in those two
+A signed release names each image by digest, so the copies must keep their
+published names and digests: the updater runs
+`registry.example.com/allodium/allodium-agent@sha256:<digest>`. Copy the whole
+image, every platform and the index over them included, for example with
+`skopeo copy --all --preserve-digests`. You find the digests here:
+
+- the release's images: in its manifest in the feed,
+  `<updater_feed_url>/targets/releases/<channel>/<version>.json`, under
+  `components[].images[]`, where `origin` is `first-party`;
+- the updater's image: in `files/release.json` in the module archive.
+
+Copy the images of a release before the updater installs it. Under `patch-auto`
+and `auto` that can be as soon as its soak ends. When an image isn't in the
+mirror, the upgrade is `Blocked` with the reason `image_pull_failed` until it
+is.
+
+`image_registry_credentials` is keyed by the registry exactly as it starts the
+image references. The module creates a `kubernetes.io/dockerconfigjson` Secret
+named `image-pull` from it in each of the four namespaces and gives it to every
+pod that runs one of these images; the agent hands it on to the Trino, Spark and
+tool pods it starts. The credentials are stored in Terraform state and in those
 Secrets, so use a token that can only pull. They stay in your cluster: the
 control plane never receives them.
 
 The other images the data plane runs, such as Polaris, Postgres, Trino,
 Envoy, Valkey and the OpenTelemetry Collector, come from their public
-registries, and these inputs don't repoint them. The charts themselves come
-from `chart_registry`; Terraform's Helm provider pulls them, so credentials
-for a private chart registry go in that provider's configuration, not here.
+registries, and these inputs don't repoint them. The charts are no images: they
+come from the release feed, and no chart registry is involved. To serve them
+yourself, copy the whole feed and name your copy in `updater_feed_url`.
 
 ## Catalog administrator
 
@@ -1516,7 +1718,8 @@ accounts app. It reaches the data plane in the user's access token, in the
 `allodium_roles` claim the gateway and Polaris already verify, and nothing
 about the catalog is sent back to the control plane.
 
-On every install and upgrade the Polaris bootstrap Job makes sure that:
+Each time the updater installs a release or changed settings, the Polaris
+bootstrap Job makes sure that:
 
 - a Polaris principal role named exactly `catalog:admin` exists, with the
   property `allodium.platform-role=catalog:admin`. If a principal role of
@@ -1578,11 +1781,11 @@ principal role through the Polaris management API
 principal: port-forward the `polaris` Service in the compute namespace and
 use the root credential in the `polaris-catalog-credentials` Secret.
 
-An apply that fails with `job is failed: <compute namespace>/polaris-bootstrap-<version>`,
-with `-r<revision>` after the version on an upgrade, means this Job failed.
+When the `PlatformState` is `Failed` with the reason `job_failed` and its
+message names a Job `polaris-bootstrap-<version>`, this Job failed.
 `kubectl logs -n <compute namespace> -l app.kubernetes.io/component=bootstrap --prefix --tail=-1`
-shows why, one pod per attempt; a failed Job and its pods are kept for a day,
-so the output can include an earlier apply's attempts.
+shows why, one pod per attempt; a failed Job and its pods are kept for a day, so
+the output can include earlier attempts.
 
 ## Creating views others can read
 
@@ -1655,19 +1858,15 @@ config.
 
 The data-plane token issuer signs every access token with an ES256 (ECDSA P-256)
 private key held exclusively in `issuer_namespace`, outside the agent's
-namespace and RBAC. Neither Helm nor Terraform ever renders or reads the
-private key:
+namespace and RBAC. Neither Terraform nor the updater reads the private key:
 
 - **Default (in-cluster custody):** when `issuer_signing_key_secret_name` is
-  empty, the issuer chart's pre-install/pre-upgrade hook Job
-  (`issuer-signing-key-init`) runs `issuer init-signing-key` inside the cluster
-  to ensure `Secret/issuer-signing-keys` exists. On a fresh install it
-  generates a P-256 key in-cluster; on an upgrade from an existing install that
-  holds a legacy `Secret/issuer-signing-key`, it adopts the existing key
-  verbatim with no key change and no outage; on subsequent upgrades it leaves
-  the active key and any in-progress rotation untouched.
-- **Customer-managed (`issuer_signing_key_secret_name`):** when set, the chart
-  mounts that Secret read-only and skips the init Job, rotator RBAC and
+  empty, the Job `issuer-signing-key-init` runs `issuer init-signing-key` inside
+  the cluster to ensure `Secret/issuer-signing-keys` exists. On a fresh install
+  it generates a P-256 key in-cluster; on every later install it leaves the
+  active key and any in-progress rotation untouched.
+- **Customer-managed (`issuer_signing_key_secret_name`):** when set, the
+  issuer mounts that Secret read-only, and there is no init Job, rotator RBAC or
   rotation CronJob. Keep the key in a Secret of its own: the plan refuses one
   that `idp.client_secret_ref` also names.
 
@@ -1773,62 +1972,26 @@ modify the Secret and you drive the same overlap sequence against your Secret:
    access token signed by the old key has expired).
 6. Remove `previous.pub.pem` from the Secret.
 
-## Release verifier
-
-The module installs a read-only release verifier in `updater_namespace`
-(default `allodium-dataplane-updater`), isolated from the compute, storage and
-issuer namespaces under default-deny ingress and egress. It reconciles the
-running image-digest allow-list (`ImageAllowList/image-digest-allowlist`) for
-audit-mode admission policies, reports pod image drift on `Release/current`,
-and — when pointed at a signed TUF feed — verifies available releases and
-reports them as `Release` objects without mutating cluster workloads.
-
-- **Offline by default:** `updater_feed_url` defaults to `""` and
-  `updater_feed_cidrs` defaults to `[]`, so customer installs never silently
-  contact a staging feed or open outbound feed egress.
-- **Bundled root:** when `updater_pinned_root` is empty, the verifier mounts
-  `files/staging-root.json`, the published staging TUF root from
-  `https://allodium-co.github.io/releases/staging/metadata/1.root.json`
-  (SHA-256
-  `d40f58e79c25878983fbfe8ea287667cc7a4985fc55e775f646309177766b09a`).
-- **Opting into the public staging feed:** set `updater_feed_url` to
-  `https://allodium-co.github.io/releases/staging` and pass the published
-  GitHub Pages egress CIDRs from
-  `https://allodium-co.github.io/releases/staging/egress-cidrs.json`:
-
-```hcl
-module "data_plane" {
-  # ...
-
-  updater_feed_url = "https://allodium-co.github.io/releases/staging"
-  updater_feed_cidrs = [
-    "185.199.108.153/32",
-    "185.199.109.153/32",
-    "185.199.110.153/32",
-    "185.199.111.153/32",
-    "192.30.252.153/32",
-    "192.30.252.154/32",
-    "2606:50c0:8000::153/128",
-    "2606:50c0:8001::153/128",
-    "2606:50c0:8002::153/128",
-    "2606:50c0:8003::153/128",
-  ]
-}
-```
-
 ## Versioning
 
-This module and the charts it installs are released together under one
-version number: module `0.1.0` is built and tested against charts `0.1.0`.
-Set `chart_version` to the same value as the module's `version`, and bump
-both together when you upgrade. Upgrade the cluster's `modules/crds` to the
-same version first (see "Cluster CRDs and upgrades").
+The module and the platform have a version each:
 
-The released module is the archive
-`allodium-data-plane-module-X.Y.Z.tar.gz` on the GitHub Release `vX.Y.Z`. It
-states its own version and the digest of the release verifier image built with
-it, in `files/release.json`. The copy in git, at a tag too, is not a release:
-it states neither, and a plan of it is refused unless you set `updater_image`.
+- The module's is in the URL of its `source`. It decides which updater runs,
+  with which rights and policies.
+- The platform's is the release the updater installs, which `release_version`
+  names for the first install. `installed_release` says which one runs.
+
+Each release `vX.Y.Z` publishes both under the same number. Start with a module
+at least as new as `release_version`. The updater then upgrades the platform by
+itself, so the platform's version can become higher than the module's. That is
+fine until a release needs a newer module (see "Upgrading the module" above).
+Keep `modules/crds` on the same version as the module.
+
+The released module is the archive `allodium-data-plane-module-X.Y.Z.tar.gz` on
+the GitHub Release `vX.Y.Z`. It states its own version and the updater image
+built with it, by digest, in `files/release.json`. The copy in git, at a tag
+too, is not a release: it states neither, and a plan of it is refused unless you
+set `updater_image`.
 
 ### Verifying the module archive
 
@@ -1856,9 +2019,9 @@ shasum -a 256 "$ARCHIVE"
 ```
 
 Every container image a published release renders — Allodium's images
-(`allodium-agent`, `spark-connect`, `marimo`, `query-log`) and third-party
-images (Trino, Polaris, Postgres, Envoy, Valkey, OPA, OpenTelemetry Collector,
-alpine/curl, busybox) — is pinned by `sha256` digest.
+(`allodium-agent`, `issuer`, `marimo`, `query-log`, `spark-connect`) and
+third-party images (Trino, Polaris, Postgres, Envoy, Valkey, OPA, OpenTelemetry
+Collector, alpine/curl, busybox) — is pinned by `sha256` digest.
 
 ### Verifying published images
 
@@ -1895,23 +2058,23 @@ cosign verify-attestation \
 
 ### Polaris upgrades
 
-The compute chart runs Polaris 1.9.1, whose catalog tables in Postgres are
-at schema version 6. Polaris does not migrate its own tables, so on every
-install and upgrade the chart's schema-bootstrap Job brings them to the
-version the new Polaris needs before the Polaris Deployment is rolled. The
-migration runs as Polaris's own Postgres role and in one transaction: if it
-fails, the tables stay as they were and the old Polaris keeps running. An
-apply that fails with `job is failed: <compute namespace>/polaris-schema-bootstrap-<version>`,
-with `-r<revision>` after the version on an upgrade, means this Job failed;
+The data plane runs Polaris 1.9.1, whose catalog tables in Postgres are at
+schema version 6. Polaris does not migrate its own tables, so each time the
+updater installs a release, a schema-bootstrap Job brings them to the version
+the new Polaris needs before the Polaris Deployment is rolled. The migration
+runs as Polaris's own Postgres role and in one transaction: if it fails, the
+tables stay as they were and the old Polaris keeps running. When the
+`PlatformState` is `Failed` with the reason `job_failed` and its message names a
+Job `polaris-schema-bootstrap-<version>`, this Job failed;
 `kubectl logs -n <compute namespace> -l app.kubernetes.io/component=schema-bootstrap --all-containers --prefix`
 shows why, for a day: then the failed Job is deleted. Two states refuse the
 upgrade on purpose:
 
-- tables older than schema version 4 (Polaris before 1.4), which this chart
+- tables older than schema version 4 (Polaris before 1.4), which the Job
   cannot migrate;
-- tables newer than this Polaris uses, written by a newer Polaris: going
-  back to an older module version is not supported once a newer one has
-  run. Restore Postgres from a backup taken before that upgrade instead.
+- tables newer than this Polaris uses, written by a newer Polaris: going back to
+  an older release is not supported once a newer one has run. Restore Postgres
+  from a backup taken before that upgrade instead.
 
 Polaris refuses a user's request with `401` when the user's access token
 names a group that Polaris does not know as one of the user's principal

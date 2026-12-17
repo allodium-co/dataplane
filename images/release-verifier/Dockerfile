@@ -1,9 +1,11 @@
 # release-verifier image — the data plane's updater: one static binary run as
-# two processes under separate ServiceAccounts. `run`, the verifier, verifies
+# three processes under separate ServiceAccounts. `run`, the verifier, verifies
 # signed TUF release metadata, writes the verified ImageAllowList resource and
 # scans platform namespaces for image drift; it changes no workload. `apply`,
 # the applier, verifies a promoted release again and installs it. Both expose
-# /healthz, /readyz and /metrics on :9090.
+# /healthz, /readyz and /metrics on :9090. `await-install` runs to completion
+# in a Job: it only reads the applier's PlatformState, until the first install
+# has succeeded, has stopped for a reason that holds, or has timed out.
 #
 # Runs as uid/gid 65532 with a read-only root filesystem: the binary writes
 # nothing to disk. The runtime base has no shell or package manager, only CA
@@ -25,6 +27,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 COPY cmd/release-verifier ./cmd/release-verifier
 COPY internal/installconfig ./internal/installconfig
+COPY internal/installwait ./internal/installwait
 COPY internal/k8sclient ./internal/k8sclient
 COPY internal/podhealth ./internal/podhealth
 COPY internal/releaseapplier ./internal/releaseapplier

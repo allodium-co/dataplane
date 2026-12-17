@@ -63,7 +63,7 @@ func RunCLIWithIO(ctx context.Context, args []string, getenv func(string) string
 }
 
 func printCLIUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: release-verifier <run|apply|status|verify|render|diff|approve> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: release-verifier <run|apply|await-install|status|verify|render|diff|approve> [flags]")
 }
 
 type feedFlags struct {

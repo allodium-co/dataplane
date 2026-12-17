@@ -12,15 +12,10 @@ variable "kube_context" {
   default     = "kind-allodium"
 }
 
-# Charts -----------------------------------------------------------------------
+# Release ----------------------------------------------------------------------
 
-variable "chart_registry" {
-  description = "OCI registry + path hosting the data-plane charts, no oci:// prefix: ghcr.io/allodium-co/dataplane/charts for published charts, localhost:5001/allodium/charts for make push-local-charts"
-  type        = string
-}
-
-variable "chart_version" {
-  description = "Version of the allodium-dataplane-{compute,storage} charts to install"
+variable "release_version" {
+  description = "Version of the release the updater installs first, and the only one it installs under update_policy manual, e.g. 0.0.0-dev.1700000000 for a local dev release"
   type        = string
 }
 
@@ -107,58 +102,42 @@ variable "issuer_namespace" {
 }
 
 variable "updater_namespace" {
-  description = "Namespace for the read-only release verifier, e.g. tenant-acme-updater; must differ from compute_namespace, storage_namespace, and issuer_namespace"
+  description = "Namespace for the updater, e.g. tenant-acme-updater; must differ from compute_namespace, storage_namespace, and issuer_namespace"
   type        = string
   default     = "allodium-dataplane-updater"
 }
 
-# Images (empty = the images published with chart_version) -------------------
-
-variable "agent_image" {
-  description = "Agent image override, by digest or by tag, e.g. { repository = \"charts.localhost:5001/allodium/images/allodium-agent\", digest = \"sha256:<64 hex>\" } for a local build. Empty fields keep the published image."
-  type = object({
-    repository = optional(string, "")
-    tag        = optional(string, "")
-    digest     = optional(string, "")
-  })
-  default  = {}
-  nullable = false
-}
-
-variable "spark_image" {
-  description = "Spark Connect image override, by digest or by tag, e.g. { repository = \"charts.localhost:5001/allodium/images/spark-connect\", digest = \"sha256:<64 hex>\" } for a local build. Empty fields keep the published image."
-  type = object({
-    repository = optional(string, "")
-    tag        = optional(string, "")
-    digest     = optional(string, "")
-  })
-  default  = {}
-  nullable = false
-}
-
-variable "query_log_image" {
-  description = "Query-log image override as one full reference, e.g. \"charts.localhost:5001/allodium/images/query-log@sha256:<64 hex>\" for a local build. Empty keeps the published image."
-  type        = string
-  default     = ""
-  nullable    = false
-}
-
-variable "issuer_image" {
-  description = "Issuer image override as one full reference, e.g. \"charts.localhost:5001/allodium/images/issuer@sha256:<64 hex>\" for a local build. Empty keeps the published image."
-  type        = string
-  default     = ""
-  nullable    = false
-}
+# Updater ----------------------------------------------------------------------
 
 variable "updater_image" {
-  description = "Digest-pinned image for the read-only release verifier (repository@sha256:<64 hex>). scripts/tenant-tf.sh resolves local kind builds to their digest ref. The module in this checkout names no image of its own, so a plan without one is refused."
+  description = "Digest-pinned image for the release verifier and the release applier (repository@sha256:<64 hex>). scripts/tenant-tf.sh resolves local kind builds to their digest ref. The module in this checkout names no image of its own, so a plan without one is refused."
   type        = string
   default     = ""
   nullable    = false
 }
 
 variable "updater_pinned_root" {
-  description = "Optional TUF root.json override for the release verifier; empty uses the module's bundled staging root."
+  description = "Content of the feed's TUF root.json, which every release is verified against."
+  type        = string
+  nullable    = false
+}
+
+variable "updater_reset_floor_for_root" {
+  description = "Fingerprint of updater_pinned_root (sha256:<64 hex>), to move a tenant to an unrelated root that starts at lower versions. Empty: none."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "updater_automatic_rollback" {
+  description = "Whether the updater puts the previous release back when an upgrade fails."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "updater_watch_period" {
+  description = "How long a release must stay healthy before it counts as installed, as a Go duration. Empty keeps the updater's own."
   type        = string
   default     = ""
   nullable    = false
@@ -172,35 +151,22 @@ variable "updater_min_sequence" {
 }
 
 variable "update_policy" {
-  description = "Release update policy mode passed through to the data-plane module."
+  description = "Which verified releases the updater installs by itself: manual, approve, patch-auto or auto."
   type        = string
-  default     = "manual"
+  default     = "patch-auto"
   nullable    = false
 }
 
 variable "updater_feed_url" {
-  description = "Signed TUF release feed URL for the release verifier; defaults to the public staging feed (set empty for offline mode)."
+  description = "Base URL of the signed TUF release feed the updater installs from."
   type        = string
-  default     = "https://allodium-co.github.io/releases/staging"
   nullable    = false
 }
 
 variable "updater_feed_cidrs" {
-  description = "Egress CIDRs for updater_feed_url; defaults to the GitHub Pages CIDRs published at https://allodium-co.github.io/releases/staging/egress-cidrs.json."
+  description = "CIDR(s) updater_feed_url's host resolves to."
   type        = list(string)
-  default = [
-    "185.199.108.153/32",
-    "185.199.109.153/32",
-    "185.199.110.153/32",
-    "185.199.111.153/32",
-    "192.30.252.153/32",
-    "192.30.252.154/32",
-    "2606:50c0:8000::153/128",
-    "2606:50c0:8001::153/128",
-    "2606:50c0:8002::153/128",
-    "2606:50c0:8003::153/128",
-  ]
-  nullable = false
+  nullable    = false
 }
 
 variable "updater_channel" {

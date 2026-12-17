@@ -1,9 +1,10 @@
 # Allodium Data Plane
 
 The part of the Allodium lakehouse platform that runs in your own Kubernetes
-cluster: the query engines, the catalog, access control and the query log,
-plus the agent that keeps them in the state you asked for. Your data, your
-queries and their results stay in your cluster.
+cluster: the query engines, the catalog, access control and the query log, plus
+the agent that keeps them in the state you asked for and the updater that
+installs and upgrades them. Your data, your queries and their results stay in
+your cluster.
 
 It is open source under the [Apache 2.0 licence](LICENSE), so you can read
 and audit everything you install. The data plane talks to Allodium's hosted
@@ -18,6 +19,8 @@ repository; they are Allodium's hosted service.
   cluster match it. It is the only component that talks to the control plane,
   over one outbound gRPC connection, and it accepts a fixed schema, never raw
   Kubernetes manifests.
+- **The updater.** It installs and upgrades the rest from signed releases. It
+  talks to the release feed, never to the control plane.
 - **Trino warehouses** for SQL, and **Spark Connect clusters** for Spark.
 - **Apache Polaris**, the Iceberg catalog, with its own PostgreSQL.
 - **Access control.** The gateway checks the token on every request to a
@@ -42,27 +45,42 @@ The control plane gives you a variables file when you create a workspace. Apply
 the Terraform module with it:
 
 ```hcl
-module "allodium_data_plane" {
-  source = "https://github.com/allodium-co/dataplane/releases/download/vX.Y.Z/allodium-data-plane-module-X.Y.Z.tar.gz"
-  # control_plane_url, tenant_id, enrollment_token, object-store config, chart version …
+module "crds" {
+  source = "https://github.com/allodium-co/dataplane/releases/download/vX.Y.Z/allodium-data-plane-module-X.Y.Z.tar.gz//modules/crds?checksum=sha256:<digest>"
+}
+
+module "data_plane" {
+  source = "https://github.com/allodium-co/dataplane/releases/download/vX.Y.Z/allodium-data-plane-module-X.Y.Z.tar.gz?checksum=sha256:<digest>"
+
+  # release_version, updater_feed_url, updater_pinned_root, workspace_id,
+  # enrollment_token, object store, domains ...
+
+  depends_on = [module.crds]
 }
 ```
 
 [terraform/examples/customer-root-module](terraform/examples/customer-root-module/)
-is a complete example to copy and fill in. The module installs the published
-charts and images, so nothing is built from source.
+is a complete example to copy and fill in, and the module's
+[README](terraform/modules/data-plane/README.md) explains every input.
+
+Terraform creates the namespaces, permissions and network rules, and an updater
+that runs in your cluster. The updater installs the platform from a signed
+release, checked against a root of trust you pin, and keeps it up to date: by
+default it installs patches by itself and asks for your approval for everything
+else. Nothing is built from source.
 
 ## Versions
 
-Each release is a `vX.Y.Z` tag. It publishes the `allodium-agent`,
-`spark-connect`, `marimo`, and `query-log` images to
+Each release is a `vX.Y.Z` tag. It publishes the `allodium-agent`, `issuer`,
+`marimo`, `query-log`, `release-verifier` and `spark-connect` images to
 `ghcr.io/allodium-co/dataplane` and the charts to
 `oci://ghcr.io/allodium-co/dataplane/charts`, all under the same version. It
 also publishes the Terraform module, as a signed archive on its GitHub Release;
-the module's [README](terraform/modules/data-plane/README.md#verifying-the-module-archive)
-says how to pin and verify it. Releases up to `v0.3.0` have no module archive.
-The module in this repository is not a release: it refuses to plan until you set
-`updater_image`.
+the module's
+[README](terraform/modules/data-plane/README.md#verifying-the-module-archive)
+says how to pin and verify it. An install made with `v0.3.0` or older can't be
+upgraded: install it again. The module in this repository is not a release: it
+refuses to plan until you set `updater_image`.
 
 Every image a published chart renders — both Allodium's images and upstream images
 (Trino, Polaris, Postgres, Envoy, Valkey, OPA, OpenTelemetry Collector,
@@ -71,12 +89,12 @@ release candidates for the pilot.
 
 ### Verifying releases
 
-Every Allodium-published image (`allodium-agent`, `spark-connect`, `marimo`,
-`query-log`) is signed keyless with [Cosign](https://docs.sigstore.dev/)
-through GitHub Actions OIDC, and carries signed SPDX JSON SBOM (`spdxjson`) and
-SLSA v1.0 build provenance (`slsaprovenance1`) attestations in GHCR.
+Every Allodium-published image (the six above) is signed keyless with
+[Cosign](https://docs.sigstore.dev/) through GitHub Actions OIDC, and carries
+signed SPDX JSON SBOM (`spdxjson`) and SLSA v1.0 build provenance
+(`slsaprovenance1`) attestations in GHCR.
 
-All four images of a release `vX.Y.Z` share the same Sigstore certificate
+All images of a release `vX.Y.Z` share the same Sigstore certificate
 issuer and identity:
 
 - **OIDC issuer:** `https://token.actions.githubusercontent.com`

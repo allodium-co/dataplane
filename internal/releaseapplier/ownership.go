@@ -17,14 +17,25 @@ const (
 	applyOperation          = "Apply"
 	scaleSubresource        = "scale"
 	restartedAtAnnotation   = "kubectl.kubernetes.io/restartedAt"
+	renewedCertAnnotation   = "allodium.co/tls-sha256"
 	ownerLabelPointerSuffix = "allodium.io~1owner"
 )
 
 var (
 	metadataElement = fieldpath.FieldNameElement("metadata")
 	statusElement   = fieldpath.FieldNameElement("status")
-	restartMarkPath = fieldpath.MakePathOrDie("spec", "template", "metadata", "annotations", restartedAtAnnotation)
+
+	restartMarks     = []string{restartedAtAnnotation, renewedCertAnnotation}
+	restartMarkPaths = podTemplateAnnotationPaths(restartMarks)
 )
+
+func podTemplateAnnotationPaths(keys []string) *fieldpath.Set {
+	out := fieldpath.NewSet()
+	for _, key := range keys {
+		out.Insert(fieldpath.MakePathOrDie("spec", "template", "metadata", "annotations", key))
+	}
+	return out
+}
 
 func isOwnApplyEntry(entry map[string]any) bool {
 	return text(entry, "manager") == FieldManager &&
@@ -165,7 +176,7 @@ func isLeftToItsWriter(path fieldpath.Path, rendered *fieldpath.Set) bool {
 	case path[0].Equals(metadataElement):
 		return !rendered.Has(path)
 	default:
-		return path.Equals(restartMarkPath)
+		return restartMarkPaths.Has(path)
 	}
 }
 

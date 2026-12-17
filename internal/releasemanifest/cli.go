@@ -30,8 +30,8 @@ const usage = `usage:
   release-manifest check    --manifest FILE --charts-dir DIR [--version V]
                             [--values COMPONENT=FILE]... [--previous-polaris-schema N]
                             [--changed-paths FILE] [--first-party-registry REG]
-  release-manifest compare-install --manifest FILE --charts-dir DIR --plan FILE
-                            [--first-party-registry REG]
+  release-manifest render-install --manifest FILE --charts-dir DIR --plan FILE
+                            [--image-registry REG]
 `
 
 type valuesFlag map[string][]string
@@ -106,8 +106,8 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		return runGenerate(args[1:], stdout, stderr)
 	case "check":
 		return runCheck(args[1:], stdout, stderr)
-	case "compare-install":
-		return runCompareInstall(args[1:], stdout, stderr)
+	case "render-install":
+		return runRenderInstall(args[1:], stdout, stderr)
 	default:
 		_, _ = io.WriteString(stderr, usage)
 		return exitUsage
@@ -227,25 +227,26 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-type compareInstallFlags struct {
+type renderInstallFlags struct {
 	manifest string
 	plan     string
-	opts     CompareInstallOptions
+	opts     RenderInstallOptions
 }
 
-func parseCompareInstallFlags(args []string, stderr io.Writer) (compareInstallFlags, error) {
-	var f compareInstallFlags
-	fs := flag.NewFlagSet("compare-install", flag.ContinueOnError)
+func parseRenderInstallFlags(args []string, stderr io.Writer) (renderInstallFlags, error) {
+	var f renderInstallFlags
+	fs := flag.NewFlagSet("render-install", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&f.manifest, "manifest", "", "release manifest whose signed render the install must equal")
-	fs.StringVar(&f.plan, "plan", "", "terraform show -json output holding the install-config ConfigMap and the helm releases")
+	fs.StringVar(&f.manifest, "manifest", "", "release manifest to render")
+	fs.StringVar(&f.plan, "plan", "", "terraform show -json output holding the install-config ConfigMap to render with")
 	fs.StringVar(&f.opts.ChartsDir, "charts-dir", "", "directory holding the packaged platform chart archives")
-	fs.StringVar(&f.opts.FirstPartyRegistry, "first-party-registry", DefaultFirstPartyRegistry, "registry path of the first-party images")
+	fs.StringVar(&f.opts.ImageRegistry, "image-registry", DefaultFirstPartyRegistry, "registry path the install pulls the first-party images from")
 	if err := fs.Parse(args); err != nil {
 		return f, err
 	}
+	f.opts.ImageRegistry = strings.TrimRight(f.opts.ImageRegistry, "/")
 	for _, required := range [][2]string{
-		{"--manifest", f.manifest}, {"--charts-dir", f.opts.ChartsDir}, {"--plan", f.plan},
+		{"--manifest", f.manifest}, {"--charts-dir", f.opts.ChartsDir}, {"--plan", f.plan}, {"--image-registry", f.opts.ImageRegistry},
 	} {
 		if required[1] == "" {
 			return f, fmt.Errorf("%s is required", required[0])
@@ -254,52 +255,45 @@ func parseCompareInstallFlags(args []string, stderr io.Writer) (compareInstallFl
 	return f, nil
 }
 
-func runCompareInstall(args []string, stdout, stderr io.Writer) int {
-	f, err := parseCompareInstallFlags(args, stderr)
+func runRenderInstall(args []string, stdout, stderr io.Writer) int {
+	f, err := parseRenderInstallFlags(args, stderr)
 	if err != nil {
-		return usageError(stderr, "compare-install", err)
+		return usageError(stderr, "render-install", err)
 	}
-	result, err := compareInstallFiles(f)
+	rendered, err := renderInstallFiles(f)
 	if err != nil {
 		for _, line := range strings.Split(err.Error(), "\n") {
-			_, _ = fmt.Fprintf(stderr, "release-manifest compare-install: %s\n", line)
+			_, _ = fmt.Fprintf(stderr, "release-manifest render-install: %s\n", line)
 		}
 		return exitFailed
 	}
-	if len(result.Differences) > 0 {
-		for _, d := range result.Differences {
-			_, _ = fmt.Fprintln(stderr, d)
-		}
-		_, _ = fmt.Fprintf(stderr, "release-manifest compare-install: the helm install and the signed release differ in %d place(s)\n", len(result.Differences))
-		return exitFailed
-	}
-	_, _ = fmt.Fprintf(stdout, "release-manifest compare-install: OK (objects compared: %s)\n", result.summary())
+	_, _ = fmt.Fprintf(stdout, "release-manifest render-install: OK (objects rendered: %s)\n", summarize(rendered))
 	return exitOK
 }
 
-func compareInstallFiles(f compareInstallFlags) (InstallComparison, error) {
+func renderInstallFiles(f renderInstallFlags) ([]ComponentObjects, error) {
 	rawManifest, err := os.ReadFile(f.manifest)
 	if err != nil {
-		return InstallComparison{}, err
+		return nil, err
 	}
 	m, err := release.ParseManifest(rawManifest)
 	if err != nil {
-		return InstallComparison{}, fmt.Errorf("%s: %w", f.manifest, err)
+		return nil, fmt.Errorf("%s: %w", f.manifest, err)
 	}
 	rawPlan, err := os.ReadFile(f.plan)
 	if err != nil {
-		return InstallComparison{}, err
+		return nil, err
 	}
-	plan, err := ParseInstallPlan(rawPlan)
+	cfg, err := PlannedInstallConfig(rawPlan)
 	if err != nil {
-		return InstallComparison{}, fmt.Errorf("%s: %w", f.plan, err)
+		return nil, fmt.Errorf("%s: %w", f.plan, err)
 	}
-	return CompareInstall(context.Background(), m, plan, f.opts)
+	return RenderInstall(context.Background(), m, cfg, f.opts)
 }
 
-func (c InstallComparison) summary() string {
-	parts := make([]string, 0, len(c.Compared))
-	for _, comp := range c.Compared {
+func summarize(rendered []ComponentObjects) string {
+	parts := make([]string, 0, len(rendered))
+	for _, comp := range rendered {
 		parts = append(parts, fmt.Sprintf("%s %d", comp.Component, comp.Count))
 	}
 	return strings.Join(parts, ", ")

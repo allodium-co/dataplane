@@ -4,8 +4,8 @@ image:
   # Published agent image. .github/workflows/publish-charts.yml pushes to
   # ghcr.io/${{ github.repository }}/allodium-agent, i.e. this path; the
   # customer/standalone path pulls this digest-pinned build from there.
-  # make up-tenant overrides repository+tag (the module's agent_image) to use a
-  # build+kind-load'd localhost image.
+  # make up-tenant stamps repository+digest with the local build it signs into
+  # a dev release.
   repository: ghcr.io/allodium-co/dataplane/allodium-agent
   # Explicit tag override (takes precedence over digest when set). Empty uses
   # digest when set, otherwise this chart's appVersion.
@@ -83,7 +83,7 @@ compute:
   # Changing it restarts running warehouses onto the new image.
   # openpolicyagent/opa:1.22.4-static, pinned by its multi-arch index digest:
   # the same pin the agent has built in. It is written out here because a
-  # signed release names every image, so a Helm install that left this empty
+  # signed release names every image, so an install that left this empty
   # would run an agent Deployment no signed release renders.
   trinoOpaImage: "openpolicyagent/opa@sha256:12cecac5a174368f7d3f09d3a19d040ebe0c91d576e520335ae7a985a26e39d3"
   # queryLogCollectorUrl: the in-cluster URL of the data plane's OpenTelemetry

@@ -6,6 +6,9 @@
 terraform {
   required_version = ">= 1.7"
   required_providers {
+    # The module uses no Helm. A tenant's state can still hold the releases it
+    # installed, and Terraform needs their provider, in this major version and
+    # configured, to take them out of the state.
     helm = {
       source  = "hashicorp/helm"
       version = "~> 2.12"
@@ -43,13 +46,7 @@ resource "random_password" "postgres" {
 module "data_plane" {
   source = "../../modules/data-plane"
 
-  chart_registry = var.chart_registry
-  chart_version  = var.chart_version
-
-  agent_image     = var.agent_image
-  spark_image     = var.spark_image
-  query_log_image = var.query_log_image
-  issuer_image    = var.issuer_image
+  release_version = var.release_version
 
   s3_endpoint   = var.s3_endpoint
   s3_region     = var.s3_region
@@ -75,6 +72,9 @@ module "data_plane" {
   updater_namespace = var.updater_namespace
 
   updater_image                 = var.updater_image
+  updater_reset_floor_for_root  = var.updater_reset_floor_for_root
+  updater_automatic_rollback    = var.updater_automatic_rollback
+  updater_watch_period          = var.updater_watch_period
   updater_pinned_root           = var.updater_pinned_root
   updater_min_sequence          = var.updater_min_sequence
   update_policy                 = var.update_policy
@@ -87,6 +87,10 @@ module "data_plane" {
   updater_minor_soak            = var.updater_minor_soak
   updater_image_registry        = var.updater_image_registry
   updater_extra_allowed_digests = var.updater_extra_allowed_digests
+
+  # The local feed is signed under a throwaway dev root, and nothing it signs is
+  # logged publicly.
+  updater_allow_unenforced_sigsum = true
 
   control_plane_endpoint = var.control_plane_endpoint
   # The control plane runs in the same kind cluster: an empty list makes the

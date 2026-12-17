@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# verify-updater-rbac.sh — live check of what the updater's two ServiceAccounts,
-# release-verifier and release-applier, may and may not do on a cluster.
+# verify-updater-rbac.sh — live check of what the updater's ServiceAccounts,
+# release-verifier, release-applier and await-install, may and may not do on a
+# cluster.
 #
 # It authenticates as each account with a short-lived token of its own and checks:
 #   - every right in terraform/modules/data-plane/files/updater-rbac.json is held;
@@ -8,7 +9,7 @@
 #     cluster-scoped objects are out of reach, as is the other tenant;
 #   - the updater namespace refuses a pod with any image but the pinned one;
 #   - only Kubernetes itself, cluster administrators and the subjects named in
-#     TRUSTED_SUBJECTS can act as the applier.
+#     TRUSTED_SUBJECTS can act as the applier or as await-install.
 # It changes nothing: it creates access reviews, dry-run pods and tokens.
 #
 # Usage: scripts/verify-updater-rbac.sh <tenant> [other-tenant]
@@ -38,6 +39,7 @@ SELF_DIGEST_POLICY="$MODULE_FILES/updater-self-digest-policy.yaml.tftpl"
 
 VERIFIER="release-verifier"
 APPLIER="release-applier"
+WAITER="await-install"
 PROBES_PER_REQUEST=250
 FAILURES=0
 
@@ -74,7 +76,7 @@ report() {
 # [{updater, platform: {issuer, storage, compute}}]; the first one is checked in
 # full, a second one only for isolation.
 build_probes() {
-  jq --argjson tenants "$1" --arg verifier "$VERIFIER" --arg applier "$APPLIER" '
+  jq --argjson tenants "$1" --arg verifier "$VERIFIER" --arg applier "$APPLIER" --arg waiter "$WAITER" '
     def split_resource: split("/") | {resource: .[0], subresource: (.[1] // "")};
     def probe($section; $as; $expect; $ns; $group; $resource; $name; $verb):
       ($resource | split_resource)
@@ -95,10 +97,12 @@ build_probes() {
     | (["get", "list", "watch"] + $write) as $all
     | "\($t.updater)/\($verifier)" as $v
     | "\($t.updater)/\($applier)" as $a
+    | "\($t.updater)/\($waiter)" as $w
     | "lakehouse.allodium.dev" as $crd
     | [
         granted("01 Allowed in the updater namespace"; $v; $t.updater; $rbac.verifier_updater),
         granted("01 Allowed in the updater namespace"; $a; $t.updater; $rbac.applier_updater),
+        granted("01 Allowed in the updater namespace"; $w; $t.updater; $rbac.install_wait),
         ($platform[] as $ns
           | granted("02 Allowed in the platform namespaces"; $v; $ns; $rbac.verifier_platform),
             granted("02 Allowed in the platform namespaces"; $a; $ns; $rbac.applier_platform)),
@@ -160,7 +164,7 @@ build_probes() {
 
         (if ($tenants | length) < 2 then empty else
           ([$tenants[0], $tenants[1]], [$tenants[1], $tenants[0]]) as [$from, $to]
-          | ($verifier, $applier) as $account
+          | ($verifier, $applier, $waiter) as $account
           | ([$to.updater] + [$to.platform[]]) as $theirs
           | ["get", "list", "create", "patch", "delete"] as $verbs
           | denied("11 Denied: the other tenant"; "\($from.updater)/\($account)"; $theirs; "apps"; ["deployments"]; $verbs),
@@ -168,6 +172,12 @@ build_probes() {
             denied("11 Denied: the other tenant"; "\($from.updater)/\($account)"; $theirs; $crd; ["platformstates", "releases"]; $verbs)
         end)
       ]
+    # await-install gets every question the other two get, and no for an answer
+    # except to its own one right.
+    | [.[] | select(.as == $w and .expect == "yes") | del(.section, .expect)] as $its_own
+    | . + [.[] | select((.as == $v or .as == $a) and (.section | startswith("11 ") | not))
+        | . + {section: "12 Denied to await-install: everything else", as: $w, expect: "no"}
+        | select(del(.section, .expect) as $probe | $its_own | index([$probe]) == null)]
     | unique'
 }
 
@@ -224,14 +234,15 @@ judge_resources() {
     | .[] | "FAIL\tthe API server has no resource \(split(" ") | .[1] + (if .[0] == "" then "" else ".\(.[0])" end)), so its probes prove nothing"'
 }
 
-# Report lines for every subject that can act as the applier in the updater
-# namespace. $1: file with that namespace's Roles and RoleBindings, $2: file with
-# the ClusterRoles and ClusterRoleBindings, $3: the updater namespace.
+# Report lines for every subject that can act as the applier or as await-install
+# in the updater namespace: one check, since being in one namespace they share
+# most of the ways. $1: file with that namespace's Roles and RoleBindings,
+# $2: file with the ClusterRoles and ClusterRoleBindings, $3: the updater namespace.
 # $4: the trusted subjects, comma separated. "strict" permissions fail for anyone
 # but Kubernetes itself, cluster administrators and those; the others are
 # roundabout ways, which are listed to judge.
 judge_applier_impostors() {
-  jq -nr --slurpfile own "$1" --slurpfile cluster "$2" --arg ns "$3" --arg trusted "$4" --arg applier "$APPLIER" '
+  jq -nr --slurpfile own "$1" --slurpfile cluster "$2" --arg ns "$3" --arg trusted "$4" --arg applier "$APPLIER" --arg waiter "$WAITER" '
     def covers($wanted): (. // []) | any(. == "*" or . == $wanted);
     def covers_resource($wanted):
       ($wanted | split("/")[1] // "") as $sub
@@ -239,21 +250,23 @@ judge_applier_impostors() {
     def names_reach($names): (.resourceNames // []) as $only
       | ($names == null) or ($only == []) or any($only[]; . as $n | any($names[]; . == $n));
 
-    "system:serviceaccount:\($ns):\($applier)" as $username
+    [$applier, $waiter] as $accounts
+    | ($accounts | map("system:serviceaccount:\($ns):\(.)")) as $usernames
+    | ($accounts | join(" or ")) as $either
     | [
         {g: "", r: "pods", v: ["create"]},
         (("deployments", "replicasets", "statefulsets", "daemonsets") | {g: "apps", r: ., v: ["create", "update", "patch"]}),
         {g: "", r: "replicationcontrollers", v: ["create", "update", "patch"]},
         (("jobs", "cronjobs") | {g: "batch", r: ., v: ["create", "update", "patch"]}),
-        {g: "", r: "serviceaccounts/token", v: ["create"], names: [$applier]},
-        {g: "", r: "serviceaccounts", v: ["impersonate"], names: [$applier]},
-        {g: "", r: "users", v: ["impersonate"], names: [$username], cluster_only: true},
+        {g: "", r: "serviceaccounts/token", v: ["create"], names: $accounts},
+        {g: "", r: "serviceaccounts", v: ["impersonate"], names: $accounts},
+        {g: "", r: "users", v: ["impersonate"], names: $usernames, cluster_only: true},
         {g: "", r: "groups", v: ["impersonate"], cluster_only: true},
         (("pods/exec", "pods/attach") | {g: "", r: ., v: ["get", "create"]}),
         {g: "", r: "pods/ephemeralcontainers", v: ["update", "patch"]}
       ] as $strict
     | [
-        {g: "", r: "secrets", v: ["create", "update", "patch"], why: "a token Secret for the applier, with help from someone who can read it"},
+        {g: "", r: "secrets", v: ["create", "update", "patch"], why: "a token Secret for either account, with help from someone who can read it"},
         {g: "", r: "nodes/proxy", v: ["get", "create"], why: "exec through the kubelet", cluster_only: true},
         (("roles", "clusterroles") | {g: "rbac.authorization.k8s.io", r: ., v: ["bind", "escalate"], why: "granting itself more"})
       ] as $roundabout
@@ -288,7 +301,7 @@ judge_applier_impostors() {
     | [$objects[] | select((.kind == "RoleBinding" and .metadata.namespace == $ns) or .kind == "ClusterRoleBinding")] as $bindings
     | (if any($bindings[]; .kind == "ClusterRoleBinding") and any($bindings[]; .kind == "RoleBinding") and $roles != []
        then empty
-       else "FAIL\tno RoleBindings in \($ns) or no ClusterRoleBindings were read, so nothing shows who can act as \($applier)" end),
+       else "FAIL\tno RoleBindings in \($ns) or no ClusterRoleBindings were read, so nothing shows who can act as \($either)" end),
       ([$bindings[] | . as $b
         | ([$roles[] | select(.kind == $b.roleRef.kind and .metadata.name == $b.roleRef.name) | .rules[]?]) as $rules
         | ($rules | holds($strict; $b.kind == "ClusterRoleBinding") + makes_token_secrets) as $direct
@@ -297,14 +310,14 @@ judge_applier_impostors() {
         | "\($s | subject), bound by \($b.kind) \($b.metadata.name) to \($b.roleRef.kind) \($b.roleRef.name)" as $who
         | if ($s | of_kubernetes($b)) then {level: "ok"}
           elif ($s | an_administrator($b)) then {level: "NOTE", text: "\($s | subject) is a cluster administrator, through \($b.metadata.name)"}
-          elif $direct != [] and ($trusted_subjects | index($s | subject)) then {level: "NOTE", text: "\($who), is trusted to act as \($applier): \($direct | join("; "))"}
+          elif $direct != [] and ($trusted_subjects | index($s | subject)) then {level: "NOTE", text: "\($who), is trusted to act as \($either): \($direct | join("; "))"}
           elif $direct != [] and ($s | a_node) then {level: "NOTE", text: "nodes, through \($b.metadata.name), may: \($direct | join("; "))"}
-          elif $direct != [] then {level: "FAIL", text: "\($who), can act as \($applier): \($direct | join("; "))"}
-          elif $indirect != [] then {level: "NOTE", text: "\($who), has a roundabout way to act as \($applier): \($indirect | join("; "))"}
+          elif $direct != [] then {level: "FAIL", text: "\($who), can act as \($either): \($direct | join("; "))"}
+          elif $indirect != [] then {level: "NOTE", text: "\($who), has a roundabout way to act as \($either): \($indirect | join("; "))"}
           else {level: "ok"} end] as $verdicts
        | ($verdicts[] | select(.level != "ok") | "\(.level)\t\(.text)"),
          (if any($verdicts[]; .level == "FAIL") then empty
-          else "PASS\tbeyond Kubernetes itself and the subjects noted above, nobody can act as \($applier) (\($verdicts | length) subjects of \($bindings | length) bindings checked)" end))'
+          else "PASS\tbeyond Kubernetes itself and the subjects noted above, nobody can act as \($either) (\($verdicts | length) subjects of \($bindings | length) bindings checked)" end))'
 }
 
 # Report lines on the cluster-scoped policies of both tenants. $1: file with the
@@ -571,7 +584,7 @@ main() {
   check_rights
 
   section "Real requests"
-  for account in "$UPDATER_NS/$VERIFIER" "$UPDATER_NS/$APPLIER"; do
+  for account in "$UPDATER_NS/$VERIFIER" "$UPDATER_NS/$APPLIER" "$UPDATER_NS/$WAITER"; do
     want_forbidden "$account" get secrets -n "$(jq -r '.[0].platform.issuer' <<<"$tenants")"
     want_forbidden "$account" get secrets -n "$UPDATER_NS"
     want_forbidden "$account" get configmap updater-pinned-root -n "$UPDATER_NS"
@@ -581,7 +594,7 @@ main() {
   section "Admission in $UPDATER_NS"
   check_admission
 
-  section "Who can act as $APPLIER"
+  section "Who can act as $APPLIER or $WAITER"
   check_impostors
 
   if [ -n "$other_updater" ]; then

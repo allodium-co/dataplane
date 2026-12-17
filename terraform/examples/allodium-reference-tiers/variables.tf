@@ -20,19 +20,48 @@ variable "kube_context" {
 
 # Published artifacts ------------------------------------------------------------
 
-variable "chart_registry" {
-  description = "[structural] OCI registry + path hosting the published data-plane charts, no oci:// prefix. Same registry on every tier — only chart_version below moves."
+variable "release_version" {
+  description = "[tier-specific] Version of the release the updater installs first, and the only one it installs under update_policy manual. Dev typically tracks the newest pre-release under test; uat pins the release candidate being validated before it ships to prd; prd pins the released version."
   type        = string
-  default     = "ghcr.io/allodium-co/dataplane/charts"
 }
 
-variable "chart_version" {
-  description = "[tier-specific] Pinned semver of the published allodium-dataplane-{compute,storage} charts to install. Dev typically tracks the newest pre-release build under test; uat pins the release candidate being validated before it ships to prd; prd pins the released version."
+variable "update_policy" {
+  description = "[tier-specific] Which later releases the updater installs by itself: manual, approve, patch-auto or auto."
   type        = string
+  default     = "patch-auto"
+}
+
+variable "updater_channel" {
+  description = "[tier-specific] Release channel release_version is published on: stable, beta or dev."
+  type        = string
+  default     = "stable"
+}
+
+variable "updater_feed_url" {
+  description = "[structural] Signed release feed the updater installs from: the public staging feed, whose root is staging-root.json beside this file."
+  type        = string
+  default     = "https://allodium-co.github.io/releases/staging"
+}
+
+variable "updater_feed_cidrs" {
+  description = "[structural] CIDR(s) the updater_feed_url host resolves to, as published at https://allodium-co.github.io/releases/staging/egress-cidrs.json."
+  type        = list(string)
+  default = [
+    "185.199.108.153/32",
+    "185.199.109.153/32",
+    "185.199.110.153/32",
+    "185.199.111.153/32",
+    "192.30.252.153/32",
+    "192.30.252.154/32",
+    "2606:50c0:8000::153/128",
+    "2606:50c0:8001::153/128",
+    "2606:50c0:8002::153/128",
+    "2606:50c0:8003::153/128",
+  ]
 }
 
 variable "updater_image" {
-  description = "[tier-specific] Digest-pinned release-verifier image of the same release as chart_version, e.g. ghcr.io/allodium-co/dataplane/release-verifier@sha256:<64 hex>. Required because this root sources the module from the checkout, and only a released module names its own image. Find the digest with `docker buildx imagetools inspect ghcr.io/allodium-co/dataplane/release-verifier:<chart_version>`."
+  description = "[tier-specific] Digest-pinned release-verifier image of the release this checkout is at, e.g. ghcr.io/allodium-co/dataplane/release-verifier@sha256:<64 hex>. Required because this root sources the module from the checkout, and only a released module names its own image. Find the digest with `docker buildx imagetools inspect ghcr.io/allodium-co/dataplane/release-verifier:<version>`."
   type        = string
 }
 

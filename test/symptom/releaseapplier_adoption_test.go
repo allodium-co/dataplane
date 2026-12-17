@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/initsecrets"
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 	"github.com/allodium-co/dataplane/internal/releaseapplier"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
@@ -508,6 +509,7 @@ func TestAdoptionKeepsWhatOperatorsChangedOnPurpose(t *testing.T) {
 	h.patch(h.web()+"/scale?fieldManager=kubectl", `{"spec":{"replicas":5}}`)
 	h.patch(h.web()+"?fieldManager=team-tool", `{"metadata":{"annotations":{"team.example.com/owner":"data"},"labels":{"team":"data"}}}`)
 	h.patch(h.web()+"?fieldManager=kubectl-rollout", `{"spec":{"template":{"metadata":{"annotations":{"`+restartedAtKey+`":"`+restartedAt+`"}}}}}`)
+	h.patch(h.web()+"?fieldManager=certificate-job", `{"spec":{"template":{"metadata":{"annotations":{"`+initsecrets.TLSSHA256Annotation+`":"renewed"}}}}}`)
 	for _, job := range []string{"prepare-r5", "migrate-r5"} {
 		h.expireJob(job)
 	}
@@ -520,6 +522,7 @@ func TestAdoptionKeepsWhatOperatorsChangedOnPurpose(t *testing.T) {
 			"metadata/annotations/team.example.com|owner":                          "data",
 			"metadata/labels/team":                                                 "data",
 			"spec/template/metadata/annotations/kubectl.kubernetes.io|restartedAt": restartedAt,
+			"spec/template/metadata/annotations/allodium.co|tls-sha256":            "renewed",
 		} {
 			keys := strings.Split(path, "/")
 			for i := range keys {

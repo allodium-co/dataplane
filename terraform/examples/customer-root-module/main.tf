@@ -1,10 +1,6 @@
 terraform {
   required_version = ">= 1.7"
   required_providers {
-    helm = {
-      source  = "hashicorp/helm"
-      version = "~> 2.12"
-    }
     kubernetes = {
       source  = "hashicorp/kubernetes"
       version = "~> 2.27"
@@ -14,12 +10,6 @@ terraform {
 
 provider "kubernetes" {
   config_path = var.kubeconfig_path
-}
-
-provider "helm" {
-  kubernetes {
-    config_path = var.kubeconfig_path
-  }
 }
 
 # The cluster's CRDs, shared by every tenant on it. This example puts one
@@ -33,14 +23,18 @@ module "crds" {
 }
 
 module "data_plane" {
-  # TODO(ALL-159): resolves once the module is listed on the public Terraform
-  # Registry. source/version can't reference a variable (Terraform requires
-  # both to be static strings) — bump version alongside chart_version in
-  # tfvars on upgrade; the two move together (see the module's README.md).
+  # source and version can't reference a variable: Terraform requires both to
+  # be static strings. The updater upgrades the platform by itself, within what
+  # update_policy allows; this version brings a newer updater, and the rights
+  # and policies a newer release may need (see the module's README.md).
   source  = "allodium-co/allodium-dataplane/kubernetes"
   version = "0.1.0"
 
-  chart_version = var.chart_version
+  release_version     = var.release_version
+  update_policy       = var.update_policy
+  updater_feed_url    = var.updater_feed_url
+  updater_feed_cidrs  = var.updater_feed_cidrs
+  updater_pinned_root = file(var.updater_pinned_root_file)
 
   s3_endpoint   = var.s3_endpoint
   s3_access_key = var.s3_access_key
@@ -71,7 +65,9 @@ module "data_plane" {
   workspace_origin = var.workspace_origin
   tls              = var.tls
 
-  # The module refuses to upgrade over CRDs older than it needs, and reads
-  # them only after module.crds has applied them.
+  # The module refuses to install over CRDs older than it needs, and reads them
+  # only after module.crds has applied them. On a new cluster, install them on
+  # their own first, with terraform apply -target=module.crds: Terraform can't
+  # plan the module before they exist.
   depends_on = [module.crds]
 }

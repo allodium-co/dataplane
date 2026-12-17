@@ -38,6 +38,7 @@ func TestTheModuleGrantsExactlyTheRulesTheUpdaterIsBuiltFor(t *testing.T) {
 		"verifier_platform": releaseverifier.PlatformReadOnlyRBACRules(),
 		"applier_updater":   UpdaterNamespaceRBACRules(),
 		"applier_platform":  PlatformNamespaceRBACRules(),
+		"install_wait":      InstallWaitRBACRules(),
 	}
 	got := moduleRBAC(t)
 	if names, wantNames := slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(want)); !slices.Equal(names, wantNames) {
@@ -55,7 +56,7 @@ func TestTheModuleHasNoUpdaterRuleOutsideItsRulesFile(t *testing.T) {
 	ruleBlock := regexp.MustCompile(`(?m)^\s*rule\s*\{`)
 	ruleSource := regexp.MustCompile(`dynamic "rule" \{\s*for_each = local\.updater_rbac\.(\w+)`)
 	var sources []string
-	for _, file := range []string{"updater.tf", "updater_applier.tf"} {
+	for _, file := range []string{"updater.tf", "updater_applier.tf", "install_wait.tf"} {
 		raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", file))
 		if err != nil {
 			t.Fatal(err)

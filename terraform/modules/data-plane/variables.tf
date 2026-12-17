@@ -1,19 +1,9 @@
-# This module installs the published allodium-dataplane-compute and
-# allodium-dataplane-storage Helm charts (OCI, chart_registry + chart_version)
-# into the cluster your kubernetes/helm providers point at, plus the
-# allodium-agent auth Secret the agent token lives in. See README.md for what
-# it installs, how to call it, and the full input/output reference.
-
-variable "chart_registry" {
-  description = "OCI registry + path hosting the published data-plane charts, no oci:// prefix (e.g. ghcr.io/allodium-co/dataplane/charts)"
-  type        = string
-  default     = "ghcr.io/allodium-co/dataplane/charts"
-}
-
-variable "chart_version" {
-  description = "Pinned semver version of the published allodium-dataplane-compute/allodium-dataplane-storage charts to install"
-  type        = string
-}
+# This module prepares a cluster for the data plane and installs the updater,
+# which installs and upgrades the allodium-dataplane-issuer, -storage and
+# -compute charts from signed releases. The module itself keeps what the updater
+# may not create: namespaces, identities, rights, NetworkPolicies and Secrets.
+# See README.md for what it installs, how to call it, and the full input/output
+# reference.
 
 variable "s3_endpoint" {
   description = "URL of your S3-compatible object store, as scheme://host[:port] with no path, e.g. https://s3.eu-west-1.amazonaws.com or http://10.0.20.15:9000. Use http only for a store reached over a private network: credentials and table data then cross it unencrypted. Clients use path-style addressing (scheme://host/bucket)."
@@ -80,9 +70,9 @@ variable "s3_bucket" {
 
 # How the Trino warehouses get access to table files. The rules that span
 # several inputs (an AWS endpoint needs s3_role_arn; catalog_only takes
-# neither s3_sts_endpoint nor s3_role_arn) are preconditions on the compute
-# release in main.tf, because a variable's own validation can't read another
-# variable before Terraform 1.9.
+# neither s3_sts_endpoint nor s3_role_arn) are preconditions on
+# terraform_data.install_checks in main.tf, because a variable's own validation
+# can't read another variable before Terraform 1.9.
 variable "storage_credential_mode" {
   description = "How the Trino warehouses get access to table files. \"vended\" (the default): the warehouses hold no object-store key; for each query Polaris vends short-lived credentials scoped to the tables it reads (read-only for a user with TABLE_READ_DATA, read-write with write privileges), so a user's catalog grants decide which files they can read as well as which tables they can load. It needs STS AssumeRole on the store: S3-compatible stores such as MinIO, RustFS and Ceph usually answer STS at s3_endpoint (else set s3_sts_endpoint), and AWS needs s3_role_arn. \"catalog_only\": for stores without STS, such as Cloudflare R2 or Backblaze B2. It is weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide s3_access_key, so file reads are not scoped per table or per user. Spark Connect clusters, when spark_enabled, read files with their own bucket-wide key, spark_s3_access_key, in both modes."
   type        = string
@@ -207,7 +197,7 @@ variable "issuer_tls_secret_name" {
 }
 
 variable "issuer_signing_key_secret_name" {
-  description = "Optional existing Secret in issuer_namespace holding the issuer's ES256 P-256 signing key under active.pem (and optional *.pub.pem overlap keys during rotation). Empty (the default) lets the issuer generate, preserve and rotate Secret/issuer-signing-keys in-cluster with zero private keys in Helm releases or Terraform state."
+  description = "Optional existing Secret in issuer_namespace holding the issuer's ES256 P-256 signing key under active.pem (and optional *.pub.pem overlap keys during rotation). Empty (the default) lets the issuer generate, preserve and rotate Secret/issuer-signing-keys in-cluster with no private key in an install ConfigMap or Terraform state."
   type        = string
   default     = ""
   nullable    = false
@@ -248,18 +238,6 @@ variable "issuer_signing_key_rotation" {
   validation {
     condition     = can(regex("^([0-9]+(h|m|s))+$", var.issuer_signing_key_rotation.retire_wait)) && can(regex("[1-9]", var.issuer_signing_key_rotation.retire_wait))
     error_message = "issuer_signing_key_rotation.retire_wait must be a positive Go duration such as \"75m\"."
-  }
-}
-
-variable "issuer_image" {
-  description = "Image for the data-plane token issuer, as one full reference, for a mirror or a locally built image, e.g. registry.example.com/allodium/issuer@sha256:<digest> or localhost/allodium-issuer:<tag>. Empty (the default) keeps the image published with this chart version."
-  type        = string
-  default     = ""
-  nullable    = false
-
-  validation {
-    condition     = !can(regex("\\s", var.issuer_image))
-    error_message = "issuer_image must be empty or an image reference without whitespace, e.g. registry.example.com/allodium/issuer@sha256:<digest>."
   }
 }
 
@@ -572,9 +550,9 @@ variable "require_auth" {
 # Spark cluster holds a key that opens the whole bucket and a catalog
 # principal that can write every table, and any user code on a driver can
 # read both, so no row filter or column mask holds while Spark runs. The
-# rules that span these inputs and s3_access_key are preconditions on the
-# compute release in main.tf, because a variable's own validation can't read
-# another variable before Terraform 1.9.
+# rules that span these inputs and s3_access_key are preconditions on
+# terraform_data.install_checks in main.tf, because a variable's own validation
+# can't read another variable before Terraform 1.9.
 variable "spark_enabled" {
   description = "Whether your users may run Spark Connect clusters in this data plane. A data plane runs Spark or has row and column rules, never both: while true, the rules API refuses to create a rule. Setting it to false stops every running Spark cluster, losing the jobs running on it, and refuses new ones; the next apply removes Spark's catalog principal. Requires spark_s3_access_key and spark_s3_secret_key when true."
   type        = bool
@@ -624,78 +602,9 @@ variable "spark_executor_quota" {
   }
 }
 
-variable "agent_image" {
-  description = "Image for the Allodium agent. Leave all fields empty to use the digest-pinned image published with this chart version. Set repository to pull from a mirror (without a tag or digest), digest to pin a specific sha256:<64 hex> digest, or tag to override with a tag; an empty field keeps its default. Example: { repository = \"registry.example.com/allodium/allodium-agent\", digest = \"sha256:<64 hex>\" }."
-  type = object({
-    repository = optional(string, "")
-    tag        = optional(string, "")
-    digest     = optional(string, "")
-  })
-  default  = {}
-  nullable = false
-
-  validation {
-    condition     = var.agent_image.repository == "" || can(regex("^[A-Za-z0-9._-]+(:[0-9]+/[a-z0-9]+([._-]+[a-z0-9]+)*)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$", var.agent_image.repository))
-    error_message = "agent_image.repository must be empty or an image repository without a tag or digest, e.g. registry.example.com/allodium/allodium-agent or registry.example.com:5000/allodium/allodium-agent."
-  }
-
-  validation {
-    condition     = var.agent_image.tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.agent_image.tag))
-    error_message = "agent_image.tag must be empty or a valid image tag: up to 128 characters of letters, digits, '_', '.' and '-', not starting with '.' or '-'."
-  }
-
-  validation {
-    condition     = var.agent_image.digest == "" || can(regex("^sha256:[a-f0-9]{64}$", var.agent_image.digest))
-    error_message = "agent_image.digest must be empty or a digest of the form sha256:<64 lowercase hex>."
-  }
-}
-
-variable "spark_image" {
-  description = "Image for the Spark Connect clusters the agent spawns. Leave all fields empty to use the digest-pinned image published with this chart version. Set repository to pull from a mirror (without a tag or digest), digest to pin a specific sha256:<64 hex> digest, or tag to override with a tag; an empty field keeps its default. Example: { repository = \"registry.example.com/allodium/spark-connect\", digest = \"sha256:<64 hex>\" }."
-  type = object({
-    repository = optional(string, "")
-    tag        = optional(string, "")
-    digest     = optional(string, "")
-  })
-  default  = {}
-  nullable = false
-
-  validation {
-    condition     = var.spark_image.repository == "" || can(regex("^[A-Za-z0-9._-]+(:[0-9]+/[a-z0-9]+([._-]+[a-z0-9]+)*)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$", var.spark_image.repository))
-    error_message = "spark_image.repository must be empty or an image repository without a tag or digest, e.g. registry.example.com/allodium/spark-connect or registry.example.com:5000/allodium/spark-connect."
-  }
-
-  validation {
-    condition     = var.spark_image.tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.spark_image.tag))
-    error_message = "spark_image.tag must be empty or a valid image tag: up to 128 characters of letters, digits, '_', '.' and '-', not starting with '.' or '-'."
-  }
-
-  validation {
-    condition     = var.spark_image.digest == "" || can(regex("^sha256:[a-f0-9]{64}$", var.spark_image.digest))
-    error_message = "spark_image.digest must be empty or a digest of the form sha256:<64 lowercase hex>."
-  }
-}
-
-variable "tool_images" {
-  description = "Images for the per-user tool sessions the agent starts, keyed by tool (marimo is the one tool today), each pinned by digest as repository@sha256:<digest>. Leave empty to use the images published with this chart version; list a tool only to pull from a mirror or run a different build. The agent's tool catalog accepts digests only, so a session always runs exactly the image named here. Example: { marimo = \"registry.example.com/allodium/marimo@sha256:<64 hex>\" }."
-  type        = map(string)
-  default     = {}
-  nullable    = false
-
-  validation {
-    condition     = alltrue([for tool in keys(var.tool_images) : can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", tool))])
-    error_message = "Each tool_images key must be a tool name: a DNS label of 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit, e.g. marimo."
-  }
-
-  validation {
-    condition     = alltrue([for image in values(var.tool_images) : can(regex("^[^@\\s]+@sha256:[a-f0-9]{64}$", image))])
-    error_message = "Each tool_images value must be an image pinned by digest, repository@sha256:<64 lowercase hex>, e.g. registry.example.com/allodium/marimo@sha256:<digest>. Tags are refused: the agent's tool catalog accepts digests only."
-  }
-}
-
 # The rule that this address's namespace match ingress_controller_namespace
-# spans two variables, so it is a precondition on the compute release in
-# main.tf.
+# spans two variables, so it is a precondition on
+# terraform_data.install_checks in main.tf.
 variable "tool_gateway_address" {
   description = "host:port a notebook kernel in a tool session dials for the gateway's public names (wh-<id>.<dataplane_domain>, catalog.<dataplane_domain>), sending the real name as SNI and Host. *.<dataplane_domain> usually does not resolve inside the cluster, so this is normally the ingress controller's in-cluster Service on 443. The port must be 443: the data plane is served on 443 only, and tool pods may reach the ingress controller on no other port. Tool pods may reach only ingress_controller_namespace, so the Service must run there: an in-cluster Service name, <service>.<namespace>.svc[.<cluster domain>], whose namespace is not ingress_controller_namespace is refused at plan. Set it when your controller's Service has another name or namespace, e.g. \"my-ingress-controller.kube-system.svc.cluster.local:443\" with ingress_controller_namespace = \"kube-system\". Empty: the kernel resolves *.<dataplane_domain> itself."
   type        = string
@@ -1110,24 +1019,12 @@ variable "query_history_retention_months" {
   }
 }
 
-variable "query_log_image" {
-  description = "Image for the query-log service and the storage chart's Postgres setup and retention Jobs, as one full reference, for a mirror or a locally built image, e.g. registry.example.com/allodium/query-log@sha256:<digest> or localhost/allodium-query-log:<tag>. Empty (the default) keeps the image published with this chart version."
-  type        = string
-  default     = ""
-  nullable    = false
-
-  validation {
-    condition     = !can(regex("\\s", var.query_log_image))
-    error_message = "query_log_image must be empty or an image reference without whitespace, e.g. registry.example.com/allodium/query-log@sha256:<digest>."
-  }
-}
-
-# Pull credentials for a mirror. The module creates both namespaces itself,
-# so a customer can't put a pull Secret in them beforehand; the module writes
-# one into each instead. Customer-filled, and they never leave the cluster.
+# Pull credentials for a mirror. The module creates the namespaces itself, so a
+# customer can't put a pull Secret in them beforehand; the module writes one
+# into each instead. Customer-filled, and they never leave the cluster.
 variable "image_registry_credentials" {
   description = <<-EOT
-    Credentials for registries that require authentication to pull, as { <registry> = { username, password } }. Each key is the registry host with an optional port, exactly as it appears at the start of an image reference, with no scheme, path or trailing slash, e.g. registry.example.com or registry.example.com:5000. They are used for every image the module installs, or the agent starts, that comes from that registry: agent_image, spark_image, tool_images and query_log_image when they point at it. The credentials are stored in Terraform state, and in a kubernetes.io/dockerconfigjson Secret named image-pull in each of the two namespaces. Prefer a read-only token scoped to pulls. Example:
+    Credentials for registries that require authentication to pull, as { <registry> = { username, password } }. Each key is the registry host with an optional port, exactly as it appears at the start of an image reference, with no scheme, path or trailing slash, e.g. registry.example.com or registry.example.com:5000. They are used for every image the data plane runs, or the agent starts, that comes from that registry: the first-party images when updater_image_registry points at it, and the updater's own when updater_image does. The credentials are stored in Terraform state, and in a kubernetes.io/dockerconfigjson Secret named image-pull in each of issuer_namespace, storage_namespace, compute_namespace and updater_namespace. Prefer a read-only token scoped to pulls. Example:
       { "registry.example.com" = { username = "allodium-pull", password = var.registry_token } }
     Empty (the default): images are pulled without credentials.
   EOT
@@ -1157,10 +1054,12 @@ variable "image_registry_credentials" {
   }
 }
 
-# Read-only release verifier and audit-mode image-digest admission policies.
+# The updater: a release verifier, which checks releases against the pinned root
+# and changes nothing in the platform, and a release applier, which installs
+# what the verifier promoted.
 
 variable "updater_namespace" {
-  description = "Namespace the module creates for the read-only release verifier (its Release CRs, pinned TUF root, and ImageAllowList resource). Must differ from compute_namespace, storage_namespace, and issuer_namespace. A DNS-1123 label, e.g. allodium-dataplane-updater."
+  description = "Namespace the module creates for the updater: the release verifier, the release applier, the pinned TUF root, and the Release, ImageAllowList and PlatformState resources they keep. Must differ from compute_namespace, storage_namespace, and issuer_namespace. A DNS-1123 label, e.g. allodium-dataplane-updater."
   type        = string
   default     = "allodium-dataplane-updater"
   nullable    = false
@@ -1172,7 +1071,7 @@ variable "updater_namespace" {
 }
 
 variable "updater_image" {
-  description = "Digest-pinned image reference for the read-only release verifier (repository@sha256:<64 lowercase hex>), to pull it from a mirror or run a local build. Empty (the default) uses the image built with this module's release; a copy of the module that is not a published release has none, and refuses to plan until this is set. The updater namespace admission policy permits pods running only this digest."
+  description = "Digest-pinned image reference for the updater itself, the release verifier and the release applier (repository@sha256:<64 lowercase hex>), to pull it from a mirror or run a local build. The platform's images come from updater_image_registry instead. Empty (the default) uses the image built with this module's release; a copy of the module that is not a published release has none, and refuses to plan until this is set. The updater namespace admission policy permits pods running only this digest."
   type        = string
   default     = ""
   nullable    = false
@@ -1189,15 +1088,33 @@ variable "updater_image" {
 }
 
 variable "updater_pinned_root" {
-  description = "Optional JSON-encoded signed TUF root metadata pinned for release verification. Empty (the default) uses the published staging root bundled with this module (files/staging-root.json, matching https://allodium-co.github.io/releases/staging/metadata/1.root.json)."
+  description = "Signed TUF root metadata, as JSON, that every release is verified against: the 1.root.json published with the feed in updater_feed_url, e.g. file(\"$${path.module}/root.json\"). Compare its SHA-256 with the one published for the feed before you pin it, since whoever holds its keys decides what runs in your data plane. Replacing it with an unrelated root also needs updater_reset_floor_for_root."
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = try(jsondecode(var.updater_pinned_root).signed._type == "root", false)
+    error_message = "updater_pinned_root must be TUF root metadata: JSON with signed._type == \"root\", such as the content of the feed's metadata/1.root.json. Pass the content, not the file's path."
+  }
+}
+
+variable "updater_reset_floor_for_root" {
+  description = "Fingerprint of updater_pinned_root, sha256:<64 lowercase hex>, to let a newly pinned, unrelated root start at lower feed versions and release sequences than the updater accepted under other roots. It is refused at plan unless it is the SHA-256 of updater_pinned_root. The updater prints the value to set in its status when it needs one. It never allows a release with a lower version than the installed one, and has no effect once a release was installed under that root: set it back to \"\" (the default) then."
   type        = string
   default     = ""
   nullable    = false
 
   validation {
-    condition     = var.updater_pinned_root == "" || (can(jsondecode(var.updater_pinned_root)) && try(jsondecode(var.updater_pinned_root).signed._type == "root", false))
-    error_message = "updater_pinned_root must be empty or valid TUF root JSON with signed._type == \"root\"."
+    condition     = var.updater_reset_floor_for_root == "" || can(regex("^sha256:[0-9a-f]{64}$", var.updater_reset_floor_for_root))
+    error_message = "updater_reset_floor_for_root must be empty or a fingerprint of the form sha256:<64 lowercase hex>."
   }
+}
+
+variable "updater_allow_unenforced_sigsum" {
+  description = "Accept an updater_pinned_root that does not require a proof that each release was logged publicly. Only development and staging roots lack the requirement, and the updater refuses to install under one unless this is true. Leave it false (the default) for a data plane that holds real data."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 variable "updater_min_sequence" {
@@ -1213,9 +1130,9 @@ variable "updater_min_sequence" {
 }
 
 variable "update_policy" {
-  description = "Which verified releases the verifier promotes: manual (default; only release_version, without a soak), approve (every release needs a ReleaseApproval), patch-auto (a patch of the installed version, such as 1.2.5 to 1.2.6, promotes itself after updater_soak; any other release needs a ReleaseApproval), or auto (a patch after updater_soak, any other release after updater_minor_soak plus the ring delay). Under every policy, a release with an irreversible or contract migration that the install does not have yet needs a ReleaseApproval. A release that needs approval also waits updater_soak plus the ring delay, unless the approval sets skipSoak; a patch ignores the ring delay. A lower version than the installed one is never promoted. A first install takes only release_version, under every policy and without a soak; only approve also makes it wait for a ReleaseApproval."
+  description = "Which verified releases the updater installs by itself: patch-auto (the default; a patch of the installed version, such as 1.2.5 to 1.2.6, after updater_soak; any other release needs a ReleaseApproval), auto (a patch after updater_soak, any other release after updater_minor_soak plus the ring delay), approve (every release needs a ReleaseApproval), or manual (only release_version, without a soak). Under every policy, a release with an irreversible or contract migration that the install does not have yet needs a ReleaseApproval. A release that needs approval also waits updater_soak plus the ring delay, unless the approval sets skipSoak; a patch ignores the ring delay. A lower version than the installed one is never installed. A first install takes only release_version, under every policy and without a soak; only approve also makes it wait for a ReleaseApproval."
   type        = string
-  default     = "manual"
+  default     = "patch-auto"
   nullable    = false
 
   validation {
@@ -1225,14 +1142,32 @@ variable "update_policy" {
 }
 
 variable "release_version" {
-  description = "Explicit release semver version to verify and promote when update_policy is \"manual\", and for a first install under every policy (e.g. \"1.2.3\" or \"1.2.3-rc.1\"). It cannot be lower than the installed version. Empty (the default) leaves manual mode and a first install in verify-only observation without promoting candidates to the image allow-list."
+  description = "Version of the release to install first, under every update_policy, and the only one to install when update_policy is \"manual\", where you raise it to upgrade, e.g. \"1.2.3\" or \"1.2.3-rc.1\". It must be published in updater_feed_url on updater_channel, and cannot be lower than the installed version. Under the other policies it has no effect once a release is installed."
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$", var.release_version))
+    error_message = "release_version must name the release to install: a semver version without a leading v, such as \"1.2.3\" or \"1.2.3-rc.1\"."
+  }
+}
+
+variable "updater_automatic_rollback" {
+  description = "Whether the updater puts the previous release back when an upgrade fails, as long as the failed release changed nothing that an older one can't run with. false leaves the failed upgrade in place for you to look at."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "updater_watch_period" {
+  description = "How long a release must stay healthy after its last step before the updater records it as installed, as a positive Go duration (e.g. \"10m\"). A release that turns unhealthy within it counts as failed. Empty (the default) keeps the updater's own, five minutes."
   type        = string
   default     = ""
   nullable    = false
 
   validation {
-    condition     = var.release_version == "" || can(regex("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$", var.release_version))
-    error_message = "release_version must be empty or a semver version such as \"1.2.3\" or \"1.2.3-rc.1\"."
+    condition     = var.updater_watch_period == "" || (can(regex("^([0-9]+(h|m|s))+$", var.updater_watch_period)) && can(regex("[1-9]", var.updater_watch_period)))
+    error_message = "updater_watch_period must be empty or a positive Go duration such as \"5m\" or \"90s\"."
   }
 }
 
@@ -1288,22 +1223,25 @@ variable "updater_cosign_public_keys" {
 }
 
 variable "updater_feed_url" {
-  description = "Optional HTTP(S) base URL of the signed TUF release feed the verifier polls. Empty (the default) runs the verifier in offline mode (allow-list reconciliation and drift scanning only) so installs never silently dial the staging feed. For the public staging feed, set \"https://allodium-co.github.io/releases/staging\" alongside updater_feed_cidrs."
+  description = "HTTP(S) base URL of the signed TUF release feed the updater installs from, without a trailing slash, e.g. https://releases.example.com/stable. Every release in it is verified against updater_pinned_root, so it may be your own mirror of the published feed. The updater reaches it only at updater_feed_cidrs."
   type        = string
-  default     = ""
   nullable    = false
 
   validation {
-    condition     = var.updater_feed_url == "" || can(regex("^https?://[^\\s]+$", var.updater_feed_url))
-    error_message = "updater_feed_url must be empty or an http:// or https:// URL without whitespace."
+    condition     = can(regex("^https?://[^\\s]+$", var.updater_feed_url))
+    error_message = "updater_feed_url must be the http:// or https:// base URL of a release feed, without whitespace."
   }
 }
 
 variable "updater_feed_cidrs" {
-  description = "Optional IPv4/IPv6 CIDR blocks the release verifier and the release applier may dial to reach updater_feed_url under default-deny egress. Empty (the default) opens no outbound feed egress. For the public staging feed (https://allodium-co.github.io/releases/staging), use the CIDRs published at https://allodium-co.github.io/releases/staging/egress-cidrs.json."
+  description = "IPv4/IPv6 CIDR blocks updater_feed_url's host resolves to. The updater runs under default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so it may reach the feed only at these, e.g. [\"198.51.100.10/32\"]. A wrong or stale value stops installs and upgrades. A published feed lists its own in egress-cidrs.json at its base URL."
   type        = list(string)
-  default     = []
   nullable    = false
+
+  validation {
+    condition     = length(var.updater_feed_cidrs) > 0
+    error_message = "updater_feed_cidrs must list at least one CIDR: without it the updater cannot reach updater_feed_url, and nothing is ever installed."
+  }
 
   validation {
     condition     = alltrue([for c in var.updater_feed_cidrs : can(cidrhost(c, 0))])
@@ -1312,7 +1250,7 @@ variable "updater_feed_cidrs" {
 }
 
 variable "updater_channel" {
-  description = "Release channel the verifier tracks: stable (default), beta, or dev."
+  description = "Release channel the updater tracks: stable (default), beta, or dev."
   type        = string
   default     = "stable"
   nullable    = false
@@ -1324,7 +1262,7 @@ variable "updater_channel" {
 }
 
 variable "updater_image_registry" {
-  description = "Registry and path the verified releases' first-party images are run from, with no scheme or trailing slash, e.g. registry.example.com/allodium. Set it when agent_image, spark_image, query_log_image and issuer_image come from a mirror: the verifier compares what a release would run against the cluster, and reports every image as a change when the two name different registries. Empty (the default) is ghcr.io/allodium-co/dataplane."
+  description = "Registry and path to pull a release's first-party images from, with no scheme or trailing slash, e.g. registry.example.com/allodium for a private mirror. The mirror must hold every image under its published name and digest (registry.example.com/allodium/allodium-agent@sha256:<digest>), since a release names its images by digest. Set image_registry_credentials too when it requires authentication, and updater_image for the updater's own image. Third-party images are not affected. Empty (the default) is ghcr.io/allodium-co/dataplane."
   type        = string
   default     = ""
   nullable    = false
@@ -1336,7 +1274,7 @@ variable "updater_image_registry" {
 }
 
 variable "updater_poll_interval" {
-  description = "How often the release verifier polls the feed and scans platform namespaces for image drift, as a positive Go duration (e.g. \"5m\", \"30s\")."
+  description = "How often the release verifier polls the feed and scans platform namespaces for image drift, as a positive Go duration of at most 15m (e.g. \"5m\", \"30s\")."
   type        = string
   default     = "5m"
   nullable    = false
@@ -1344,6 +1282,14 @@ variable "updater_poll_interval" {
   validation {
     condition     = can(regex("^([0-9]+(h|m|s))+$", var.updater_poll_interval)) && can(regex("[1-9]", var.updater_poll_interval))
     error_message = "updater_poll_interval must be a positive Go duration such as \"5m\" or \"30s\"."
+  }
+
+  # The applier refuses a release the verifier last checked more than 30
+  # minutes ago, so a longer interval would leave it blocked between polls.
+  # Half of that lets one poll fail.
+  validation {
+    condition     = try(timecmp(timeadd("2000-01-01T00:00:00Z", var.updater_poll_interval), "2000-01-01T00:15:00Z") <= 0, true)
+    error_message = "updater_poll_interval must be at most 15m: the updater installs only releases it has checked recently."
   }
 }
 

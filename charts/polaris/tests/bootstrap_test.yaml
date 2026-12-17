@@ -46,8 +46,7 @@ tests:
       - equal:
           path: metadata.name
           value: RELEASE-NAME-polaris-bootstrap-0-1-0-r7
-      # Must outlast the module's 600s install wait: Helm aborts the wait when
-      # a Job it watches is deleted, and the log has to survive to be read.
+      # The log of a failed Job has to survive long enough to be read.
       - equal:
           path: spec.ttlSecondsAfterFinished
           value: 86400
@@ -71,9 +70,9 @@ tests:
           pattern: 'if \[ "\$TRIES" -ge [0-9]+ \]; then'
 
   - it: fails the release instead of retrying in place
-    # Helm's wait_for_jobs fails a release only once status.failed exceeds
-    # backoffLimit. Under OnFailure a failed attempt is a container restart,
-    # status.failed never moves, and the apply just times out.
+    # A Job fails only once status.failed exceeds backoffLimit. Under OnFailure
+    # a failed attempt is a container restart, status.failed never moves, and
+    # the install waits out the step's whole time limit.
     template: templates/job-bootstrap-catalog.yaml
     asserts:
       - equal:

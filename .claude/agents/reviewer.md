@@ -24,8 +24,9 @@ module that sets it, a version bumped in one place and not its twin.
    not, or the brief reports red, stop and say so.
 3. **Follow the value across layers.** A chart value is set in up to four
    places: the subchart's `values.yaml`, the umbrella's `values.yaml`
-   (`deployments/common/`), `deployments/data-plane/{base,local}`, and the
-   `yamlencode` block in `terraform/modules/data-plane/main.tf`. A change to
+   (`deployments/common/`), `deployments/data-plane/{base,local}`, and
+   `local.install_config` in `terraform/modules/data-plane/install_config.tf`,
+   which the updater renders the charts with. A change to
    one that the others did not follow is the most common integration bug here.
    Likewise a Go config field the chart passes as an env var or flag.
 4. **Check the tests.** A helm unittest that asserts the template back at
@@ -46,7 +47,7 @@ In priority order:
   trigger, missing permission, wrong order), Go errors, nil derefs, races.
 - **Integration** — the cross-layer drift described above; versions that must
   move together and did not (chart `version`/`appVersion`, umbrella dependency
-  pins, the module's `chart_version`).
+  pins; a CRD and its copy in `modules/crds`).
 - **Release safety** — anything that runs on tag push publishes irreversibly.
   Check what a workflow change would publish, and where.
 - **Test quality**, then **scope** (changes outside the issues claimed), then

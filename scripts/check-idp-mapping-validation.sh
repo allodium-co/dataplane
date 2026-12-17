@@ -30,10 +30,6 @@ fi
 cat >"$root/main.tf" <<EOF
 terraform {
   required_providers {
-    helm = {
-      source  = "hashicorp/helm"
-      version = "~> 2.12"
-    }
     kubernetes = {
       source  = "hashicorp/kubernetes"
       version = "~> 2.27"
@@ -63,16 +59,13 @@ provider "kubernetes" {
   host = "https://127.0.0.1:1"
 }
 
-provider "helm" {
-  kubernetes {
-    host = "https://127.0.0.1:1"
-  }
-}
-
 module "data_plane" {
   source = "$MODULE_DIR"
 
-  chart_version          = "0.0.0"
+  release_version        = "1.2.3"
+  updater_pinned_root    = jsonencode({ signed = { _type = "root" } })
+  updater_feed_url       = "https://releases.example.com"
+  updater_feed_cidrs     = ["10.0.0.0/8"]
   s3_endpoint            = "https://s3.example.com"
   s3_access_key          = "ak"
   s3_secret_key          = "sk"

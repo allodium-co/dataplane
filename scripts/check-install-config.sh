@@ -37,11 +37,7 @@ SENTINEL_TOKEN="SENTINEL_ENROLLMENT_TOKEN_9966"
 SENTINEL_REG_USER="SENTINEL_REG_USER_9977"
 SENTINEL_REG_PASS="SENTINEL_REG_PASS_9988"
 
-SENTINEL_ISSUER_IMG="registry.example.com/sentinel-issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111"
-SENTINEL_QL_IMG="registry.example.com/sentinel-query-log@sha256:2222222222222222222222222222222222222222222222222222222222222222"
-SENTINEL_AGENT_REPO="registry.example.com/sentinel-agent"
-SENTINEL_SPARK_REPO="registry.example.com/sentinel-spark"
-SENTINEL_MARIMO_IMG="registry.example.com/sentinel-marimo@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+SENTINEL_MIRROR="registry.example.com/sentinel-mirror"
 SENTINEL_UPDATER_IMG="registry.example.com/sentinel-updater@sha256:6666666666666666666666666666666666666666666666666666666666666666"
 
 module="$root/module"
@@ -60,10 +56,6 @@ EOF
 cat >"$root/main.tf" <<EOF
 terraform {
   required_providers {
-    helm = {
-      source  = "hashicorp/helm"
-      version = "~> 2.12"
-    }
     kubernetes = {
       source  = "hashicorp/kubernetes"
       version = "~> 2.27"
@@ -75,16 +67,13 @@ provider "kubernetes" {
   host = "https://127.0.0.1:1"
 }
 
-provider "helm" {
-  kubernetes {
-    host = "https://127.0.0.1:1"
-  }
-}
-
 module "data_plane" {
   source = "./module"
 
-  chart_version          = "0.0.0"
+  release_version        = "1.2.3"
+  updater_pinned_root    = jsonencode({ signed = { _type = "root" } })
+  updater_feed_url       = "https://releases.example.com"
+  updater_feed_cidrs     = ["10.0.0.0/8"]
   s3_endpoint            = "https://s3.example.com"
   s3_access_key          = "$SENTINEL_S3_AK"
   s3_secret_key          = "$SENTINEL_S3_SK"
@@ -104,11 +93,7 @@ module "data_plane" {
   tools_domain           = "tools.example.net"
   workspace_origin       = "https://app.example.com"
   tls                    = { secret_name = "wildcard-tls" }
-  issuer_image           = "$SENTINEL_ISSUER_IMG"
-  query_log_image        = "$SENTINEL_QL_IMG"
-  agent_image            = { repository = "$SENTINEL_AGENT_REPO", digest = "sha256:4444444444444444444444444444444444444444444444444444444444444444" }
-  spark_image            = { repository = "$SENTINEL_SPARK_REPO", digest = "sha256:5555555555555555555555555555555555555555555555555555555555555555" }
-  tool_images            = { marimo = "$SENTINEL_MARIMO_IMG" }
+  updater_image_registry = "$SENTINEL_MIRROR"
   updater_image          = "$SENTINEL_UPDATER_IMG"
   image_registry_credentials = {
     "registry.example.com" = {
@@ -236,11 +221,7 @@ done
 
 img_leaked=0
 for img in \
-  "$SENTINEL_ISSUER_IMG" \
-  "$SENTINEL_QL_IMG" \
-  "$SENTINEL_AGENT_REPO" \
-  "$SENTINEL_SPARK_REPO" \
-  "$SENTINEL_MARIMO_IMG" \
+  "$SENTINEL_MIRROR" \
   "$SENTINEL_UPDATER_IMG"; do
   if grep -Fq "$img" <<<"$cm_json"; then
     printf 'check-install-config: FAIL  image reference leaked into install-config (%s)\n' "$img" >&2

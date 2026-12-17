@@ -318,8 +318,10 @@ func dropHarmlessDifferences(obj releaseverifier.RenderedObject, expected, live 
 			delete(child(expected, "spec"), "storageClassName")
 		}
 	}
-	if text(expected, "spec", "template", "metadata", "annotations", restartedAtAnnotation) == "" {
-		dropRestartMark(live)
+	for _, mark := range restartMarks {
+		if text(expected, "spec", "template", "metadata", "annotations", mark) == "" {
+			dropRestartMark(live, mark)
+		}
 	}
 }
 
@@ -331,13 +333,13 @@ func dropAllocatedAddress(service map[string]any) {
 	delete(child(service, "spec"), "clusterIPs")
 }
 
-func dropRestartMark(workload map[string]any) {
+func dropRestartMark(workload map[string]any, mark string) {
 	meta := child(workload, "spec", "template", "metadata")
 	annotations := child(meta, "annotations")
-	if _, restarted := annotations[restartedAtAnnotation]; !restarted {
+	if _, restarted := annotations[mark]; !restarted {
 		return
 	}
-	delete(annotations, restartedAtAnnotation)
+	delete(annotations, mark)
 	if len(annotations) == 0 {
 		delete(meta, "annotations")
 	}

@@ -56,8 +56,9 @@ locals {
     } : {},
   )
 
-  # Non-secret install facts consumed identically by Helm and the release
-  # verifier. Secrets appear only by name and key; images never appear here.
+  # Non-secret install facts the release verifier and the release applier render
+  # every chart from. Secrets appear only by name and key; images never appear
+  # here, since the signed release names them.
   install_config = {
     schemaVersion   = local.install_config_schema_version
     enabled         = true
@@ -177,40 +178,11 @@ locals {
       sparkExecutor             = kubernetes_service_account.spark_executor.metadata[0].name
     }
   }
-
-  # Image overrides passed alongside install_config to Helm while helm_release
-  # remains; never written into ConfigMap/install-config.
-  helm_spark_image = merge(
-    var.spark_image.repository != "" ? { repository = var.spark_image.repository } : {},
-    var.spark_image.tag != "" ? { tag = var.spark_image.tag } : {},
-    var.spark_image.digest != "" ? { digest = var.spark_image.digest } : {},
-  )
-
-  helm_images = merge(
-    var.issuer_image != "" ? { issuer = { ref = var.issuer_image } } : {},
-    var.query_log_image != "" ? { "query-log" = { ref = var.query_log_image } } : {},
-    length(local.agent_image_values) > 0 ? { "allodium-agent" = local.agent_image_values } : {},
-    length(local.helm_spark_image) > 0 ? { "spark-connect" = local.helm_spark_image } : {},
-    lookup(var.tool_images, "marimo", "") != "" ? { marimo = { ref = var.tool_images["marimo"] } } : {},
-  )
-
-  # Identical values payload handed to all three umbrella Helm releases so Helm
-  # and the release verifier render the exact same manifests by construction.
-  helm_install_values = merge(
-    {
-      install = local.install_config
-      global = merge(
-        { install = local.install_config },
-        length(local.helm_images) > 0 ? { images = local.helm_images } : {},
-      )
-    },
-    length(local.helm_images) > 0 ? { images = local.helm_images } : {},
-  )
 }
 
 # Terraform-owned ConfigMap holding this install's non-secret facts for the
-# release verifier. Read-only to release-verifier; unwritable by both
-# release-verifier and release-applier.
+# release verifier and the release applier. Both may read it and neither may
+# write it.
 resource "kubernetes_config_map" "install_config" {
   metadata {
     name      = local.install_config_name
@@ -233,9 +205,9 @@ resource "kubernetes_config_map" "install_config" {
     },
     # The release this module is, which a later release may require a minimum
     # of. A copy that is not a release leaves the key out, which reads as
-    # unknown; chart_version can't stand in for it, since it names the charts
-    # and not the module that installs them. It stays out of install.json
-    # because no chart renders from it.
+    # unknown; release_version can't stand in for it, since it names the release
+    # to install and not this module. It stays out of install.json because no
+    # chart renders from it.
     local.module_release.version != null ? { module_version = local.module_release.version } : {},
   )
 }

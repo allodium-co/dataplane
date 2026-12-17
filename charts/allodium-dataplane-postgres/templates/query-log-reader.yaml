@@ -14,8 +14,8 @@
        password, never the password itself. As a pod-template annotation it
        rolls the reader when the password is rotated: PGPASSWORD is read from
        the Secret only at start. The roll happens during the upgrade, before
-       the post-upgrade setup hook sets the new password, so reads fail until
-       the hook has run; the rollout still completes, because the readiness
+       the setup Job sets the new password, so reads fail until
+       that Job has run; the rollout still completes, because the readiness
        probe never touches Postgres. The guard keeps a password from ever
        landing in a value or an annotation, and the message does not echo
        what it rejected. */}}

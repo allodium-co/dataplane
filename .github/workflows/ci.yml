@@ -708,10 +708,9 @@ jobs:
           jq . "$rend/release/release-manifest.json"
           echo "::endgroup::"
 
-          # What Helm renders from the Terraform module's values must equal
-          # what the release verifier renders from that manifest, or the
-          # updater can never take the install over. Same as the helm section
-          # of gate.sh.
+          # That release must render with what the Terraform module hands the
+          # updater, with only images the manifest lists, or the updater can
+          # never install it. Same as the helm section of gate.sh.
           echo "::group::check-install-render.sh"
           mkdir -p "$TF_PLUGIN_CACHE_DIR"
           scripts/check-install-render.sh "$pkg" "$rend/release"
@@ -811,6 +810,23 @@ jobs:
         env:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: bash scripts/check-install-config.sh
+
+      # The module must refuse, at plan time, an install the updater could
+      # never complete: missing release inputs, a reset for another root, absent
+      # or stale CRDs. Same check as the tf section of gate.sh.
+      - name: Check the module's install refusals
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
+        run: bash scripts/check-install-refusals.sh
+
+      # The policy that names the one updater image digest must be the last
+      # thing to change before the updater Deployments, or an apply that fails
+      # half-way leaves pods that can't restart. The self-test proves the check
+      # can fail. Same check as the tf section of gate.sh.
+      - name: Check the updater's digest order
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
+        run: bash scripts/check-updater-digest-order.sh --self-test
 
       # The release workflow stamps the module with its version and updater
       # image and checks the archive with module-release.sh. This runs both on

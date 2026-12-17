@@ -37,20 +37,13 @@ locals {
   # In-cluster data-plane issuer identity and private-CA trust references.
   # Every verifier (gateway, Polaris, Trino + OPA, Spark Envoy, query-log
   # reader) points exclusively at the issuer's internal HTTPS JWKS endpoint and
-  # trusts only the public issuer-jwks-ca-cert Secret mirrored in-cluster by
-  # the issuer release's pre-install/pre-upgrade hook.
+  # trusts only the public issuer-jwks-ca-cert Secret, which a Job of the
+  # issuer chart mirrors in-cluster.
   issuer_url                 = "https://login.${var.dataplane_domain}"
   issuer_jwks_uri            = "https://issuer-jwks.${kubernetes_namespace.pl_issuer.metadata[0].name}.svc.cluster.local:8443/jwks.json"
   issuer_token_url           = "https://issuer-jwks.${kubernetes_namespace.pl_issuer.metadata[0].name}.svc.cluster.local:8443/oauth/token"
   issuer_jwks_ca_secret_name = "issuer-jwks-ca-cert"
 
-  # Only non-empty overrides are passed, so an empty field keeps the chart's
-  # default instead of overriding it with "".
-  agent_image_values = merge(
-    var.agent_image.repository != "" ? { repository = var.agent_image.repository } : {},
-    var.agent_image.tag != "" ? { tag = var.agent_image.tag } : {},
-    var.agent_image.digest != "" ? { digest = var.agent_image.digest } : {},
-  )
   tool_gateway_ca_name = try(kubernetes_config_map.tool_gateway_ca[0].metadata[0].name, "")
 
   postgres_host = "postgres.${kubernetes_namespace.pl_storage.metadata[0].name}.svc.cluster.local"
@@ -75,9 +68,9 @@ locals {
     "",
   )
 
-  # Secret names for the five Postgres roles other than the admin. The storage
-  # release's pre-install/pre-upgrade hook creates each Secret once inside the
-  # cluster (leaving existing ones untouched) and mirrors only the three
+  # Secret names for the five Postgres roles other than the admin. A Job of the
+  # storage chart creates each Secret once inside the cluster (leaving
+  # existing ones untouched) and mirrors only the three
   # compute-facing Secrets (polaris, query_log_writer, access_rules_verifier)
   # into the compute namespace. The module passes only these references, so no
   # generated role password ever enters Terraform state.
@@ -298,8 +291,7 @@ resource "kubernetes_secret" "image_pull" {
 }
 
 # The same credentials in the storage namespace, for the storage chart's
-# setup Job, retention CronJob and query-log reader, which run
-# query_log_image. A copy, so no pod pulls with a Secret from another
+# setup Job, retention CronJob and query-log reader. A copy, so no pod pulls with a Secret from another
 # namespace (the kubelet can't).
 resource "kubernetes_secret" "storage_image_pull" {
   count = nonsensitive(length(var.image_registry_credentials) > 0) ? 1 : 0
@@ -329,68 +321,6 @@ resource "kubernetes_secret" "issuer_image_pull" {
   data = {
     ".dockerconfigjson" = local.image_pull_dockerconfigjson
   }
-}
-
-resource "helm_release" "pl_issuer" {
-  name       = "allodium-dataplane-issuer"
-  repository = "oci://${var.chart_registry}"
-  chart      = "allodium-dataplane-issuer"
-  version    = var.chart_version
-  namespace  = kubernetes_namespace.pl_issuer.metadata[0].name
-  timeout    = 300
-  # The issuer's init Jobs are release resources whose mirrored CA Secret
-  # downstream storage and compute releases depend on before starting.
-  wait_for_jobs = true
-
-  values = [
-    yamlencode(local.helm_install_values)
-  ]
-
-  # The issuer's JWKS TLS init hook mirrors the public CA Secret into
-  # pl_compute and pl_storage, so all three namespaces must exist before it
-  # runs.
-  depends_on = [
-    kubernetes_namespace.pl_issuer,
-    kubernetes_namespace.pl_compute,
-    kubernetes_namespace.pl_storage,
-    kubernetes_secret.issuer_image_pull,
-    kubernetes_service_account.issuer,
-    kubernetes_service_account.issuer_key_rotator,
-    kubernetes_service_account.issuer_key_init,
-    kubernetes_service_account.issuer_jwks_tls_init,
-    kubernetes_service_account.issuer_sa_init,
-    kubernetes_service_account.issuer_valkey_init,
-    kubernetes_service_account.gateway,
-    kubernetes_cluster_role.issuer_tokenreview,
-    kubernetes_cluster_role_binding.issuer_tokenreview,
-    kubernetes_role.issuer_event_writer,
-    kubernetes_role_binding.issuer_event_writer,
-    kubernetes_role.issuer_key_rotator,
-    kubernetes_role_binding.issuer_key_rotator,
-    kubernetes_role_binding.issuer_key_rotator_cron,
-    kubernetes_role.issuer_jwks_tls_init,
-    kubernetes_role_binding.issuer_jwks_tls_init,
-    kubernetes_role.issuer_jwks_ca_mirror,
-    kubernetes_role_binding.issuer_jwks_ca_mirror,
-    kubernetes_role.issuer_sa_init,
-    kubernetes_role_binding.issuer_sa_init,
-    kubernetes_role.issuer_key_init,
-    kubernetes_role_binding.issuer_key_init,
-    kubernetes_role.issuer_valkey_init,
-    kubernetes_role_binding.issuer_valkey_init,
-    kubernetes_config_map.issuer_idp_mapping,
-    kubernetes_network_policy.issuer_default_deny_egress,
-    kubernetes_network_policy.issuer_default_deny_ingress,
-    kubernetes_network_policy.issuer_dns_egress,
-    kubernetes_network_policy.issuer_idp_egress,
-    kubernetes_network_policy.issuer_apiserver_egress,
-    kubernetes_network_policy.issuer_jwks_tls_init_apiserver_egress,
-    kubernetes_network_policy.issuer_valkey_init_apiserver_egress,
-    kubernetes_network_policy.issuer_signing_key_init_apiserver_egress,
-    kubernetes_network_policy.issuer_sa_init_apiserver_egress,
-    kubernetes_network_policy.issuer_signing_key_rotate_apiserver_egress,
-    kubernetes_network_policy.issuer_public_ingress,
-  ]
 }
 
 # The CA that signed the gateway's *.<dataplane_domain> certificate, when that
@@ -425,50 +355,10 @@ resource "kubernetes_secret" "postgres_admin" {
   }
 }
 
-resource "helm_release" "pl_storage" {
-  name       = "allodium-dataplane-storage"
-  repository = "oci://${var.chart_registry}"
-  chart      = "allodium-dataplane-storage"
-  version    = var.chart_version
-  namespace  = kubernetes_namespace.pl_storage.metadata[0].name
-  # The setup Job waits up to five minutes for Postgres to accept
-  # connections on a first install before it creates the roles and
-  # databases, and the release must outlast that wait.
-  timeout = 900
-  # The role-secrets and setup Jobs are release resources that must finish
-  # before compute starts.
-  wait_for_jobs = true
-
-  values = [
-    yamlencode(local.helm_install_values)
-  ]
-
-  # Both namespaces must exist before the storage release's pre-install hook
-  # creates the role Secrets and mirrors the three compute-facing ones into
-  # pl_compute. The query-log reader mounts the public issuer JWKS CA Secret
-  # mirrored by pl_issuer's hook; installing before pl_issuer completes would
-  # leave the pod stuck on a failed mount. Its pods pull with
-  # storage_image_pull when that is set, and can't pull before it exists.
-  depends_on = [
-    helm_release.pl_issuer,
-    kubernetes_namespace.pl_storage,
-    kubernetes_namespace.pl_compute,
-    kubernetes_secret.postgres_admin,
-    kubernetes_secret.storage_image_pull,
-    kubernetes_service_account.postgres_role_secrets,
-    kubernetes_role.postgres_role_secrets,
-    kubernetes_role_binding.postgres_role_secrets,
-    kubernetes_role.postgres_role_secrets_mirror,
-    kubernetes_role_binding.postgres_role_secrets_mirror,
-    kubernetes_network_policy.storage_query_log_reader_default_deny,
-    kubernetes_network_policy.storage_query_log_reader_dns_egress,
-  ]
-}
-
 locals {
-  # The schema revision of each CRD the agent this module installs was built
-  # against, read from the copies the crds submodule applies. Read from inside
-  # this module's own directory, so the module stands alone.
+  # The schema revision of each CRD this module's updater and the releases it
+  # installs need, read from the copies the crds submodule applies. Read from
+  # inside this module's own directory, so the module stands alone.
   crd_manifests = [
     for f in fileset("${path.module}/modules/crds/crds", "*.yaml") :
     yamldecode(file("${path.module}/modules/crds/crds/${f}"))
@@ -480,8 +370,7 @@ locals {
 
   # The CRDs on the cluster whose revision is lower than required. A CRD with
   # no revision annotation, or one that isn't a number, predates revisions and
-  # counts as 0. An absent CRD is not stale: the compute chart's crds/ installs
-  # the current schema on the release's first install.
+  # counts as 0.
   installed_crd_revisions = {
     for name, found in data.kubernetes_resources.crd :
     name => try(tonumber(found.objects[0].metadata.annotations["lakehouse.allodium.dev/schema-revision"]), 0)
@@ -492,19 +381,26 @@ locals {
     name => { installed = installed, required = local.required_crd_revisions[name] }
     if installed < local.required_crd_revisions[name]
   }
+  absent_crds = [
+    for name in keys(local.required_crd_revisions) :
+    name if !contains(keys(local.installed_crd_revisions), name)
+  ]
 }
 
 # The CRDs are cluster-scoped and shared by every tenant on the cluster, so
 # this module can't own them: destroying one tenant would delete every
-# tenant's ClusterSpecs. Helm installs them on a first install only and never
-# upgrades them, and an old schema silently prunes the fields a newer agent
-# writes. So the module reads the revision on the cluster and refuses to
-# upgrade over a stale schema (the precondition on pl_compute); the crds
-# submodule is what upgrades them, once per cluster.
+# tenant's ClusterSpecs. The updater doesn't install them either, since it has
+# rights in this install's namespaces only. An old schema silently prunes the
+# fields a newer agent or updater writes. So the module reads the revision on
+# the cluster and refuses to go on over an absent or stale schema
+# (install_checks); the crds submodule is what installs and upgrades them, once
+# per cluster.
 #
 # A depends_on = [module.crds] on this module makes this read wait for the
 # CRDs. When they change in the same run, the read, and so the check, moves
-# from plan to apply time.
+# from plan to apply time. That works for an upgrade of the CRDs, not for
+# their first install: Terraform can't plan updater_allowlist before its CRD
+# exists.
 data "kubernetes_resources" "crd" {
   for_each = local.required_crd_revisions
 
@@ -513,22 +409,10 @@ data "kubernetes_resources" "crd" {
   field_selector = "metadata.name=${each.key}"
 }
 
-resource "helm_release" "pl_compute" {
-  name       = "allodium-dataplane-compute"
-  repository = "oci://${var.chart_registry}"
-  chart      = "allodium-dataplane-compute"
-  version    = var.chart_version
-  namespace  = kubernetes_namespace.pl_compute.metadata[0].name
-  timeout    = 600
-  # The Polaris catalog bootstrap Job is a release resource. Its failure must
-  # fail the apply, naming the Job, instead of surfacing as a timeout on
-  # install or not at all on upgrade, where nothing else waits on it.
-  wait_for_jobs = true
-
-  values = [
-    yamlencode(local.helm_install_values)
-  ]
-
+# What has to hold before anything that starts a pod is created. The namespaces
+# don't wait for it, so they can be applied on their own first, to put the
+# Secrets that tls.secret_name and idp.client_secret_ref name into them.
+resource "terraform_data" "install_checks" {
   lifecycle {
     # Checked here because they span several variables, which a variable's own
     # validation can't do before Terraform 1.9.
@@ -553,7 +437,7 @@ resource "helm_release" "pl_compute" {
     }
     precondition {
       condition     = var.spark_s3_access_key == "" || var.spark_s3_access_key != var.s3_access_key
-      error_message = "spark_s3_access_key is the same key as s3_access_key. Spark needs a key of its own, so that retiring it at the object store leaves Polaris working: create a separate key with read and write access to s3_bucket for spark_s3_access_key. When upgrading from a release where Spark shared s3_access_key, rotate s3_access_key first and set the old key here, as the module README's \"Spark or row and column rules\" section describes."
+      error_message = "spark_s3_access_key is the same key as s3_access_key. Spark needs a key of its own, so that retiring it at the object store leaves Polaris working: create a separate key with read and write access to s3_bucket for spark_s3_access_key."
     }
     # Tool pods may reach only the ingress controller's namespace, so a
     # kernel dialling a Service in any other namespace never reaches the
@@ -563,79 +447,23 @@ resource "helm_release" "pl_compute" {
       condition     = local.tool_gateway_service_namespace == "" || local.tool_gateway_service_namespace == var.ingress_controller_namespace
       error_message = "tool_gateway_address names a Service in namespace \"${local.tool_gateway_service_namespace}\", but ingress_controller_namespace is \"${var.ingress_controller_namespace}\". Tool pods may connect only to the ingress controller's namespace, so notebook kernels could not reach the gateway and every query from a notebook would fail. Point tool_gateway_address at your ingress controller's Service in that namespace, e.g. my-ingress-controller.kube-system.svc.cluster.local:443 with ingress_controller_namespace = \"kube-system\", or set it to \"\" if *.<dataplane_domain> resolves inside the cluster."
     }
-    # Helm never upgrades the CRDs, so an upgrade over a stale schema would
-    # run the new agent against CRDs that drop its new fields. See
-    # data.kubernetes_resources.crd.
+    # The updater would keep its failed state to itself: without its CRDs it has
+    # nowhere to record one, and over a stale schema the new fields are dropped
+    # without an error. See data.kubernetes_resources.crd.
+    precondition {
+      condition     = length(local.absent_crds) == 0
+      error_message = "The cluster lacks CRDs this module needs: ${join(", ", local.absent_crds)}. Apply this module's modules/crds submodule for the cluster first, once per cluster and on its own, since Terraform can't plan this module before they exist: terraform apply -target=module.crds when it is in the same root. CRDs that are already there must be imported into it, see modules/crds/README.md. Alternatively, whoever owns the cluster's CRDs applies the files in modules/crds/crds with: kubectl apply --server-side --force-conflicts --field-manager=allodium-dataplane-crds -f <the CRDs>."
+    }
     precondition {
       condition     = length(local.stale_crds) == 0
-      error_message = "The cluster's CRDs are older than this module needs: ${join("; ", [for name, r in local.stale_crds : "${name} has schema revision ${r.installed}, this module requires ${r.required}"])}. Upgrading over them would silently drop the fields the new agent uses. Apply this module's modules/crds submodule for the cluster first (once per cluster; on a cluster first installed by Helm, import the CRDs into it first, see modules/crds/README.md), and add depends_on = [module.crds] to this module so this check reads the CRDs after they are applied. Alternatively, whoever owns the cluster's CRDs applies them with: kubectl apply --server-side --force-conflicts --field-manager=allodium-dataplane-crds -f <the CRDs>."
+      error_message = "The cluster's CRDs are older than this module needs: ${join("; ", [for name, r in local.stale_crds : "${name} has schema revision ${r.installed}, this module requires ${r.required}"])}. Upgrading over them would silently drop the fields the new agent and updater use. Apply this module's modules/crds submodule for the cluster first (once per cluster; CRDs that something else installed must be imported into it, see modules/crds/README.md), and add depends_on = [module.crds] to this module so this check reads the CRDs after they are applied. Alternatively, whoever owns the cluster's CRDs applies them with: kubectl apply --server-side --force-conflicts --field-manager=allodium-dataplane-crds -f <the CRDs>."
+    }
+    # The reset lifts the rollback protection recorded under other roots, so it
+    # has to name the root it is meant for. A stale or mistyped fingerprint
+    # would do nothing and say so only in the updater's status.
+    precondition {
+      condition     = var.updater_reset_floor_for_root == "" || var.updater_reset_floor_for_root == local.updater_pinned_root_fingerprint
+      error_message = "updater_reset_floor_for_root is ${var.updater_reset_floor_for_root}, but the fingerprint of updater_pinned_root is ${local.updater_pinned_root_fingerprint}. Set it to that fingerprint only to move this install to an unrelated root with its own releases, and to \"\" otherwise."
     }
   }
-
-  # The agent pod mounts control_plane_ca, and every tool pod the agent starts
-  # mounts tool_gateway_ca, when each is set; installing before they exist
-  # would leave those pods stuck on a failed mount. No pod pulling from a
-  # mirror can pull before image_pull exists. Spark pods, and the gateway with
-  # a retired Spark key, mount spark_object_store_credentials and can't start
-  # before it exists. pl_issuer's hook creates and mirrors the public JWKS CA
-  # Secret into pl_compute, and pl_storage's hooks create and mirror the three
-  # compute Postgres role Secrets before pl_compute starts.
-  depends_on = [
-    helm_release.pl_issuer,
-    helm_release.pl_storage,
-    kubernetes_secret.agent_token,
-    kubernetes_secret.spark_object_store_credentials,
-    kubernetes_secret.control_plane_ca,
-    kubernetes_config_map.tool_gateway_ca,
-    kubernetes_secret.image_pull,
-    kubernetes_service_account.agent,
-    kubernetes_service_account.gateway,
-    kubernetes_service_account.trino_warehouse,
-    kubernetes_service_account.spark_driver,
-    kubernetes_service_account.spark_executor,
-    kubernetes_service_account.polaris_bootstrap,
-    kubernetes_service_account.polaris_creds_init,
-    kubernetes_service_account.trino_internal_init,
-    kubernetes_service_account.gateway_mask_salt_init,
-    kubernetes_service_account.gateway_valkey_init,
-    kubernetes_role.agent_compute_manager,
-    kubernetes_role_binding.agent_compute_manager,
-    kubernetes_role.spark_driver,
-    kubernetes_role_binding.spark_driver,
-    kubernetes_role.trino_internal_init,
-    kubernetes_role_binding.trino_internal_init,
-    kubernetes_role.polaris_bootstrap,
-    kubernetes_role_binding.polaris_bootstrap,
-    kubernetes_role.polaris_creds_init,
-    kubernetes_role_binding.polaris_creds_init,
-    kubernetes_cluster_role.gateway_tokenreview,
-    kubernetes_cluster_role_binding.gateway_tokenreview,
-    kubernetes_role.gateway_mask_salt_init,
-    kubernetes_role_binding.gateway_mask_salt_init,
-    kubernetes_role.gateway_valkey_init,
-    kubernetes_role_binding.gateway_valkey_init,
-    kubernetes_priority_class.spark_executor,
-    kubernetes_resource_quota.spark_executors,
-    kubernetes_manifest.spark_admission_policy,
-    kubernetes_manifest.spark_admission_policy_binding,
-    kubernetes_network_policy.compute_default_deny_egress,
-    kubernetes_network_policy.compute_default_deny_ingress,
-    kubernetes_network_policy.compute_dns_egress,
-    kubernetes_network_policy.compute_agent_gateway_egress,
-    kubernetes_network_policy.compute_object_store_egress_polaris,
-    kubernetes_network_policy.compute_object_store_egress_trino,
-    kubernetes_network_policy.compute_object_store_egress_spark_driver,
-    kubernetes_network_policy.compute_object_store_egress_spark_executor,
-    kubernetes_network_policy.compute_object_store_egress_gateway,
-    kubernetes_network_policy.compute_agent_apiserver_egress,
-    kubernetes_network_policy.compute_polaris_bootstrap_apiserver_egress,
-    kubernetes_network_policy.compute_spark_driver_apiserver_egress,
-    kubernetes_network_policy.compute_gateway_apiserver_egress,
-    kubernetes_network_policy.compute_init_secrets_apiserver_egress,
-    kubernetes_network_policy.compute_polaris_schema_bootstrap_postgres_egress,
-    kubernetes_network_policy.compute_query_log_collector_egress,
-    kubernetes_network_policy.compute_query_log_collector_metrics_ingress,
-    kubernetes_network_policy.compute_gateway_public_ingress,
-    kubernetes_network_policy.compute_tool_session_ingress_controller_egress,
-  ]
 }

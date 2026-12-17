@@ -9,8 +9,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -1076,20 +1074,11 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 	})
 
 	t.Run("terraform-module-inputs-and-default-policy", func(t *testing.T) {
-		varsRaw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "variables.tf"))
-		if err != nil {
-			t.Fatalf("read variables.tf: %v", err)
-		}
-		updaterRaw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "updater.tf"))
-		if err != nil {
-			t.Fatalf("read updater.tf: %v", err)
-		}
-		varsTF := string(varsRaw)
-		updaterTF := string(updaterRaw)
+		module := dataPlaneModule(t)
 
-		updatePolicyBlock := extractHCLBlock(t, varsTF, `variable "update_policy"`)
-		if !regexp.MustCompile(`default\s*=\s*"manual"`).MatchString(updatePolicyBlock) {
-			t.Fatalf("variable update_policy must default to \"manual\", got:\n%s", updatePolicyBlock)
+		updatePolicyBlock := extractHCLBlock(t, module, `variable "update_policy"`)
+		if !regexp.MustCompile(`default\s*=\s*"patch-auto"`).MatchString(updatePolicyBlock) {
+			t.Fatalf("variable update_policy must default to \"patch-auto\", got:\n%s", updatePolicyBlock)
 		}
 
 		for _, varName := range []string{
@@ -1099,27 +1088,34 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			"updater_minor_soak",
 			"updater_cosign_public_keys",
 		} {
-			extractHCLBlock(t, varsTF, `variable "`+varName+`"`)
+			extractHCLBlock(t, module, `variable "`+varName+`"`)
 		}
 
-		deployBlock := extractHCLBlock(t, updaterTF, `resource "kubernetes_deployment" "updater"`)
-		envBindings := map[string]string{
-			"VERIFIER_UPDATE_POLICY":   "var.update_policy",
-			"VERIFIER_RELEASE_VERSION": "var.release_version",
-			"VERIFIER_RING":            "var.updater_ring",
-			"VERIFIER_SOAK":            "var.updater_soak",
-			"VERIFIER_MINOR_SOAK":      "var.updater_minor_soak",
-		}
-		for envName, expr := range envBindings {
-			pat := regexp.MustCompile(`(?s)env\s*\{\s*name\s*=\s*"` + regexp.QuoteMeta(envName) + `"\s*value\s*=\s*` + regexp.QuoteMeta(expr) + `\s*\}`)
-			if !pat.MatchString(deployBlock) {
-				t.Errorf("updater.tf deployment missing env %s = %s", envName, expr)
+		envs := updaterDeploymentEnvs(t)
+		for deployment, env := range envs {
+			for name, want := range map[string]string{
+				"VERIFIER_UPDATE_POLICY":           "var.update_policy",
+				"VERIFIER_RELEASE_VERSION":         "var.release_version",
+				"VERIFIER_COSIGN_PUBLIC_KEYS_FILE": `"/etc/allodium-updater-cosign/keys.pem"`,
+			} {
+				if env[name] != want {
+					t.Errorf("%s sets %s = %q, want %s", deployment, name, env[name], want)
+				}
+			}
+			if block := extractHCLBlock(t, module, deployment); !strings.Contains(block, `"/etc/allodium-updater-cosign"`) || !strings.Contains(block, "var.updater_cosign_public_keys") {
+				t.Errorf("%s does not mount the keys of var.updater_cosign_public_keys", deployment)
 			}
 		}
-		if !strings.Contains(deployBlock, `VERIFIER_COSIGN_PUBLIC_KEYS_FILE`) || !strings.Contains(deployBlock, `var.updater_cosign_public_keys`) {
-			t.Errorf("updater.tf deployment missing VERIFIER_COSIGN_PUBLIC_KEYS_FILE wiring for var.updater_cosign_public_keys")
+		for name, want := range map[string]string{
+			"VERIFIER_RING":       "var.updater_ring",
+			"VERIFIER_SOAK":       "var.updater_soak",
+			"VERIFIER_MINOR_SOAK": "var.updater_minor_soak",
+		} {
+			if got := envs[verifierDeployment][name]; got != want {
+				t.Errorf("the verifier gets %s = %q, want %s", name, got, want)
+			}
 		}
-		cosignCMBlock := extractHCLBlock(t, updaterTF, `resource "kubernetes_config_map" "updater_cosign_keys"`)
+		cosignCMBlock := extractHCLBlock(t, module, `resource "kubernetes_config_map" "updater_cosign_keys"`)
 		if !strings.Contains(cosignCMBlock, `var.updater_cosign_public_keys`) {
 			t.Errorf("updater.tf updater_cosign_keys ConfigMap does not reference var.updater_cosign_public_keys")
 		}

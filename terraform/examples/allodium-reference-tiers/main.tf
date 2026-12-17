@@ -19,10 +19,6 @@
 terraform {
   required_version = ">= 1.7"
   required_providers {
-    helm = {
-      source  = "hashicorp/helm"
-      version = "~> 2.12"
-    }
     kubernetes = {
       source  = "hashicorp/kubernetes"
       version = "~> 2.27"
@@ -33,13 +29,6 @@ terraform {
 provider "kubernetes" {
   config_path    = var.kubeconfig_path
   config_context = var.kube_context
-}
-
-provider "helm" {
-  kubernetes {
-    config_path    = var.kubeconfig_path
-    config_context = var.kube_context
-  }
 }
 
 # The cluster's CRDs, shared by every tenant on it. Each tier's cluster runs
@@ -54,9 +43,18 @@ module "crds" {
 module "data_plane" {
   source = "../../modules/data-plane"
 
-  chart_registry = var.chart_registry
-  chart_version  = var.chart_version
-  updater_image  = var.updater_image
+  release_version = var.release_version
+  update_policy   = var.update_policy
+  updater_image   = var.updater_image
+  updater_channel = var.updater_channel
+
+  updater_feed_url    = var.updater_feed_url
+  updater_feed_cidrs  = var.updater_feed_cidrs
+  updater_pinned_root = file("${path.module}/staging-root.json")
+
+  # The staging root only warns about a release without a public log proof. A
+  # production root requires the proof, and a tier pinned to one leaves this out.
+  updater_allow_unenforced_sigsum = true
 
   s3_endpoint   = var.s3_endpoint
   s3_access_key = var.s3_access_key
@@ -86,7 +84,9 @@ module "data_plane" {
   workspace_origin = var.workspace_origin
   tls              = var.tls
 
-  # The module refuses to upgrade over CRDs older than it needs, and reads
-  # them only after module.crds has applied them.
+  # The module refuses to install over CRDs older than it needs, and reads them
+  # only after module.crds has applied them. On a new cluster, install them on
+  # their own first, with terraform apply -target=module.crds: Terraform can't
+  # plan the module before they exist.
   depends_on = [module.crds]
 }
