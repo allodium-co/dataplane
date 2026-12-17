@@ -20,7 +20,12 @@ func (h *harness) installWithHelm() {
 	h.t.Helper()
 	h.publish("1.0.0", 1)
 	h.wantApplied("1.0.0")
-	for _, path := range installedPaths {
+	h.handToHelm(installedPaths...)
+}
+
+func (h *harness) handToHelm(paths ...string) {
+	h.t.Helper()
+	for _, path := range paths {
 		h.api.edit(path, func(object map[string]any) {
 			meta := child(object, "metadata")
 			delete(meta, "labels")

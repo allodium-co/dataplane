@@ -763,21 +763,21 @@ func TestFinishedReleaseIsNotAppliedAgain(t *testing.T) {
 
 func TestHalfInstalledReleaseIsNotAppliedAgainBeforeItIsPromoted(t *testing.T) {
 	t.Parallel()
-	for name, hideTheStart := range map[string]bool{"its start is shown": false, "its start is hidden": true} {
+	for name, hidden := range map[string]bool{"its start is shown": false, "its start is hidden": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			u := newEditedUpdate(t, updateShapes()["both workloads stay"])
-			if hideTheStart {
-				u.edit(statusEdit{applied: "old with a false digest"})
+			if hidden {
+				u.edit(hideTheStart().edit)
 			}
 			u.crashDuring("apply-app", http.MethodPatch, webPath)
 			if web, api := u.version(webPath), u.version(secondWebPath); web != "1.0.0" || api != "1.1.0" {
 				t.Fatalf("control: web runs %s and api %s, want the update cut short between them", web, api)
 			}
-			if shown := u.origin(secondWebPath) != ""; shown == hideTheStart {
+			if shown := u.origin(secondWebPath) != ""; shown == hidden {
 				t.Fatalf("control: start shown = %t", shown)
 			}
-			u.edit(statusEdit{applied: "next", operation: "none"})
+			u.edit(recorded(all(fromNext)))
 			u.approveAs("1.1.0", u.next.Digest)
 			u.forgetPromotions()
 			u.api.drop(releasePath("1.0.0"))
@@ -793,5 +793,18 @@ func TestHalfInstalledReleaseIsNotAppliedAgainBeforeItIsPromoted(t *testing.T) {
 			mark := markerOf("1.1.0", u.next.Digest)
 			u.wantMarkers(map[string]string{webPath: mark, secondWebPath: mark})
 		})
+	}
+}
+
+func TestCompletionRecordsTheSignedRelease(t *testing.T) {
+	t.Parallel()
+	u := newContractingUpdate(t)
+	u.crashOn(http.MethodPatch, webPath)
+	u.editStatus(func(status *PlatformStatus) {
+		status.Operation.Sequence, status.Operation.Channel = 99, "beta"
+	})
+	status := u.wantApplied("1.1.0")
+	if applied := status.Applied; applied.Sequence != 2 || applied.Channel != string(release.ChannelStable) || status.Floors[0].Sequence != 2 {
+		t.Errorf("applied = %+v floors = %+v, want what the feed signed for 1.1.0", applied, status.Floors)
 	}
 }

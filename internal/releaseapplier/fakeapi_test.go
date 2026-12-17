@@ -36,6 +36,7 @@ type fakeAPI struct {
 	failures map[string]int
 	before   func(verb, path string)
 	onUpdate func(path string, object map[string]any)
+	onStatus func(before, after map[string]any)
 	pruned   string
 }
 
@@ -249,6 +250,9 @@ func (a *fakeAPI) replaceStatus(w http.ResponseWriter, path string, body map[str
 	last := len(prunedPath) - 1
 	delete(child(status, prunedPath[:last]...), prunedPath[last])
 	next["status"] = status
+	if a.onStatus != nil {
+		a.onStatus(child(live, "status"), status)
+	}
 	respond(w, http.StatusOK, a.store(path, next))
 }
 

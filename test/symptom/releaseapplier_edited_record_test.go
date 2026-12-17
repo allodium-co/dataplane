@@ -692,6 +692,51 @@ func TestRecordThatContradictsTheWorkloadsIsNotIdle(t *testing.T) {
 		h.wantApplied("1.1.0")
 		h.wantMarked("1.1.0", release.Digest(next.Digest))
 	})
+	duringTheWatch := func(t *testing.T) (h *applierHarness, old, next releaseapplier.AppliedRelease) {
+		t.Helper()
+		h = newUpdateHarness(t)
+		old = *h.status().Applied
+		h.approve("1.0.0", release.Digest(old.Digest), "")
+		next = appliedFrom(old, "1.1.0", 2, h.offer("1.1.0", 2))
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Digest = unapprovedDigest })
+		h.cutShortDuringWatch()
+		return h, old, next
+	}
+	t.Run("the version of the newer release is recorded with the digest of the older one", func(t *testing.T) {
+		t.Parallel()
+		h, old, next := duringTheWatch(t)
+		h.editStatus(func(status *releaseapplier.PlatformStatus) {
+			status.Operation = nil
+			claimInstalled(status, next)
+			status.Applied.Digest = old.Digest
+		})
+		before := h.platform()
+		for range 3 {
+			if status := h.tick(); status.Phase != releaseapplier.PhaseBlocked {
+				t.Errorf("status = %s/%s %q, want Blocked while no workload carries the mark of 1.1.0", status.Phase, status.Reason, status.Message)
+			}
+			h.clock.advance(5 * time.Minute)
+		}
+		h.wantPlatform(before)
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { claimInstalled(status, next) })
+		h.wantApplied("1.1.0")
+		h.wantMarked("1.1.0", release.Digest(next.Digest))
+		h.wantNoReturnTo(old, "1.1.0")
+	})
+	t.Run("the older release is claimed to be at the end of its watch period", func(t *testing.T) {
+		t.Parallel()
+		h, old, _ := duringTheWatch(t)
+		h.editStatus(func(status *releaseapplier.PlatformStatus) {
+			claimInstalled(status, old)
+			beginAt(status, releaseapplier.TriggerFacts, old, status.Operation.StepIndex)
+			status.Operation.StepName, status.Operation.StepStartedAt = "watch", "2020-01-01T00:00:00Z"
+		})
+		h.remove(h.releasePath("1.1.0"))
+		for range 2 {
+			h.wantRefused(releaseapplier.ReasonRecordContradicted)
+		}
+		h.wantWorkloadsLabelled("1.1.0")
+	})
 	t.Run("the record is empty", func(t *testing.T) {
 		t.Parallel()
 		h := newUpdateHarness(t)

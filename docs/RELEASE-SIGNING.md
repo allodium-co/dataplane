@@ -581,16 +581,21 @@ installed release and no unfinished update, the applier checks the Deployments
 and StatefulSets:
 
 - A workload still carries `allodium.io/updated-from`, or none carries the mark
-  of the recorded release: the applier installs the recorded release again, with
-  all its steps and the watch period, and marks it. When the workloads show
-  another version, different versions or none, this needs a `ReleaseApproval`.
+  of exactly the recorded version and digest: the applier installs the recorded
+  release again, with all its steps and the watch period, and marks it. When the
+  workloads show another version, different versions or none, this needs a `ReleaseApproval`.
   When the recorded release can no longer be installed, a newer one takes its
   place. A release without Deployments and StatefulSets is not installed again.
-- A workload runs a newer version than the recorded one, or workloads are marked
-  but the record names no release: when there is nothing newer to install, the
-  applier shows `Blocked` with the reason `record_contradicted` and changes
-  nothing. Restore the record (see "Restoring a backup" below), so that
-  `status.applied` names the release that runs.
+  When the record names an older release than the one that was completed here, for
+  example after an old backup was restored, the mark refuses that install: the
+  status is `Blocked` with the reason `point_of_no_return`.
+- A workload runs a newer version than the recorded one although a workload
+  carries the mark of the recorded release, or workloads are marked but the record
+  names no release: when there is nothing newer to install, the applier shows
+  `Blocked` with the reason `record_contradicted` and changes nothing.
+
+In both `Blocked` cases, restore the record (see "Restoring a backup" below), so
+that `status.applied` names the release that runs.
 
 So when the applier is `Idle` and records a release, a workload carries the mark
 of that release, no update is left open, and no workload shows a newer version.
@@ -622,6 +627,9 @@ one, unless the policy is `manual`, `release_version` names it, and a
   migration that cannot be undone has started, and not once the update has
   completed. When the old release comes back this way, the status does not stay
   `Idle` with the newer release recorded.
+- A `status.applied.sequence` that is too high hides newer releases. The status
+  stays `Idle`, so this does not look like a problem. When an expected update does
+  not come, compare the recorded sequence with the one of the recorded release.
 - A workload without a version label does not count as newer than the record, so
   `record_contradicted` does not notice it.
 - When a completion keeps older marks, because another version still runs or no
@@ -634,7 +642,8 @@ one, unless the policy is `manual`, `release_version` names it, and a
   Job. It never allows a wrong one. To go on, install a release with a higher
   version, or let an administrator remove the annotation.
 - An edited record can show a half-installed release as applied, with the status
-  `Idle`. `status.drift` then names the objects that differ.
+  `Idle`. `status.drift` then names the objects that differ, but not a migration
+  Job that never ran.
 - Run one replica of the applier. The lock that keeps a second one out is part of
   the `PlatformState`. If someone forges it and two appliers run at once, one may
   overwrite a mark of the other. This case is not tested.

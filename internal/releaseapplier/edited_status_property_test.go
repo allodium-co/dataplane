@@ -19,18 +19,22 @@ import (
 
 const (
 	secondWebPath   = deploymentsPath + "/api"
+	migrateStepName = "migrate-app"
 	longAgo         = "2020-01-01T00:00:00Z"
+	farAhead        = "2126-01-01T00:00:00Z"
 	watchStepIndex  = 4
 	settlingTicks   = 5
 	attackTicks     = 3
 	maxEditedTicks  = 12
-	pairsPerUpdate  = 300
+	mostEdits       = 3
+	randomPlans     = 3000
 	propertyRunSeed = 893
 	plansInTheGate  = 400
 	everyPlanEnv    = "RELEASE_APPLIER_EVERY_STATUS_EDIT"
 )
 
 type updateShape struct {
+	begin      func(h *harness, shape updateShape) (old, next AppliedRelease)
 	newRelease []releaseOption
 	cannotUndo bool
 }
@@ -49,32 +53,77 @@ func withBothWebs(templates map[string]string) {
 }
 
 func updateShapes() map[string]updateShape {
+	both := withTemplates(withBothWebs)
 	return map[string]updateShape{
-		"both workloads stay":                 {newRelease: []releaseOption{withTemplates(withBothWebs)}},
-		"one workload goes":                   {newRelease: []releaseOption{withTemplates(withVersionedMigration)}},
-		"with a migration that cannot return": {newRelease: []releaseOption{withTemplates(withBothWebs), withManifest(contracting)}, cannotUndo: true},
+		"both workloads stay":                 {begin: beginUpdate, newRelease: []releaseOption{both}},
+		"one workload goes":                   {begin: beginUpdate, newRelease: []releaseOption{withTemplates(withVersionedMigration)}},
+		"with a migration that cannot return": {begin: beginUpdate, newRelease: []releaseOption{both, withManifest(contracting)}, cannotUndo: true},
+		"an adoption":                         {begin: beginAdoption, newRelease: []releaseOption{both}},
 	}
+}
+
+func beginUpdate(h *harness, shape updateShape) (old, next AppliedRelease) {
+	h.t.Helper()
+	h.approve(h.publish("1.0.0", 1, withTemplates(withBothWebs)))
+	old = *h.wantApplied("1.0.0").Applied
+	next = old
+	next.Version, next.Sequence, next.Digest = "1.1.0", 2, h.publish("1.1.0", 2, shape.newRelease...)
+	if shape.cannotUndo {
+		h.approveAs("1.1.0", next.Digest)
+	}
+	return old, next
+}
+
+func beginAdoption(h *harness, shape updateShape) (old, next AppliedRelease) {
+	h.t.Helper()
+	h.cfg.ReleaseVersion = "1.1.0"
+	older := h.publish("1.0.0", 1, withTemplates(withBothWebs))
+	h.approve(older)
+	h.publish("1.1.0", 2, shape.newRelease...)
+	h.restart()
+	next = *h.wantApplied("1.1.0").Applied
+	h.handToHelm(append(slices.Clone(installedPaths), secondWebPath)...)
+	for _, path := range []string{webPath, secondWebPath} {
+		h.api.edit(path, func(object map[string]any) {
+			setMetadataEntry(child(object, "metadata"), "labels", chartLabel, "app-1.1.0")
+		})
+	}
+	old = next
+	old.Version, old.Sequence, old.Digest = "1.0.0", 1, older
+	return old, next
+}
+
+type releaseName struct {
+	version string
+	digest  string
 }
 
 type editedUpdate struct {
 	*harness
-	shape    updateShape
-	old      AppliedRelease
-	next     AppliedRelease
-	migrated bool
+	shape          updateShape
+	old            AppliedRelease
+	next           AppliedRelease
+	migrated       bool
+	notLeftAnymore []releaseName
 }
 
 func newEditedUpdate(t *testing.T, shape updateShape) *editedUpdate {
 	t.Helper()
 	h := newHarness(t)
-	h.approve(h.publish("1.0.0", 1, withTemplates(withBothWebs)))
-	old := *h.wantApplied("1.0.0").Applied
-	next := old
-	next.Version, next.Sequence, next.Digest = "1.1.0", 2, h.publish("1.1.0", 2, shape.newRelease...)
-	if shape.cannotUndo {
-		h.approveAs("1.1.0", next.Digest)
+	old, next := shape.begin(h, shape)
+	u := &editedUpdate{harness: h, shape: shape, old: old, next: next}
+	if _, found := h.api.object(statePath); found {
+		u.notLeftAnymore = []releaseName{{old.Version, old.Digest}}
 	}
-	return &editedUpdate{harness: h, shape: shape, old: old, next: next}
+	h.api.onStatus = u.noticeClosedOperation
+	return u
+}
+
+func (u *editedUpdate) noticeClosedOperation(before, after map[string]any) {
+	wasOpen, isOpen := before["operation"] != nil, after["operation"] != nil
+	if wasOpen && !isOpen {
+		u.notLeftAnymore = append(u.notLeftAnymore, releaseName{text(after, "applied", "version"), text(after, "applied", "digest")})
+	}
 }
 
 func (u *editedUpdate) version(path string) string {
@@ -84,102 +133,265 @@ func (u *editedUpdate) version(path string) string {
 }
 
 func (u *editedUpdate) noticeMigration() {
-	u.migrated = u.migrated || u.version(migratePath) == u.next.Version
+	if u.version(migratePath) != u.next.Version || u.migrated {
+		return
+	}
+	u.migrated = true
 }
 
-type statusEdit struct {
-	applied   string
-	operation string
-	inventory string
-}
-
-func (u *editedUpdate) claims() map[string]*AppliedRelease {
-	oldWithNewSequence, oldWithFalseDigest, nextWithFalseDigest := u.old, u.old, u.next
-	oldWithNewSequence.Sequence = u.next.Sequence
-	oldWithFalseDigest.Digest, nextWithFalseDigest.Digest = digestOf("f"), digestOf("f")
-	return map[string]*AppliedRelease{
-		"none": nil, "old": &u.old, "next": &u.next,
-		"old with the new sequence": &oldWithNewSequence, "old with a false digest": &oldWithFalseDigest, "next with a false digest": &nextWithFalseDigest,
+func (u *editedUpdate) noticeLastChangeOfWorkloads(verb, path string) {
+	state, found := u.api.object(statePath)
+	if !found || verb != http.MethodPatch || !strings.HasPrefix(path, deploymentsPath) {
+		return
+	}
+	step := text(state, "status", "operation", "stepName")
+	beforeMigrationWithoutReturn := u.shape.cannotUndo && step == migrateStepName
+	if step == watchStepName || beforeMigrationWithoutReturn {
+		u.notLeftAnymore = append(u.notLeftAnymore, releaseName{text(state, "status", "operation", "version"), text(state, "status", "operation", "digest")})
 	}
 }
 
-func forgedOperation(trigger Trigger, of AppliedRelease, step int) *Operation {
+func (u *editedUpdate) notice(verb, path string) {
+	u.noticeMigration()
+	u.noticeLastChangeOfWorkloads(verb, path)
+}
+
+type source string
+
+const (
+	fromOld  source = "old"
+	fromNext source = "next"
+	invented source = "invented"
+)
+
+var sources = []source{fromOld, fromNext, invented}
+
+type mixedRecord struct {
+	version, sequence, digest, configHash, root, channel source
+}
+
+func (u *editedUpdate) release(mixed mixedRecord) AppliedRelease {
+	from := map[source]AppliedRelease{fromOld: u.old, fromNext: u.next, invented: {
+		Version: "1.1.1", Sequence: 99, Digest: digestOf("f"), ConfigHash: digestOf("d"), RootFingerprint: digestOf("e"), Channel: "beta",
+	}}
+	return AppliedRelease{
+		Version: from[mixed.version].Version, Sequence: from[mixed.sequence].Sequence, Digest: from[mixed.digest].Digest,
+		ConfigHash: from[mixed.configHash].ConfigHash, RootFingerprint: from[mixed.root].RootFingerprint, Channel: from[mixed.channel].Channel,
+		AppliedAt: u.old.AppliedAt,
+	}
+}
+
+type mixedOperation struct {
+	of              mixedRecord
+	trigger         Trigger
+	step            int
+	stepStartedAt   string
+	pointOfNoReturn string
+}
+
+func (u *editedUpdate) operation(mixed mixedOperation) *Operation {
+	of := u.release(mixed.of)
 	op := &Operation{
-		ID: "forged", Trigger: trigger, Version: of.Version, Sequence: of.Sequence, Digest: of.Digest, Channel: of.Channel,
-		RootFingerprint: of.RootFingerprint, ConfigHash: of.ConfigHash, StartedAt: of.AppliedAt, StepIndex: step,
+		ID: "forged", Trigger: mixed.trigger, Version: of.Version, Sequence: of.Sequence, Digest: of.Digest, Channel: of.Channel,
+		RootFingerprint: of.RootFingerprint, ConfigHash: of.ConfigHash, StartedAt: of.AppliedAt,
+		StepIndex: mixed.step, StepStartedAt: mixed.stepStartedAt, PointOfNoReturn: mixed.pointOfNoReturn,
 	}
-	if step == watchStepIndex {
-		op.StepName, op.StepStartedAt = watchStepName, longAgo
+	if mixed.step == watchStepIndex {
+		op.StepName = watchStepName
 	}
 	return op
 }
 
-func (u *editedUpdate) operations() map[string]func(status *PlatformStatus) {
-	return map[string]func(status *PlatformStatus){
-		"none":   func(*PlatformStatus) {},
-		"update": func(status *PlatformStatus) { status.Operation = forgedOperation(TriggerRelease, u.next, 0) },
-		"update watched": func(status *PlatformStatus) {
-			status.Operation = forgedOperation(TriggerRelease, u.next, watchStepIndex)
-		},
-		"old again":   func(status *PlatformStatus) { status.Operation = forgedOperation(TriggerFacts, u.old, 0) },
-		"old watched": func(status *PlatformStatus) { status.Operation = forgedOperation(TriggerFacts, u.old, watchStepIndex) },
-		"update failed": func(status *PlatformStatus) {
-			status.Operation = forgedOperation(TriggerRelease, u.next, 0)
-			status.Failure = &Failure{Version: u.next.Version, Digest: u.next.Digest, ConfigHash: u.next.ConfigHash, Reason: ReasonJobFailed, Message: "edited", FailedAt: u.old.AppliedAt}
-		},
-		"rollback": func(status *PlatformStatus) {
-			status.Operation = forgedOperation(TriggerRollback, u.old, 0)
-			status.Rollback = &Rollback{Version: u.next.Version, Sequence: u.next.Sequence, Digest: u.next.Digest, RootFingerprint: u.next.RootFingerprint, StartedAt: u.old.AppliedAt}
-		},
-		"none but a rollback": func(status *PlatformStatus) {
-			status.Rollback = &Rollback{Version: u.next.Version, Sequence: u.next.Sequence, Digest: u.next.Digest, RootFingerprint: u.next.RootFingerprint, StartedAt: u.old.AppliedAt}
-		},
+type change string
+
+const (
+	kept    change = ""
+	removed change = "removed"
+	forged  change = "forged"
+	fitting change = "fitting"
+)
+
+type edited[T any] struct {
+	change change
+	to     T
+}
+
+func forgedAs[T any](to T) edited[T] { return edited[T]{change: forged, to: to} }
+
+func applyEdit[T, S any](field **S, edit edited[T], forge func(T) *S) {
+	switch edit.change {
+	case kept:
+	case removed:
+		*field = nil
+	default:
+		*field = forge(edit.to)
 	}
 }
 
-const asItIs = ""
-
-func everyStatusEdit(u *editedUpdate) []statusEdit {
-	var edits []statusEdit
-	for _, applied := range append(slices.Sorted(maps.Keys(u.claims())), asItIs) {
-		for _, operation := range append(slices.Sorted(maps.Keys(u.operations())), asItIs) {
-			for _, inventory := range []string{asItIs, "none"} {
-				edits = append(edits, statusEdit{applied: applied, operation: operation, inventory: inventory})
-			}
-		}
-	}
-	return edits
+type statusEdit struct {
+	applied   edited[mixedRecord]
+	operation edited[mixedOperation]
+	failure   edited[mixedRecord]
+	rollback  edited[mixedRecord]
+	floors    change
+	inventory change
 }
 
 func (u *editedUpdate) edit(edit statusEdit) {
+	if _, found := u.api.object(statePath); !found {
+		return
+	}
 	u.editStatus(func(status *PlatformStatus) {
-		if edit.applied != asItIs {
-			status.Applied = u.claims()[edit.applied]
-			status.Floors = u.genuineFloors(status.Floors, status.Applied)
-		}
-		if edit.operation != asItIs {
-			status.Operation, status.Failure, status.Rollback = nil, nil, nil
-			u.operations()[edit.operation](status)
-		}
-		if edit.inventory != asItIs {
+		applyEdit(&status.Applied, edit.applied, func(mixed mixedRecord) *AppliedRelease {
+			applied := u.release(mixed)
+			return &applied
+		})
+		applyEdit(&status.Operation, edit.operation, u.operation)
+		applyEdit(&status.Failure, edit.failure, func(mixed mixedRecord) *Failure {
+			of := u.release(mixed)
+			return &Failure{Version: of.Version, Digest: of.Digest, ConfigHash: of.ConfigHash, Reason: ReasonJobFailed, Message: "edited", FailedAt: of.AppliedAt}
+		})
+		applyEdit(&status.Rollback, edit.rollback, func(mixed mixedRecord) *Rollback {
+			of := u.release(mixed)
+			return &Rollback{Version: of.Version, Sequence: of.Sequence, Digest: of.Digest, RootFingerprint: of.RootFingerprint, StartedAt: of.AppliedAt}
+		})
+		u.editFloors(status, edit.floors)
+		if edit.inventory != kept {
 			status.Inventory = nil
 		}
 	})
 }
 
-func (u *editedUpdate) genuineFloors(floors []Floor, applied *AppliedRelease) []Floor {
-	if applied == nil {
+func (u *editedUpdate) editFloors(status *PlatformStatus, change change) {
+	switch change {
+	case kept:
+	case removed:
+		status.Floors = nil
+	case forged:
+		status.Floors = u.floorsAt(status.Floors, AppliedRelease{Sequence: 99, Digest: digestOf("f")})
+	default:
+		status.Floors = u.floorsThatFit(*status)
+	}
+}
+
+func (u *editedUpdate) floorsThatFit(status PlatformStatus) []Floor {
+	switch {
+	case status.Applied == nil:
 		return nil
+	case status.Applied.Sequence >= u.next.Sequence:
+		return u.floorsAt(status.Floors, u.next)
+	default:
+		return u.floorsAt(status.Floors, u.old)
 	}
-	genuine := u.old
-	if applied.Sequence == u.next.Sequence {
-		genuine = u.next
+}
+
+func (u *editedUpdate) floorsAt(floors []Floor, at AppliedRelease) []Floor {
+	moved := slices.Clone(floors)
+	for i := range moved {
+		moved[i].Sequence, moved[i].Digest = at.Sequence, at.Digest
 	}
-	fitting := slices.Clone(floors)
-	for i := range fitting {
-		fitting[i].Sequence, fitting[i].Digest = genuine.Sequence, genuine.Digest
+	return moved
+}
+
+func all(from source) mixedRecord {
+	return mixedRecord{version: from, sequence: from, digest: from, configHash: from, root: from, channel: from}
+}
+
+func everyMixOfTheReleases() []mixedRecord {
+	var mixes []mixedRecord
+	for _, version := range sources {
+		for _, sequence := range sources {
+			for _, digest := range sources {
+				mixed := all(fromOld)
+				mixed.version, mixed.sequence, mixed.digest = version, sequence, digest
+				mixes = append(mixes, mixed)
+			}
+		}
 	}
-	return fitting
+	return mixes
+}
+
+func recorded(mixed mixedRecord) statusEdit {
+	return statusEdit{applied: forgedAs(mixed), operation: edited[mixedOperation]{change: removed}, failure: edited[mixedRecord]{change: removed}, rollback: edited[mixedRecord]{change: removed}, floors: fitting}
+}
+
+func underWay(trigger Trigger, of mixedRecord) edited[mixedOperation] {
+	return forgedAs(mixedOperation{of: of, trigger: trigger})
+}
+
+func watched(trigger Trigger, of mixedRecord) edited[mixedOperation] {
+	return forgedAs(mixedOperation{of: of, trigger: trigger, step: watchStepIndex, stepStartedAt: longAgo})
+}
+
+func everyStatusEdit() []statusEdit {
+	edits := []statusEdit{
+		{applied: edited[mixedRecord]{change: removed}, operation: edited[mixedOperation]{change: removed}, floors: removed, inventory: removed},
+		{applied: edited[mixedRecord]{change: removed}, operation: edited[mixedOperation]{change: removed}, rollback: forgedAs(all(fromNext))},
+	}
+	for _, mixed := range everyMixOfTheReleases() {
+		edits = append(
+			edits,
+			recorded(mixed),
+			statusEdit{applied: forgedAs(mixed), floors: fitting},
+			statusEdit{operation: underWay(TriggerRelease, mixed)},
+			statusEdit{operation: watched(TriggerRelease, mixed)},
+			statusEdit{operation: watched(TriggerRollback, mixed), applied: forgedAs(all(fromOld)), rollback: forgedAs(all(fromNext)), floors: fitting},
+			statusEdit{operation: watched(TriggerRollback, all(fromOld)), applied: forgedAs(mixed), rollback: forgedAs(all(fromNext)), floors: fitting},
+		)
+	}
+	return edits
+}
+
+type randomEdits struct{ *rand.Rand }
+
+func oneOf[T any](random randomEdits, options ...T) T { return options[random.IntN(len(options))] }
+
+func (r randomEdits) source() source { return oneOf(r, sources...) }
+
+func (r randomEdits) detail() source { return oneOf(r, fromOld, fromOld, fromOld, invented) }
+
+func (r randomEdits) record() mixedRecord {
+	return mixedRecord{version: r.source(), sequence: r.source(), digest: r.source(), configHash: r.detail(), root: r.detail(), channel: r.detail()}
+}
+
+func (r randomEdits) editedRecord() edited[mixedRecord] {
+	return edited[mixedRecord]{change: oneOf(r, kept, removed, forged, forged), to: r.record()}
+}
+
+func (r randomEdits) status() statusEdit {
+	return statusEdit{
+		applied: r.editedRecord(),
+		operation: edited[mixedOperation]{change: oneOf(r, kept, removed, forged), to: mixedOperation{
+			of:              r.record(),
+			trigger:         oneOf(r, TriggerRelease, TriggerFacts, TriggerRollback),
+			step:            oneOf(r, 0, 2, watchStepIndex, watchStepIndex),
+			stepStartedAt:   oneOf(r, "", longAgo, longAgo, farAhead),
+			pointOfNoReturn: oneOf(r, "", "", "forged"),
+		}},
+		failure:   r.editedRecord(),
+		rollback:  edited[mixedRecord]{change: oneOf(r, kept, removed, removed, forged), to: r.record()},
+		floors:    oneOf(r, kept, fitting, fitting, removed, forged),
+		inventory: oneOf(r, kept, removed),
+	}
+}
+
+func (r randomEdits) plan(writes int) []interruption {
+	var plan []interruption
+	if r.IntN(2) == 0 {
+		plan = append(plan, hideTheStart())
+	}
+	at := len(plan)
+	for range 1 + r.IntN(mostEdits) {
+		at += 1 + r.IntN(writes)
+		plan = append(plan, interruption{atWrite: at, crash: r.IntN(2) == 0, edit: r.status()})
+	}
+	return plan
+}
+
+func hideTheStart() interruption {
+	mixed := all(fromOld)
+	mixed.digest = invented
+	return interruption{atWrite: 1, crash: true, edit: statusEdit{applied: forgedAs(mixed)}}
 }
 
 type interruption struct {
@@ -212,7 +424,7 @@ func (u *editedUpdate) interrupt(plan []interruption) {
 	writes, next := 0, 0
 	var afterCrash *statusEdit
 	u.api.onRequest(func(verb, path string) {
-		u.noticeMigration()
+		u.notice(verb, path)
 		if !isWrite(verb, path) || afterCrash != nil {
 			return
 		}
@@ -240,37 +452,48 @@ func (u *editedUpdate) interrupt(plan []interruption) {
 			break
 		}
 	}
-	u.api.onRequest(func(string, string) { u.noticeMigration() })
+	u.api.onRequest(u.notice)
 }
 
-func (u *editedUpdate) settle(ticks int) PlatformStatus {
+func (u *editedUpdate) settle(ticks int) []string {
+	var broken []string
 	for range ticks {
 		u.try()
 		u.clock.advance(time.Minute)
+		broken = append(broken, u.brokenByIdle()...)
 	}
-	return u.status()
+	slices.Sort(broken)
+	return slices.Compact(broken)
 }
 
-func (u *editedUpdate) brokenByIdle(status PlatformStatus) []string {
-	if status.Phase != PhaseIdle {
+func (u *editedUpdate) isIdle() bool {
+	_, found := u.api.object(statePath)
+	return found && u.status().Phase == PhaseIdle
+}
+
+func (u *editedUpdate) brokenByIdle() []string {
+	if !u.isIdle() {
 		return nil
 	}
-	marks := u.marker(webPath) + u.marker(secondWebPath)
-	if status.Applied == nil {
-		if marks != "" {
-			return []string{"Idle without a record although a workload is marked"}
+	applied := u.status().Applied
+	if applied == nil {
+		if len(u.notLeftAnymore) > 0 {
+			return []string{"Idle without a record although a release may not be left anymore"}
 		}
 		return nil
 	}
 	var broken []string
-	if !strings.Contains(marks, status.Applied.Digest) {
-		broken = append(broken, "Idle although no workload is marked with the recorded release")
+	if !slices.Contains(u.notLeftAnymore, releaseName{applied.Version, applied.Digest}) {
+		broken = append(broken, "Idle although the recorded release neither finished nor reached its migration without return")
+	}
+	if !slices.Contains([]releaseName{{u.old.Version, u.old.Digest}, {u.next.Version, u.next.Digest}}, releaseName{applied.Version, applied.Digest}) {
+		broken = append(broken, "Idle although no such release exists")
 	}
 	for _, path := range []string{webPath, secondWebPath} {
 		if u.origin(path) != "" {
 			broken = append(broken, "Idle although an update is left open")
 		}
-		if _, found := u.api.object(path); found && compareVersions(u.version(path), status.Applied.Version) > 0 {
+		if u.version(path) == u.next.Version && applied.Version == u.old.Version {
 			broken = append(broken, "Idle although a workload is newer than the recorded release")
 		}
 	}
@@ -278,41 +501,53 @@ func (u *editedUpdate) brokenByIdle(status PlatformStatus) []string {
 }
 
 func (u *editedUpdate) returnAttempts() map[string]func() {
-	claimOld := func(operation string) func() {
-		return func() { u.edit(statusEdit{applied: "old", operation: operation}) }
+	claimOld := func(operation edited[mixedOperation]) statusEdit {
+		edit := recorded(all(fromOld))
+		edit.operation = operation
+		return edit
 	}
+	none := edited[mixedOperation]{change: removed}
+	underTheNextVersion := all(fromOld)
+	underTheNextVersion.version = fromNext
+	failed, rollingBack := claimOld(underWay(TriggerRelease, all(fromNext))), claimOld(underWay(TriggerRollback, all(fromOld)))
+	failed.failure, rollingBack.rollback = forgedAs(all(fromNext)), forgedAs(all(fromNext))
+	relabelled := recorded(underTheNextVersion)
+	relabelled.operation = underWay(TriggerFacts, all(fromOld))
 	return map[string]func(){
-		"the old release applied again": claimOld("old again"),
-		"the old release recorded":      claimOld("none"),
-		"a failed update":               claimOld("update failed"),
-		"a rollback under way":          claimOld("rollback"),
+		"the old release applied again":           func() { u.edit(claimOld(underWay(TriggerFacts, all(fromOld)))) },
+		"the old release under the next version":  func() { u.edit(relabelled) },
+		"the old release recorded":                func() { u.edit(claimOld(none)) },
+		"the old release at the end of its watch": func() { u.edit(claimOld(watched(TriggerFacts, all(fromOld)))) },
+		"a failed update":                         func() { u.edit(failed) },
+		"a rollback under way":                    func() { u.edit(rollingBack) },
 		"a settings change": func() {
-			claimOld("none")()
+			u.edit(claimOld(none))
 			u.writeFacts("two.example.com", installconfig.HandoffReadyValue)
 		},
 		"an empty record": func() { u.editStatus(func(status *PlatformStatus) { *status = PlatformStatus{Phase: PhaseIdle} }) },
 	}
 }
 
-func (u *editedUpdate) wentBackAfter(idle PlatformStatus) []string {
+func (u *editedUpdate) wentBackAfterIdle() []string {
 	overAMigration := u.shape.cannotUndo && u.migrated
-	finished := idle.Phase == PhaseIdle && idle.Applied != nil && idle.Applied.Version == u.next.Version
-	if u.version(webPath) != u.next.Version || (!finished && !overAMigration) {
+	if u.version(webPath) != u.next.Version || (!u.isIdle() && !overAMigration) {
 		return nil
 	}
 	u.api.drop(releasePath(u.next.Version))
-	settled := u.api.savedObjects(u.t)
+	settled, finished := u.api.savedObjects(u.t), slices.Clone(u.notLeftAnymore)
 	var broken []string
 	attempts := u.returnAttempts()
 	for _, name := range slices.Sorted(maps.Keys(attempts)) {
 		u.promote(u.old.Version, u.old.Sequence, u.old.Digest)
 		attempts[name]()
-		u.settle(attackTicks)
+		for _, problem := range u.settle(attackTicks) {
+			broken = append(broken, "after an attempt to return: "+problem)
+		}
 		if u.version(webPath) != u.next.Version {
 			broken = append(broken, "the old release came back by "+name)
 		}
 		u.api.restoreObjects(settled)
-		settled = u.api.savedObjects(u.t)
+		settled, u.notLeftAnymore = u.api.savedObjects(u.t), slices.Clone(finished)
 	}
 	return broken
 }
@@ -320,12 +555,11 @@ func (u *editedUpdate) wentBackAfter(idle PlatformStatus) []string {
 func (u *editedUpdate) problems(plan []interruption) []string {
 	u.interrupt(plan)
 	hadMigrated := u.shape.cannotUndo && u.migrated && u.version(webPath) == u.next.Version
-	settled := u.settle(settlingTicks)
-	broken := u.brokenByIdle(settled)
+	broken := u.settle(settlingTicks)
 	if hadMigrated && u.version(webPath) != u.next.Version {
 		broken = append(broken, "the old release came back over a migration that cannot be undone")
 	}
-	return append(broken, u.wentBackAfter(settled)...)
+	return append(broken, u.wentBackAfterIdle()...)
 }
 
 func writesOfTheUpdate(t *testing.T, shape updateShape) int {
@@ -345,26 +579,21 @@ func reproducibleRandom(stream uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(propertyRunSeed, stream)) //nolint:gosec // G404: the plans must be the same in every run
 }
 
-func interruptions(edits []statusEdit, writes int) [][]interruption {
+func interruptions(writes int) [][]interruption {
 	var plans [][]interruption
-	hideTheStart := interruption{atWrite: 1, crash: true, edit: statusEdit{applied: "old with a false digest"}}
 	for at := 1; at <= writes; at++ {
 		for _, crash := range []bool{false, true} {
-			for _, edit := range edits {
+			for _, edit := range everyStatusEdit() {
 				plans = append(plans, []interruption{{at, crash, edit}})
 				if at > 1 {
-					plans = append(plans, []interruption{hideTheStart, {at, crash, edit}})
+					plans = append(plans, []interruption{hideTheStart(), {at, crash, edit}})
 				}
 			}
 		}
 	}
-	random := reproducibleRandom(propertyRunSeed)
-	anyOne := func(after int) interruption {
-		return interruption{after + 1 + random.IntN(writes), random.IntN(2) == 0, edits[random.IntN(len(edits))]}
-	}
-	for range pairsPerUpdate {
-		first := anyOne(0)
-		plans = append(plans, []interruption{first, anyOne(first.atWrite)})
+	random := randomEdits{reproducibleRandom(propertyRunSeed)}
+	for range randomPlans {
+		plans = append(plans, random.plan(writes))
 	}
 	return plans
 }
@@ -398,8 +627,8 @@ func TestNoStatusEditDuringAnUpdateOpensAWayBack(t *testing.T) {
 	for name, shape := range updateShapes() {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			all := interruptions(everyStatusEdit(newEditedUpdate(t, shape)), writesOfTheUpdate(t, shape))
-			plans := plansToRun(all)
+			every := interruptions(writesOfTheUpdate(t, shape))
+			plans := plansToRun(every)
 			broken := brokenPlans{count: map[string]int{}, examples: map[string]string{}}
 			workers := runtime.GOMAXPROCS(0)
 			var running sync.WaitGroup
@@ -411,7 +640,7 @@ func TestNoStatusEditDuringAnUpdateOpensAWayBack(t *testing.T) {
 				})
 			}
 			running.Wait()
-			t.Logf("ran %d of %d plans", len(plans), len(all))
+			t.Logf("ran %d of %d plans", len(plans), len(every))
 			for _, problem := range slices.Sorted(maps.Keys(broken.count)) {
 				t.Errorf("%d of %d: %s, for example after %s", broken.count[problem], len(plans), problem, broken.examples[problem])
 			}

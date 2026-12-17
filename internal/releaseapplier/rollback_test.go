@@ -143,7 +143,7 @@ func TestUpdateThatChangedWorkloadsIsRolledBackOnlyByTheirOrigin(t *testing.T) {
 	t.Run("control: one workload names the applied release", func(t *testing.T) {
 		t.Parallel()
 		h := newFailedUpdate(t)
-		h.api.put(t, statefulSetsPath+"/db", releaseWorkload("9.9.9", releaseverifier.OwnerLabelValue))
+		h.api.put(t, statefulSetsPath+"/db", releaseWorkload("0.9.9", releaseverifier.OwnerLabelValue))
 		h.wantRolledBack()
 	})
 }

@@ -55,9 +55,9 @@ func (m noReturnMarker) namesOnly(digest string) bool {
 	return m.readable && !slices.ContainsFunc(m.releases, func(named markedRelease) bool { return named.digest != digest })
 }
 
-func (o ownedObject) isMarkedWith(digest string) bool {
+func (o ownedObject) isMarkedWith(recorded AppliedRelease) bool {
 	marker, _ := readNoReturnMarker(o)
-	return slices.ContainsFunc(marker.releases, func(named markedRelease) bool { return named.digest == digest })
+	return slices.Contains(marker.releases, markedRelease{version: recorded.Version, digest: recorded.Digest})
 }
 
 func allNameOnly(markers []noReturnMarker, digest string) bool {

@@ -44,7 +44,7 @@ func (s *session) finishUpdateLeftOpen(ctx context.Context, sel selection) (outc
 	if s.state.Status.Applied == nil || s.state.Status.Operation != nil {
 		return outcome{}, false, nil
 	}
-	finished, err := s.workloadsShowFinished(ctx, s.state.Status.Applied.Digest)
+	finished, err := s.workloadsShowFinished(ctx, *s.state.Status.Applied)
 	if err != nil || finished {
 		return outcome{}, false, err
 	}
@@ -52,21 +52,20 @@ func (s *session) finishUpdateLeftOpen(ctx context.Context, sel selection) (outc
 	return result, true, err
 }
 
-func (s *session) workloadsShowFinished(ctx context.Context, digest string) (bool, error) {
+func (s *session) workloadsShowFinished(ctx context.Context, recorded AppliedRelease) (bool, error) {
 	workloads, err := s.listOwned(ctx, deploymentType, statefulSetType)
 	if err != nil || len(workloads) == 0 {
 		return true, err
 	}
 	leftOpen := slices.ContainsFunc(workloads, func(workload ownedObject) bool { return workload.annotation(OriginAnnotation) != "" })
-	return !leftOpen && slices.ContainsFunc(workloads, func(workload ownedObject) bool { return workload.isMarkedWith(digest) }), nil
+	return !leftOpen && slices.ContainsFunc(workloads, func(workload ownedObject) bool { return workload.isMarkedWith(recorded) }), nil
 }
 
-func (s *session) checkRecordFitsWorkloads(ctx context.Context) error {
+func (s *session) checkRecordFitsWorkloads(ctx context.Context, applied *AppliedRelease) error {
 	markers, err := s.noReturnMarkers(ctx)
 	if err != nil {
 		return err
 	}
-	applied := s.state.Status.Applied
 	if applied == nil && len(markers) > 0 {
 		return blocked(ReasonRecordContradicted, "the PlatformState names no installed release, but the annotation %s of %s names %s: restore the record, or set release_version to the release that runs", NoReturnAnnotation, markers[0].carrier.key, markers[0].value)
 	}
