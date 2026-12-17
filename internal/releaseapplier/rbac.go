@@ -54,3 +54,12 @@ func PlatformNamespaceRBACRules() []releaseverifier.PolicyRule {
 		{APIGroups: []string{releaseverifier.APIGroup}, Resources: []string{"clusterspecs"}, Verbs: []string{"list"}},
 	}
 }
+
+func InstallWaitRBACRules() []releaseverifier.PolicyRule {
+	return []releaseverifier.PolicyRule{{
+		APIGroups:     []string{releaseverifier.APIGroup},
+		Resources:     []string{PlatformStateResource},
+		ResourceNames: []string{PlatformStateObjectName},
+		Verbs:         []string{"get"},
+	}}
+}
