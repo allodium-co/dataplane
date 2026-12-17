@@ -3,8 +3,10 @@ package releaseapplier
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"testing"
 
+	"github.com/allodium-co/dataplane/internal/initsecrets"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
@@ -44,6 +46,12 @@ func TestTransferOwnership(t *testing.T) {
 			`[{"manager":"rollout","operation":"Update","apiVersion":"apps/v1","fieldsV1":{"f:spec":{"f:template":{"f:metadata":{"f:annotations":{".":{},"f:kubectl.kubernetes.io/restartedAt":{}}}}}}}]`,
 			`[{"manager":"rollout","operation":"Update","apiVersion":"apps/v1","fieldsV1":{"f:spec":{"f:template":{"f:metadata":{"f:annotations":{"f:kubectl.kubernetes.io/restartedAt":{}}}}}}},` +
 				owned + `{"f:spec":{"f:template":{"f:metadata":{"f:annotations":{}}}}}}]`,
+		},
+		{
+			"the mark of a renewed certificate stays with the Job that made it",
+			`[{"manager":"job","operation":"Update","apiVersion":"apps/v1","fieldsV1":{"f:spec":{"f:template":{"f:metadata":{"f:annotations":{"f:allodium.co/tls-sha256":{}}}}}}}]`,
+			`[{"manager":"job","operation":"Update","apiVersion":"apps/v1","fieldsV1":{"f:spec":{"f:template":{"f:metadata":{"f:annotations":{"f:allodium.co/tls-sha256":{}}}}}}},` +
+				owned + `{}}]`,
 		},
 		{
 			"subresources and other API versions are untouched",
@@ -148,5 +156,12 @@ func TestAClaimedObjectIsTakenOverAgainOnceSomeoneElseHoldsItsContent(t *testing
 		if got, err := isClaimed(nil, live); got != tc.claimed || (err != nil) != tc.fails {
 			t.Errorf("%s: isClaimed = %t, %v, want %t", name, got, err, tc.claimed)
 		}
+	}
+}
+
+func TestRestartMarksIncludeTheOneTheCertificateJobWrites(t *testing.T) {
+	t.Parallel()
+	if !slices.Contains(restartMarks, initsecrets.TLSSHA256Annotation) {
+		t.Errorf("restart marks %v lack %s", restartMarks, initsecrets.TLSSHA256Annotation)
 	}
 }
