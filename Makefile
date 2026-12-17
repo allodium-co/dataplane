@@ -267,16 +267,20 @@ verify-agent-rbac:
 	@COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-agent-rbac.sh "$(TENANT)"
 
 # ---------------------------------------------------------------------------
-# verify-updater-rbac — live RBAC checks for the release-verifier ServiceAccount.
-# Live:   kubectl auth can-i confirms release/allow-list/event ops in the
-#         updater namespace, strictly read-only non-Secret ops in platform
-#         namespaces, and denial of mutations, Secrets, pod exec/log,
-#         pinned-root access, and cluster-scoped operations.
-# Requires: make up-tenant TENANT=<name> already done.
+# verify-updater-rbac — live check of the updater's two ServiceAccounts,
+#   release-verifier and release-applier, each with a token of its own.
+# Live:   each holds every right in the module's files/updater-rbac.json
+#         and is denied Secrets, RBAC, pods, the other's objects and the other
+#         tenant; the updater namespace refuses any image but the pinned one;
+#         nobody but Kubernetes and cluster administrators can act as the
+#         applier.
+# Requires: make up-tenant already done for two tenants. OTHER_TENANT names the
+#   second one (default: one found on the cluster). ALLOW_SINGLE_TENANT=1 skips
+#   the isolation checks when there is only one.
 # ---------------------------------------------------------------------------
 verify-updater-rbac:
-	@test -n "$(TENANT)" || { echo "usage: make verify-updater-rbac TENANT=<name>" >&2; exit 1; }
-	@UPDATER_NS=$(NS_UPDATER) ISSUER_NS=$(NS_ISSUER) STORAGE_NS=$(NS_STORAGE) COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-updater-rbac.sh "$(TENANT)"
+	@test -n "$(TENANT)" || { echo "usage: make verify-updater-rbac TENANT=<name> [OTHER_TENANT=<name>]" >&2; exit 1; }
+	@UPDATER_NS=$(NS_UPDATER) ISSUER_NS=$(NS_ISSUER) STORAGE_NS=$(NS_STORAGE) COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-updater-rbac.sh "$(TENANT)" "$(OTHER_TENANT)"
 
 # ---------------------------------------------------------------------------
 # verify-spark-connect-auth — live check of the Envoy jwt_authn auth-proxy in

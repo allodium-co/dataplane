@@ -833,6 +833,29 @@ namespace enforces the `restricted` level, and the storage and compute
 namespaces enforce `baseline`, which among other things rules out privileged
 containers, host namespaces and `hostPath` volumes.
 
+The updater namespace has two ServiceAccounts, and neither can read a Secret,
+change RBAC, impersonate anyone or open a shell in a pod:
+
+- `release-verifier` checks signed releases. It writes `Release` objects, the
+  list of verified images and Events in its own namespace. In the platform
+  namespaces it only reads.
+- `release-applier` may create, change and delete the platform's workloads,
+  Services, ConfigMaps and NetworkPolicies, within the limits of the policies
+  above. As with the agent, RBAC can't stop a workload it creates from mounting
+  a Secret by name; those policies protect the signing key and the platform's
+  ServiceAccounts. It may create storage claims, but not delete them. It can't
+  change what decides a release: the releases, the approvals, the list of images and
+  the install settings. Nothing runs as this account yet.
+
+The updater namespace admits only pods that run the updater image pinned in
+Terraform, also when a cluster administrator creates them. But that policy
+checks the image, not who asks. Whoever can create pods there, directly or
+through a Deployment or Job, or can create ServiceAccount tokens there, can act
+as the applier. So can whoever may impersonate it or exec into a pod there.
+Give those rights in that namespace only to cluster administrators; the module
+gives them to nobody. A cluster-wide right, such as an operator that may create
+Deployments in every namespace, counts too.
+
 ### Machine clients
 
 dbt, JDBC drivers and BI tools can't hold a key in a browser, so they reach

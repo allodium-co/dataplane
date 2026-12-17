@@ -1,0 +1,139 @@
+{
+  "verifier_updater": [
+    {
+      "apiGroups": ["lakehouse.allodium.dev"],
+      "resources": ["releases", "releases/status"],
+      "verbs": ["get", "list", "watch", "create", "update", "patch"]
+    },
+    {
+      "apiGroups": ["lakehouse.allodium.dev"],
+      "resources": ["releaseapprovals"],
+      "verbs": ["get", "list", "watch"]
+    },
+    {
+      "apiGroups": [""],
+      "resources": ["events"],
+      "verbs": ["create", "patch"]
+    },
+    {
+      "apiGroups": ["lakehouse.allodium.dev"],
+      "resources": ["imageallowlists"],
+      "resourceNames": ["image-digest-allowlist"],
+      "verbs": ["get", "update", "patch"]
+    },
+    {
+      "apiGroups": ["lakehouse.allodium.dev"],
+      "resources": ["platformstates"],
+      "resourceNames": ["platform"],
+      "verbs": ["get"]
+    },
+    {
+      "apiGroups": [""],
+      "resources": ["configmaps"],
+      "resourceNames": ["install-config"],
+      "verbs": ["get"]
+    }
+  ],
+  "verifier_platform": [
+    {
+      "apiGroups": ["apps"],
+      "resources": ["deployments", "statefulsets", "daemonsets"],
+      "verbs": ["get", "list"]
+    },
+    {
+      "apiGroups": [""],
+      "resources": ["pods", "services", "configmaps", "persistentvolumeclaims"],
+      "verbs": ["get", "list"]
+    },
+    {
+      "apiGroups": ["policy"],
+      "resources": ["poddisruptionbudgets"],
+      "verbs": ["get", "list"]
+    },
+    {
+      "apiGroups": ["networking.k8s.io"],
+      "resources": ["ingresses"],
+      "verbs": ["get", "list"]
+    },
+    {
+      "apiGroups": ["batch"],
+      "resources": ["jobs", "cronjobs"],
+      "verbs": ["get", "list"]
+    }
+  ],
+  "applier_updater": [
+    {
+      "apiGroups": ["lakehouse.allodium.dev"],
+      "resources": ["releases", "imageallowlists", "releaseapprovals"],
+      "verbs": ["get", "list", "watch"]
+    },
+    {
+      "apiGroups": [""],
+      "resources": ["configmaps"],
+      "resourceNames": ["install-config"],
+      "verbs": ["get"]
+    },
+    {
+      "apiGroups": ["lakehouse.allodium.dev"],
+      "resources": ["platformstates"],
+      "verbs": ["get", "list", "watch", "create"]
+    },
+    {
+      "apiGroups": ["lakehouse.allodium.dev"],
+      "resources": ["platformstates/status"],
+      "verbs": ["get", "update", "patch"]
+    },
+    {
+      "apiGroups": [""],
+      "resources": ["events"],
+      "verbs": ["create"]
+    }
+  ],
+  "applier_platform": [
+    {
+      "apiGroups": ["apps"],
+      "resources": ["deployments", "statefulsets"],
+      "verbs": ["get", "list", "create", "patch", "delete"]
+    },
+    {
+      "apiGroups": ["batch"],
+      "resources": ["jobs", "cronjobs"],
+      "verbs": ["get", "list", "create", "patch", "delete"]
+    },
+    {
+      "apiGroups": [""],
+      "resources": ["services", "configmaps"],
+      "verbs": ["get", "list", "create", "patch", "delete"]
+    },
+    {
+      "apiGroups": [""],
+      "resources": ["persistentvolumeclaims"],
+      "verbs": ["get", "list", "create"]
+    },
+    {
+      "apiGroups": ["policy"],
+      "resources": ["poddisruptionbudgets"],
+      "verbs": ["get", "list", "create", "patch", "delete"]
+    },
+    {
+      "apiGroups": ["networking.k8s.io"],
+      "resources": ["networkpolicies"],
+      "verbs": ["get", "list", "create", "patch", "delete"]
+    },
+    {
+      "apiGroups": [""],
+      "resources": ["pods", "events"],
+      "verbs": ["list"]
+    },
+    {
+      "apiGroups": ["apps"],
+      "resources": ["replicasets"],
+      "verbs": ["list"]
+    },
+    {
+      "apiGroups": ["lakehouse.allodium.dev"],
+      "resources": ["clusterspecs"],
+      "verbs": ["list"]
+    }
+  ]
+}
