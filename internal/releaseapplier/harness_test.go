@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -260,13 +261,49 @@ func forgetting(factKey string, require func(r *release.Requirements)) func(h *h
 
 func (h *harness) allowImages(digests ...string) {
 	h.t.Helper()
-	h.api.put(h.t, allowListPath, map[string]any{
-		"metadata": map[string]any{"name": releaseverifier.AllowListObjectName},
-		"spec": map[string]any{"components": map[string][]string{
-			computeNamespace + "__web":     digests,
-			computeNamespace + "__migrate": digests,
-		}},
-	})
+	spec := h.allowList()
+	spec["components"] = map[string][]string{
+		computeNamespace + "__web":     digests,
+		computeNamespace + "__migrate": digests,
+	}
+	h.writeAllowList(spec)
+}
+
+func (h *harness) allowList() map[string]any {
+	object, _ := h.api.object(allowListPath)
+	spec := maps.Clone(child(object, "spec"))
+	if spec == nil {
+		return map[string]any{}
+	}
+	return spec
+}
+
+func (h *harness) writeAllowList(spec map[string]any) {
+	h.t.Helper()
+	h.api.put(h.t, allowListPath, map[string]any{"metadata": map[string]any{"name": releaseverifier.AllowListObjectName}, "spec": spec})
+}
+
+func (h *harness) recordPromotion(sequence int64, digest string) {
+	h.t.Helper()
+	spec := h.allowList()
+	recorded := maps.Clone(child(spec, "verifiedReleases"))
+	if recorded == nil {
+		recorded = map[string]any{}
+	}
+	recorded[digest] = releaseverifier.VerifiedRelease{
+		PinnedRootFingerprint: string(release.DigestBytes(h.cfg.PinnedRoot)),
+		Sequence:              sequence,
+		Images:                map[string][]string{computeNamespace + "__web": {appImage}},
+	}
+	spec["verifiedReleases"] = recorded
+	h.writeAllowList(spec)
+}
+
+func (h *harness) forgetPromotions() {
+	h.t.Helper()
+	spec := h.allowList()
+	delete(spec, "verifiedReleases")
+	h.writeAllowList(spec)
 }
 
 type releaseOption func(h *harness, m *release.Manifest)
@@ -320,6 +357,7 @@ func releasePath(version string) string {
 
 func (h *harness) promote(version string, sequence int64, digest string) {
 	h.t.Helper()
+	h.recordPromotion(sequence, digest)
 	h.api.put(h.t, releasePath(version), releaseverifier.Release{
 		Metadata: releaseverifier.ObjectMeta{Name: releaseverifier.ReleaseObjectName(version)},
 		Status: releaseverifier.ReleaseStatus{

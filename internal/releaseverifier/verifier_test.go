@@ -1141,6 +1141,22 @@ func (r *stubPodReader) ListPods(context.Context, string) ([]PodSummary, error) 
 	return r.pods, nil
 }
 
+func podsRunning(manifests ...release.Manifest) *memPodReader {
+	reader := &memPodReader{pods: map[string][]PodSummary{}}
+	for _, manifest := range manifests {
+		reader.runCoordinator(string(manifest.Components[0].Images[0].Digest))
+	}
+	return reader
+}
+
+func (r *memPodReader) runCoordinator(digest string) {
+	r.pods["tenant-compute"] = append(r.pods["tenant-compute"], PodSummary{
+		Namespace: "tenant-compute", Name: "trino-" + digest[len(digest)-1:], Phase: "Running",
+		Labels:     map[string]string{"app.kubernetes.io/component": "trino-coordinator"},
+		Containers: []PodContainerSummary{{Kind: "containers", Name: "main", Image: "r/app@" + digest}},
+	})
+}
+
 func twoMinorTestManifest(version string, seq int64, crdRev int, digestChar string) release.Manifest {
 	m := sampleManifest(version, seq, nil)
 	m.Requires.CRDRevision = crdRev
@@ -1180,13 +1196,12 @@ func TestVerifier_TwoSupportedMinorsUpToDateOn151(t *testing.T) {
 	metrics.ObserveRefused(releasetrust.ReasonStale, true)
 
 	cfg := Config{
-		PinnedRoot:        feed.pinnedRoot,
-		Channel:           release.ChannelStable,
-		RunningVersion:    "1.5.1",
-		InstalledManifest: &m151,
-		CurrentSequence:   10,
-		Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
-		Now:               func() time.Time { return now },
+		PinnedRoot:      feed.pinnedRoot,
+		Channel:         release.ChannelStable,
+		RunningVersion:  "1.5.1",
+		CurrentSequence: 10,
+		Render:          RenderOptions{NamespaceMap: testNamespaceMap()},
+		Now:             func() time.Time { return now },
 	}
 	v, err := NewVerifier(cfg, feed.fsRepo(), nil, store, nil, nil, metrics)
 	if err != nil {
@@ -1240,11 +1255,11 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 	pods := &stubPodReader{pods: []PodSummary{{
 		Namespace: "tenant-compute",
 		Name:      "agent-0",
-		Labels:    map[string]string{"app.kubernetes.io/component": "agent"},
+		Labels:    map[string]string{"app.kubernetes.io/component": "trino-coordinator"},
 		Containers: []PodContainerSummary{{
 			Kind:  "containers",
-			Name:  "agent",
-			Image: "ghcr.io/allodium/agent@" + d142,
+			Name:  "trino",
+			Image: "trinodb/trino@" + d142,
 		}},
 	}}}
 	metrics := NewMetrics()
@@ -1253,7 +1268,6 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 		PinnedRoot:         feed.pinnedRoot,
 		Channel:            release.ChannelStable,
 		RunningVersion:     "1.4.2",
-		InstalledManifest:  &m142,
 		CurrentSequence:    8,
 		PlatformNamespaces: []string{"tenant-compute"},
 		Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
@@ -1328,13 +1342,12 @@ func TestVerifier_TwoSupportedMinorsInstallOn143Then152Published(t *testing.T) {
 	store := newMemReleaseStore()
 	dynRepo := &mutableRepo{feed: feed}
 	v, err := NewVerifier(Config{
-		PinnedRoot:        feed.pinnedRoot,
-		Channel:           release.ChannelStable,
-		RunningVersion:    "1.4.3",
-		InstalledManifest: &m143,
-		CurrentSequence:   11,
-		Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
-		Now:               func() time.Time { return now },
+		PinnedRoot:      feed.pinnedRoot,
+		Channel:         release.ChannelStable,
+		RunningVersion:  "1.4.3",
+		CurrentSequence: 11,
+		Render:          RenderOptions{NamespaceMap: testNamespaceMap()},
+		Now:             func() time.Time { return now },
 	}, dynRepo, nil, store, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("NewVerifier: %v", err)
@@ -1378,13 +1391,12 @@ func TestVerifier_TwoSupportedMinorsCandidateRefusalIsolation(t *testing.T) {
 	events := &memEventRecorder{}
 	metrics := NewMetrics()
 	v, err := NewVerifier(Config{
-		PinnedRoot:        feed.pinnedRoot,
-		Channel:           release.ChannelStable,
-		RunningVersion:    "1.4.2",
-		InstalledManifest: &m142,
-		CurrentSequence:   8,
-		Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
-		Now:               func() time.Time { return now },
+		PinnedRoot:      feed.pinnedRoot,
+		Channel:         release.ChannelStable,
+		RunningVersion:  "1.4.2",
+		CurrentSequence: 8,
+		Render:          RenderOptions{NamespaceMap: testNamespaceMap()},
+		Now:             func() time.Time { return now },
 	}, feed.fsRepo(), nil, store, nil, events, metrics)
 	if err != nil {
 		t.Fatalf("NewVerifier: %v", err)
@@ -1426,12 +1438,11 @@ func TestVerifier_TwoSupportedMinorsCandidateRefusalIsolation(t *testing.T) {
 	failStore.failOnName = "release-1.5.1"
 	failStore.upsertErr = errors.New("refusal upsert failed")
 	vFail, err := NewVerifier(Config{
-		PinnedRoot:        feed.pinnedRoot,
-		Channel:           release.ChannelStable,
-		RunningVersion:    "1.4.2",
-		InstalledManifest: &m142,
-		Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
-		Now:               func() time.Time { return now },
+		PinnedRoot:     feed.pinnedRoot,
+		Channel:        release.ChannelStable,
+		RunningVersion: "1.4.2",
+		Render:         RenderOptions{NamespaceMap: testNamespaceMap()},
+		Now:            func() time.Time { return now },
 	}, feed.fsRepo(), nil, failStore, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("NewVerifier failStore: %v", err)
@@ -1459,12 +1470,11 @@ func TestVerifier_TwoSupportedMinorsChartRenderFailureDoesNotAdvanceState(t *tes
 
 		store := newMemReleaseStore()
 		v, err := NewVerifier(Config{
-			PinnedRoot:        feed.pinnedRoot,
-			Channel:           release.ChannelStable,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
-			Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
-			Now:               func() time.Time { return now },
+			PinnedRoot:     feed.pinnedRoot,
+			Channel:        release.ChannelStable,
+			RunningVersion: "1.4.2",
+			Render:         RenderOptions{NamespaceMap: testNamespaceMap()},
+			Now:            func() time.Time { return now },
 		}, feed.fsRepo(), nil, store, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("NewVerifier: %v", err)
@@ -1498,12 +1508,11 @@ func TestVerifier_TwoSupportedMinorsChartRenderFailureDoesNotAdvanceState(t *tes
 
 		store := newMemReleaseStore()
 		v, err := NewVerifier(Config{
-			PinnedRoot:        feed.pinnedRoot,
-			Channel:           release.ChannelStable,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
-			Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
-			Now:               func() time.Time { return now },
+			PinnedRoot:     feed.pinnedRoot,
+			Channel:        release.ChannelStable,
+			RunningVersion: "1.4.2",
+			Render:         RenderOptions{NamespaceMap: testNamespaceMap()},
+			Now:            func() time.Time { return now },
 		}, feed.fsRepo(), nil, store, nil, nil, nil)
 		if err != nil {
 			t.Fatalf("NewVerifier: %v", err)
@@ -1644,14 +1653,13 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			PinnedRoot:         feed.pinnedRoot,
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.4.2",
-			InstalledManifest:  &installed,
 			CurrentSequence:    8,
 			UpdatePolicy:       UpdatePolicyPatchAuto,
 			Soak:               &soak,
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          allowStore,
-			Pods:               &memPodReader{},
+			Pods:               podsRunning(installed),
 			Now:                func() time.Time { return currentTime },
 		}, dynRepo, nil, store, nil, nil, nil)
 		if err != nil {
@@ -1701,14 +1709,13 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			PinnedRoot:         feed.pinnedRoot,
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.4.2",
-			InstalledManifest:  &installed,
 			CurrentSequence:    8,
 			UpdatePolicy:       UpdatePolicyPatchAuto,
 			Soak:               &soak,
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          allowStore,
-			Pods:               &memPodReader{},
+			Pods:               podsRunning(installed),
 			Now:                func() time.Time { return currentTime },
 		}, dynRepo, nil, store, nil, nil, nil)
 		if err != nil {
@@ -1751,7 +1758,6 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			PinnedRoot:         feed.pinnedRoot,
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.4.2",
-			InstalledManifest:  &installed,
 			CurrentSequence:    8,
 			UpdatePolicy:       UpdatePolicyAuto,
 			Ring:               release.RingLate,
@@ -1759,7 +1765,7 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          allowStore,
-			Pods:               &memPodReader{},
+			Pods:               podsRunning(installed),
 			Now:                func() time.Time { return currentTime },
 		}, dynRepo, nil, nil, nil, nil, nil)
 		if err != nil {
@@ -1819,7 +1825,6 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			PinnedRoot:         feed.pinnedRoot,
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.4.2",
-			InstalledManifest:  &installed,
 			CurrentSequence:    8,
 			UpdatePolicy:       UpdatePolicyApprove,
 			CosignPublicKeys:   []string{pubPEM},
@@ -1828,7 +1833,7 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          allowStore,
-			Pods:               &memPodReader{},
+			Pods:               podsRunning(installed),
 			Now:                func() time.Time { return t0 },
 		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
 		if err != nil {
@@ -1887,14 +1892,13 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			PinnedRoot:         feed.pinnedRoot,
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.4.2",
-			InstalledManifest:  &m142,
 			CurrentSequence:    8,
 			UpdatePolicy:       UpdatePolicyManual,
 			ReleaseVersion:     "1.5.0",
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          allowStore,
-			Pods:               &memPodReader{},
+			Pods:               podsRunning(m142),
 			Now:                func() time.Time { return t0 },
 		}, dynRepo, nil, store, nil, nil, nil)
 		if err != nil {
@@ -1925,15 +1929,14 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		}
 
 		vRollback, err := NewVerifier(Config{
-			PinnedRoot:        feed.pinnedRoot,
-			Channel:           release.ChannelStable,
-			RunningVersion:    "1.6.0",
-			InstalledManifest: &m160,
-			CurrentSequence:   10,
-			UpdatePolicy:      UpdatePolicyManual,
-			ReleaseVersion:    "1.4.2",
-			Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
-			Now:               func() time.Time { return t0 },
+			PinnedRoot:      feed.pinnedRoot,
+			Channel:         release.ChannelStable,
+			RunningVersion:  "1.6.0",
+			CurrentSequence: 10,
+			UpdatePolicy:    UpdatePolicyManual,
+			ReleaseVersion:  "1.4.2",
+			Render:          RenderOptions{NamespaceMap: testNamespaceMap()},
+			Now:             func() time.Time { return t0 },
 		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
 		if err != nil {
 			t.Fatalf("NewVerifier rollback: %v", err)
@@ -1992,13 +1995,12 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			PinnedRoot:         feed.pinnedRoot,
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.4.2",
-			InstalledManifest:  &m142,
 			CurrentSequence:    8,
 			UpdatePolicy:       UpdatePolicyPatchAuto,
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          allowStore,
-			Pods:               &memPodReader{},
+			Pods:               podsRunning(m142),
 			ServerClock:        clk,
 			Now:                func() time.Time { return localNow },
 		}, feed.fsRepo(), nil, store, nil, nil, nil)

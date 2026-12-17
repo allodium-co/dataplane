@@ -1620,8 +1620,7 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	sa151, _, _, _ := setupVerifierRBAC(t, ns151, comp151)
 	store151 := releaseverifier.NewK8sReleaseStore(sa151, ns151)
 	v151 := newSymptomTwoMinorVerifier(t, h, releaseverifier.Config{
-		RunningVersion:    "1.5.1",
-		InstalledManifest: &m151,
+		RunningVersion: "1.5.1",
 	}, store151)
 	if _, err := v151.PollOnce(timeout(t, 15*time.Second)); err != nil {
 		t.Fatalf("1.5.1 PollOnce: %v", err)
@@ -1636,7 +1635,6 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	store142 := releaseverifier.NewK8sReleaseStore(sa142, ns142)
 	v142 := newSymptomTwoMinorVerifier(t, h, releaseverifier.Config{
 		RunningVersion:     "1.4.2",
-		InstalledManifest:  &m142,
 		PlatformNamespaces: []string{comp142},
 		Render:             releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(comp142)},
 		PolicyGate:         symptomVersionPolicyGate{allowVersion: "1.4.3"},
@@ -1664,8 +1662,7 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	sa143, _, _, _ := setupVerifierRBAC(t, ns143, comp143)
 	store143 := releaseverifier.NewK8sReleaseStore(sa143, ns143)
 	v143 := newSymptomTwoMinorVerifier(t, h, releaseverifier.Config{
-		RunningVersion:    "1.4.3",
-		InstalledManifest: &m143,
+		RunningVersion: "1.4.3",
 	}, store143)
 	if _, err := v143.PollOnce(timeout(t, 15*time.Second)); err != nil {
 		t.Fatalf("1.4.3 initial PollOnce: %v", err)
@@ -1712,8 +1709,7 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 		t.Fatalf("seed revoked release-1.4.2: %v", err)
 	}
 	vRec := newSymptomTwoMinorVerifier(t, h, releaseverifier.Config{
-		RunningVersion:    "1.4.2",
-		InstalledManifest: &m142,
+		RunningVersion: "1.4.2",
 	}, storeRec)
 	if _, err := vRec.PollOnce(timeout(t, 15*time.Second)); err != nil {
 		t.Fatalf("revoked 1.4.2 recovery PollOnce: %v", err)

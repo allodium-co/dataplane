@@ -76,9 +76,10 @@ func (h *policyGateHarness) startVerifier(cfg releaseverifier.Config) {
 	cfg.PinnedRoot = h.pinnedRoot
 	cfg.Channel = release.ChannelStable
 	cfg.PlatformNamespaces = []string{computeNS}
-	cfg.Render = releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)}
+	cfg.Render = releaseverifier.RenderOptions{NamespaceMap: allInNamespace(computeNS)}
 	cfg.AllowList = releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListObjectName)
 	cfg.Pods = releaseverifier.NewK8sPodReader(saClient)
+	cfg.Workloads = releaseverifier.NewK8sWorkloadReader(saClient)
 	cfg.Approvals = releaseverifier.NewK8sReleaseApprovalStore(saClient, updaterNS)
 	if cfg.Installed == nil {
 		cfg.Installed = releaseverifier.NewK8sInstalledReleaseReader(saClient, updaterNS)
@@ -99,6 +100,10 @@ func (h *policyGateHarness) startVerifier(cfg releaseverifier.Config) {
 		h.t.Fatalf("NewVerifier: %v", err)
 	}
 	h.verifier = v
+}
+
+func allInNamespace(ns string) map[string]string {
+	return map[string]string{"issuer": ns, "storage": ns, "compute": ns}
 }
 
 func (h *policyGateHarness) pollAt(at time.Time) releaseverifier.Release {
@@ -249,9 +254,8 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 
 	t.Run("patch-auto", func(t *testing.T) {
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyPatchAuto,
+			RunningVersion: "1.4.2",
 		})
 
 		h.pollAt(t0)
@@ -291,9 +295,8 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 
 	t.Run("auto", func(t *testing.T) {
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyAuto,
+			RunningVersion: "1.4.2",
 		})
 
 		h.pollAt(t0)
@@ -320,9 +323,8 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 
 	t.Run("approve", func(t *testing.T) {
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyApprove,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyApprove,
+			RunningVersion: "1.4.2",
 		})
 
 		h.pollAt(t0)
@@ -351,10 +353,9 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 
 	t.Run("manual", func(t *testing.T) {
 		hPromote := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyManual,
-			ReleaseVersion:    "1.5.1",
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyManual,
+			ReleaseVersion: "1.5.1",
+			RunningVersion: "1.4.2",
 		})
 		hPromote.pollAt(t0)
 		hPromote.assertAllowList(img142, img151)
@@ -363,10 +364,9 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 		assertEnvtestReleaseAbsent(t, "manual 1.5.1", items, "release-1.4.3")
 
 		hRollbackVer := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyManual,
-			ReleaseVersion:    "1.4.1",
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyManual,
+			ReleaseVersion: "1.4.1",
+			RunningVersion: "1.4.2",
 		})
 		refusedVer := hRollbackVer.pollAt(t0)
 		if refusedVer.Status.Phase != releaseverifier.PhaseRefused || refusedVer.Status.Reason != string(releasetrust.ReasonRollback) {
@@ -375,10 +375,9 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 		hRollbackVer.assertAllowList(img142)
 
 		hRollbackSeq := newPolicyGateHarness(t, repo, httpRepo, t0, img143, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyManual,
-			ReleaseVersion:    "1.5.1",
-			RunningVersion:    "1.4.3",
-			InstalledManifest: &m143,
+			UpdatePolicy:   releaseverifier.UpdatePolicyManual,
+			ReleaseVersion: "1.5.1",
+			RunningVersion: "1.4.3",
 		})
 		refusedSeq := hRollbackSeq.pollAt(t0)
 		if refusedSeq.Status.Phase != releaseverifier.PhaseRefused || refusedSeq.Status.Reason != string(releasetrust.ReasonRollback) {
@@ -411,9 +410,8 @@ func TestPolicyGateBackdatedReleaseAndExpandMigrationWaitFullSoak(t *testing.T) 
 
 		_, httpRepo := newLiveFeedServer(t, repo)
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyPatchAuto,
+			RunningVersion: "1.4.2",
 		})
 
 		h.pollAt(t0)
@@ -453,9 +451,8 @@ func TestPolicyGateBackdatedReleaseAndExpandMigrationWaitFullSoak(t *testing.T) 
 		_, httpRepo := newLiveFeedServer(t, repo)
 
 		hPatchAuto := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyPatchAuto,
+			RunningVersion: "1.4.2",
 		})
 		hPatchAuto.pollAt(t0)
 		hPatchAuto.pollAt(t0.Add(72 * time.Hour))
@@ -465,9 +462,8 @@ func TestPolicyGateBackdatedReleaseAndExpandMigrationWaitFullSoak(t *testing.T) 
 		assertGate(t, hPatchAuto.release("release-1.4.3"), true)
 
 		hAuto := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyAuto,
+			RunningVersion: "1.4.2",
 		})
 		hAuto.pollAt(t0)
 		hAuto.pollAt(t0.Add(72 * time.Hour))
@@ -503,9 +499,8 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 	t.Run("approval-during-soak-still-waits", func(t *testing.T) {
 		repo, _, httpRepo, d143 := newPairRepo(t)
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyApprove,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyApprove,
+			RunningVersion: "1.4.2",
 		})
 
 		h.pollAt(t0)
@@ -532,9 +527,8 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 	t.Run("skip-soak-promotes-immediately", func(t *testing.T) {
 		repo, _, httpRepo, d143 := newPairRepo(t)
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyApprove,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyApprove,
+			RunningVersion: "1.4.2",
 		})
 
 		h.pollAt(t0)
@@ -555,9 +549,8 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 	t.Run("hold-blocks-approved-release-with-or-without-skip-soak", func(t *testing.T) {
 		repo, lfs, httpRepo, d143 := newPairRepo(t)
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyApprove,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyApprove,
+			RunningVersion: "1.4.2",
 		})
 
 		h.pollAt(t0)
@@ -599,9 +592,8 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 	t.Run("hold-after-promotion-preserves-allowlist", func(t *testing.T) {
 		repo, lfs, httpRepo, d143 := newPairRepo(t)
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyPatchAuto,
+			RunningVersion: "1.4.2",
 		})
 
 		h.pollAt(t0)
@@ -632,9 +624,8 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 			Expires:  t0.Add(8 * 24 * time.Hour).Format(time.RFC3339),
 		}, false)
 		hCap := newPolicyGateHarness(t, repoCap, httpRepoCap, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyPatchAuto,
+			RunningVersion: "1.4.2",
 		})
 		hCap.pollAt(t0)
 		assertGate(t, hCap.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
@@ -651,9 +642,8 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 			Expires:  t0.Add(72*time.Hour + 24*time.Hour).Format(time.RFC3339),
 		}, true)
 		hSkew := newPolicyGateHarness(t, repoSkew, httpRepoSkew, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyPatchAuto,
+			RunningVersion: "1.4.2",
 		})
 		hSkew.pollAt(t0)
 		assertGate(t, hSkew.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
@@ -684,10 +674,9 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		_, httpRepo48 := newLiveFeedServer(t, repo48)
 
 		h48 := newPolicyGateHarness(t, repo48, httpRepo48, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyAuto,
-			Ring:              release.RingStandard,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyAuto,
+			Ring:           release.RingStandard,
+			RunningVersion: "1.4.2",
 		})
 		h48.pollAt(t0)
 		h48.pollAt(t0.Add(168 * time.Hour))
@@ -715,10 +704,9 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		_, httpRepo0 := newLiveFeedServer(t, repo0)
 
 		h0 := newPolicyGateHarness(t, repo0, httpRepo0, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyAuto,
-			Ring:              release.RingStandard,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyAuto,
+			Ring:           release.RingStandard,
+			RunningVersion: "1.4.2",
 		})
 		h0.pollAt(t0)
 		h0.pollAt(t0.Add(167 * time.Hour))
@@ -738,10 +726,9 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		_, httpRepoPatch := newLiveFeedServer(t, repoPatch)
 
 		hPatch := newPolicyGateHarness(t, repoPatch, httpRepoPatch, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
-			Ring:              release.RingStandard,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyPatchAuto,
+			Ring:           release.RingStandard,
+			RunningVersion: "1.4.2",
 		})
 		hPatch.pollAt(t0)
 		relPatch0 := hPatch.release("release-1.4.3")
@@ -762,10 +749,9 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		_, httpRepoOv := newLiveFeedServer(t, repoOv)
 
 		hOv := newPolicyGateHarness(t, repoOv, httpRepoOv, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyAuto,
-			Ring:              release.RingStandard,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyAuto,
+			Ring:           release.RingStandard,
+			RunningVersion: "1.4.2",
 		})
 		hOv.pollAt(t0)
 		assertGate(t, hOv.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak)
@@ -791,9 +777,8 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		_, httpRepo := newLiveFeedServer(t, repo)
 
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
+			UpdatePolicy:   releaseverifier.UpdatePolicyAuto,
+			RunningVersion: "1.4.2",
 		})
 		h.pollAt(t0)
 		h.pollAt(t0.Add(168 * time.Hour))
@@ -856,10 +841,9 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		_, httpRepo := newLiveFeedServer(t, repo)
 
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
-			CosignPublicKeys:  []string{pem1, pem2},
+			UpdatePolicy:     releaseverifier.UpdatePolicyAuto,
+			RunningVersion:   "1.4.2",
+			CosignPublicKeys: []string{pem1, pem2},
 		})
 		h.pollAt(t0)
 		h.pollAt(t0.Add(72 * time.Hour))
@@ -944,7 +928,6 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 				Channel:            release.ChannelStable,
 				UpdatePolicy:       releaseverifier.UpdatePolicyPatchAuto,
 				RunningVersion:     "1.4.2",
-				InstalledManifest:  &m142,
 				PlatformNamespaces: []string{computeNS},
 				Render:             releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)},
 				AllowList:          releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListObjectName),
@@ -1034,10 +1017,9 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		serverNow := t0
 		srvClock := symptomServerClockFunc(func() time.Time { return serverNow })
 		h := newPolicyGateHarness(t, repo, httpRepo, t0.Add(-7*24*time.Hour), img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
-			ServerClock:       srvClock,
+			UpdatePolicy:   releaseverifier.UpdatePolicyPatchAuto,
+			RunningVersion: "1.4.2",
+			ServerClock:    srvClock,
 		})
 
 		h.pollAt(t0.Add(-7 * 24 * time.Hour))
@@ -1068,7 +1050,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		h.assertAllowList(img142, img143)
 	})
 
-	t.Run("allowlist-retains-current-and-previous-and-never-shrinks", func(t *testing.T) {
+	t.Run("emptied-allowlist-is-rebuilt-from-the-recorded-baseline", func(t *testing.T) {
 		m143 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 		repo := newTestReleaseRepo(t, t0)
 		repo.publishRelease(m141, repo.targetKeys[:2], true)
@@ -1078,11 +1060,10 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		_, httpRepo := newLiveFeedServer(t, repo)
 
 		h := newPolicyGateHarness(t, repo, httpRepo, t0, img142, releaseverifier.Config{
-			UpdatePolicy:      releaseverifier.UpdatePolicyPatchAuto,
-			RunningVersion:    "1.4.2",
-			InstalledManifest: &m142,
-			PreviousManifest:  &m141,
+			UpdatePolicy:   releaseverifier.UpdatePolicyPatchAuto,
+			RunningVersion: "1.4.2",
 		})
+		createEnvtestPod(t, h.computeNS, "warehouse-previous-0", "trino-coordinator", "trino", "trinodb/trino@"+img141)
 		h.pollAt(t0)
 		h.assertAllowList(img141, img142)
 

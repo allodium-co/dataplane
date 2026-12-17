@@ -866,6 +866,9 @@ func TestCLI_DaemonPolicyGateFlagsAndWiring(t *testing.T) {
 		if _, ok := v.cfg.Installed.(*K8sInstalledReleaseReader); !ok || v.cfg.AllowList != nil {
 			t.Errorf("Installed = %T without an allow-list, want *K8sInstalledReleaseReader", v.cfg.Installed)
 		}
+		if _, ok := v.cfg.Workloads.(*K8sWorkloadReader); !ok {
+			t.Errorf("Workloads = %T, want *K8sWorkloadReader", v.cfg.Workloads)
+		}
 	})
 
 	t.Run("run --once with manual release_version promotes release", func(t *testing.T) {

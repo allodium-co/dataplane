@@ -405,7 +405,11 @@ If the message names `an earlier Job`, a Job of a release that was replaced stil
 waits. Delete that Job, and the update goes on.
 
 Blocked has other reasons too, such as a missing approval. The message always
-says what is needed.
+says what is needed. One of them is about the record itself:
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `not_promoted` | The `PlatformState` names a release that the release verifier has not promoted under the pinned root, for example because it still soaks. A `ReleaseApproval` alone does not replace the promotion. | Wait. The release is installed by itself once the verifier promotes it. If the pinned root changed during an update and a newer release is out, set the policy to `manual` and `release_version` to the release the message names. |
 
 **The watch period.** After the last step the applier watches the platform for 5
 minutes before it records the release as applied. `APPLIER_WATCH_PERIOD` (or
@@ -659,6 +663,58 @@ completes:
   `release_version` to its version, create a `ReleaseApproval` for it, and change
   a setting.
 
+## Which images an install allows
+
+The release verifier keeps the allowed image digests in the `ImageAllowList` in
+the updater namespace, and makes the list again at every check of the feed:
+
+| Field | What it holds |
+|---|---|
+| `spec.baseline` | What the running pods used when the version configured in Terraform was first seen. It is captured again only when that version changes. |
+| `spec.verified` | The images of the releases in `spec.verifiedReleases`: those promoted, and the one that is installed. |
+| `spec.components` | The baseline and the verified images together. Admission reads this field. |
+
+**When images leave.** A release leaves the list when it is revoked or when a
+newer release is installed. Its images then leave `spec.verified` and
+`spec.components`, except an image that another listed release has. An image that
+the baseline has stays in `spec.components`.
+
+**Which release counts as installed.** The release in `status.applied` of the
+`PlatformState` counts only when the platform's Deployments and StatefulSets
+show it. One of these must hold:
+
+- Every workload that shows a version, in its `helm.sh/chart` label, shows that
+  release's version, and at least one does.
+- An update started from it and is not finished. Then every workload with the
+  annotation `allodium.io/updated-from` names that release, and the signed feed
+  has a release with the recorded version and digest together.
+
+Its images are added to the list only when a workload shows its version, or when
+the release is already on the list. The annotation can therefore keep a release
+on the list, but one that is left behind can't add a release by itself.
+
+Upgrade requirements are checked against the sequence that the feed signs for the
+installed release, never the one in the record. A lower one in the record does
+not bring an earlier release back either. A release older than the newest version that the workloads
+show always needs a `ReleaseApproval`.
+
+Otherwise the installed release is unknown. The verifier logs a warning with the
+recorded version and what runs. It lists no images because of the record,
+promotes no release, and removes none except a revoked one or one from another
+pinned root.
+
+**Limits.**
+
+- Whoever may edit the workloads in the platform namespaces can forge these
+  labels and annotations.
+- When the record is emptied and the verifier restarts, the version configured
+  in Terraform counts as installed. Starting over without a backup, described
+  below, relies on this.
+- An `ImageAllowList` CRD without `spec.baseline` can't store the baseline. The
+  verifier then uses the listed images that no signed release on the list has,
+  never takes in new pods, and logs a warning. An image that a running pod and a
+  release share then leaves with the release. Upgrade the CRD.
+
 ## Repairing the applier's record
 
 The release applier keeps its record in the status of the `PlatformState`
@@ -718,7 +774,9 @@ Do this only when there is no backup. The policy stays on here too.
 
 1. Stop the release applier.
 2. Set `release_version` to the version that runs now and run
-   `terraform apply`. If that starts the applier, stop it again.
+   `terraform apply`. If that starts the applier, stop it again. When an update
+   stopped halfway and two versions run, use the older one. It needs a
+   `ReleaseApproval`.
 3. Save an empty record as `platform.yaml`:
 
    ```yaml
@@ -731,7 +789,14 @@ Do this only when there is no backup. The policy stays on here too.
    ```
 
 4. Write it with the same `kubectl replace` command as for a backup.
-5. Start the applier again. It installs `release_version` and records it.
+5. Restart the release verifier. Until then it treats the installed release as
+   unknown and promotes nothing, because it has read the earlier record.
+6. Start the applier again. It installs `release_version` and records it.
+
+Without a record, the verifier takes the `chart_version` set in Terraform as the
+installed release. When that is older than what runs, and what runs may only be
+installed over a release later than `chart_version`, the verifier refuses to
+promote it, with `requirements` in the gate. This repair does not work then.
 
 An install that the applier took over from Helm is taken over again here. That
 works only when what runs matches `release_version` and the current settings.
@@ -747,6 +812,10 @@ Without a record, the marks still refuse a release older than the one that runs,
 unless the policy is `manual`, `release_version` names it, and it has a
 `ReleaseApproval`. A newer one needs an approval when it has a migration that cannot be
 undone, and always under the `approve` and `patch-auto` policies.
+
+A release that can only be installed over a later version than the one that runs
+is blocked with the reason `requires_version` or `requirements_unmet`, also
+without a record. Let the applier record the version that runs first.
 
 ### Limits
 

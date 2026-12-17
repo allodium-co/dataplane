@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "2"
+    lakehouse.allodium.dev/schema-revision: "3"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -43,9 +43,17 @@ spec:
                 baselineVersion:
                   type: string
                   description: Installed platform release version for which the baseline image digests were captured.
+                baseline:
+                  type: object
+                  description: Lowercase sha256 image digests captured from the running pods at baselineVersion, keyed by <namespace>__<component>. An empty object means that no pod ran then; an absent one, that no baseline is recorded. Admission does not read this field.
+                  additionalProperties:
+                    type: array
+                    items:
+                      type: string
+                      pattern: '^sha256:[0-9a-f]{64}$'
                 components:
                   type: object
-                  description: Allowed lowercase sha256 image digests keyed by <namespace>__<component>.
+                  description: Allowed lowercase sha256 image digests keyed by <namespace>__<component>. This is spec.baseline plus spec.verified, and what admission reads.
                   additionalProperties:
                     type: array
                     items:

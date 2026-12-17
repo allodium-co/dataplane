@@ -192,8 +192,8 @@ func TestImageAllowListCRDByteIdenticalAndMetadata(t *testing.T) {
 	if doc.Metadata.Annotations["helm.sh/resource-policy"] != "keep" {
 		t.Errorf("helm.sh/resource-policy = %q, want keep", doc.Metadata.Annotations["helm.sh/resource-policy"])
 	}
-	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "2" {
-		t.Errorf("schema-revision = %q, want 2", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
+	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "3" {
+		t.Errorf("schema-revision = %q, want 3", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
 	}
 	if doc.Spec.Group != APIGroup || doc.Spec.Scope != "Namespaced" {
 		t.Errorf("group/scope = %s/%s, want %s/Namespaced", doc.Spec.Group, doc.Spec.Scope, APIGroup)
@@ -242,11 +242,13 @@ func TestImageAllowListCRDSchemaMatchesGoTypes(t *testing.T) {
 		}
 	}
 
-	comp := specSchema.Properties["components"]
-	if comp == nil || comp.Type != "object" || comp.AdditionalProperties == nil ||
-		comp.AdditionalProperties.Type != "array" || comp.AdditionalProperties.Items == nil ||
-		comp.AdditionalProperties.Items.Type != "string" || comp.AdditionalProperties.Items.Pattern != wantDigestPattern {
-		t.Errorf(".spec.components schema = %+v, want map[string][]string with pattern %q", comp, wantDigestPattern)
+	for _, name := range []string{"baseline", "components", "verified"} {
+		images := specSchema.Properties[name]
+		if images == nil || images.Type != "object" || images.AdditionalProperties == nil ||
+			images.AdditionalProperties.Type != "array" || images.AdditionalProperties.Items == nil ||
+			images.AdditionalProperties.Items.Type != "string" || images.AdditionalProperties.Items.Pattern != wantDigestPattern {
+			t.Errorf(".spec.%s schema = %+v, want map[string][]string with pattern %q", name, images, wantDigestPattern)
+		}
 	}
 
 	extra := specSchema.Properties["extra"]

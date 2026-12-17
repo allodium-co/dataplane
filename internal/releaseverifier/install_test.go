@@ -67,6 +67,17 @@ func TestReleaseNeedsApproval(t *testing.T) {
 	}
 }
 
+func TestAReleaseOlderThanWhatRunsNeedsApproval(t *testing.T) {
+	t.Parallel()
+	bare := testPolicyManifest("1.4.0", 9)
+	install := KnownInstall(InstalledRelease{Version: "1.4.0"}, nil).besideRunning("1.5.0").withManifest(&bare)
+	for version, want := range map[string]bool{"1.4.9": true, "1.5.0": false, "1.5.1": false, "dev": false} {
+		if got := ReleaseNeedsApproval(UpdatePolicyAuto, install, release.Manifest{Version: version}); got != want {
+			t.Errorf("%s needs approval = %t, want %t", version, got, want)
+		}
+	}
+}
+
 func TestInstallIsPatch(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {

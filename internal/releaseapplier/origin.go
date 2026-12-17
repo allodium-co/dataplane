@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
-const OriginAnnotation = "allodium.io/updated-from"
+const OriginAnnotation = releaseverifier.OriginAnnotation
 
 func (s *session) appliedIsConfirmed(running runningVersions, verified verifiedRelease) bool {
 	applied, signed := s.state.Status.Applied, verified.installedManifest

@@ -17,6 +17,7 @@ type work struct {
 	sequence int64
 	digest   string
 	resume   bool
+	promoted bool
 }
 
 func (w work) target() *Target {
@@ -52,6 +53,7 @@ func (f releaseFilter) choose(releases []releaseverifier.Release) selection {
 			version:  rel.Status.Version,
 			sequence: rel.Status.Sequence,
 			digest:   rel.Status.Digest,
+			promoted: true,
 		}
 		switch {
 		case rel.Status.PinnedRootFingerprint != f.pinned:

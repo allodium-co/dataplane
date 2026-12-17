@@ -54,9 +54,12 @@ func newInstalledReleaseHarness(t *testing.T, installed string, cfg releaseverif
 }
 
 func (h *installedReleaseHarness) publish(entry feedEntry) {
+	h.publishImage(entry, versionRuleImage("123456789"[len(h.images):len(h.images)+1]))
+}
+
+func (h *installedReleaseHarness) publishImage(entry feedEntry, image string) {
 	h.feed.mu.Lock()
 	defer h.feed.mu.Unlock()
-	image := versionRuleImage("123456789"[len(h.images) : len(h.images)+1])
 	target := h.feed.repo.publishRelease(twoMinorVerifierManifest(entry.version, entry.sequence, 0, image), h.feed.repo.targetKeys[:2], true)
 	extendPolicyRepoExpiry(h.feed.repo, versionRuleStart.Add(30*24*time.Hour))
 	h.images[entry.version] = image
@@ -90,7 +93,33 @@ func (h *installedReleaseHarness) approveRelease(version string) {
 	h.approve("approval-"+version, releaseverifier.ReleaseApprovalSpec{Version: version, Digest: string(h.digests[version])})
 }
 
+func (h *installedReleaseHarness) showRunning(version string) {
+	h.t.Helper()
+	labels := map[string]string{"app": "web", "helm.sh/chart": "app-" + version, releaseverifier.OwnerLabelKey: releaseverifier.OwnerLabelValue}
+	platform := cluster{t: h.t, admin: k8stest.Client(h.t)}
+	if _, running := platform.find(deploymentResource, h.computeNS, "web"); running {
+		platform.patch(deploymentResource.item(h.computeNS, "web"), `{"metadata":{"labels":{"helm.sh/chart":"`+labels["helm.sh/chart"]+`"}}}`)
+		return
+	}
+	platform.create(deploymentResource.collection(h.computeNS), map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": "web", "labels": labels},
+		"spec": map[string]any{
+			"selector": map[string]any{"matchLabels": map[string]string{"app": "web"}},
+			"template": map[string]any{
+				"metadata": map[string]any{"labels": map[string]string{"app": "web"}},
+				"spec":     map[string]any{"containers": []any{map[string]string{"name": "web", "image": "example.com/web:1"}}},
+			},
+		},
+	})
+}
+
 func (h *installedReleaseHarness) recordApplied(entry feedEntry) {
+	h.t.Helper()
+	h.showRunning(entry.version)
+	h.writeRecord(entry)
+}
+
+func (h *installedReleaseHarness) writeRecord(entry feedEntry) {
 	h.t.Helper()
 	store := releaseapplier.NewK8sStateStore(k8stest.Client(h.t), h.updaterNS)
 	state, found, err := store.Get(timeout(h.t, 15*time.Second))

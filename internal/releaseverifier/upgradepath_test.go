@@ -333,6 +333,7 @@ func TestPollOffersOnlyWhatMayLeadToANeededRelease(t *testing.T) {
 				Channel:      release.ChannelStable,
 				UpdatePolicy: UpdatePolicyAuto,
 				Installed:    tc.installed,
+				Workloads:    workloadsOf("1.0.0"),
 				KubeVersion:  tc.kube,
 				Render:       RenderOptions{NamespaceMap: testNamespaceMap()},
 				Now:          func() time.Time { return now },
