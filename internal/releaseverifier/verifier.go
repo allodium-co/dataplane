@@ -26,9 +26,8 @@ type Config struct {
 	Channel             release.Channel
 	RunningUpdater      int
 	RunningVersion      string
-	InstalledManifest   *release.Manifest
 	Installed           InstalledReleaseReader
-	PreviousManifest    *release.Manifest
+	Workloads           WorkloadReader
 	CurrentSequence     int64
 	Sigsum              *releasetrust.SigsumConfig
 	Render              RenderOptions
@@ -294,13 +293,17 @@ func (v *Verifier) poll(ctx context.Context) (Release, error) {
 
 func (v *Verifier) verifyAndKeepMetadata(ctx context.Context, req releasetrust.Request) (releasetrust.Result, error) {
 	res, err := releasetrust.Verify(ctx, v.repo, req)
+	v.keepMetadata(res)
+	return res, err
+}
+
+func (v *Verifier) keepMetadata(res releasetrust.Result) {
 	v.state.Root = res.State.Root
 	v.state.Timestamp = res.State.Timestamp
 	v.state.Snapshot = res.State.Snapshot
 	v.state.Targets = res.State.Targets
 	v.state.RevocationList = res.State.RevocationList
 	v.versions = res.Versions
-	return res, err
 }
 
 func (v *Verifier) allowListEnabled() bool {

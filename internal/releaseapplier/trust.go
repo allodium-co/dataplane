@@ -217,18 +217,14 @@ func (s *session) currentInstall(manifest *release.Manifest) releaseverifier.Ins
 	}, manifest)
 }
 
-func (s *session) checkRequirements(ctx context.Context, verified verifiedRelease) error {
+func (s *session) checkRequirements(ctx context.Context, verified verifiedRelease, running runningVersions) error {
 	kubeVersion, err := releaseverifier.ReadKubeVersion(ctx, s.deps.KubeVersion, verified.manifest)
 	if err != nil {
 		return err
 	}
-	running := releaseverifier.NewRunningInstall(s.facts, s.currentInstall(verified.installedManifest), verified.runningSequence)
-	running.KubeVersion = kubeVersion
-	if op, partial := s.partlyAppliedRelease(); partial && running.Fresh && op.Digest != verified.digest {
-		running.Fresh = false
-		running.HalfInstalledFirst = op.Version
-	}
-	reqs := releaseverifier.EvaluateRequirements(verified.manifest, running)
+	install, hint := s.installToUpgradeFrom(verified, running)
+	install.KubeVersion = kubeVersion
+	reqs := releaseverifier.EvaluateRequirements(verified.manifest, install)
 	if reqs.Status.Met {
 		return nil
 	}
@@ -236,5 +232,66 @@ func (s *session) checkRequirements(ctx context.Context, verified verifiedReleas
 	if slices.Equal(reqs.Status.BlockedBy, []string{releaseverifier.RequirementFromVersion}) {
 		reason = ReasonRequiresVersion
 	}
-	return blocked(reason, "%s", reqs.Message(verified.manifest.Version))
+	return &blockedError{reason: reason, message: reqs.Message(verified.manifest.Version), hint: hint}
+}
+
+func (s *session) installToUpgradeFrom(verified verifiedRelease, running runningVersions) (releaseverifier.RunningInstall, string) {
+	recorded := releaseverifier.NewRunningInstall(s.facts, s.currentInstall(verified.installedManifest), verified.runningSequence)
+	if op, partial := s.partlyAppliedRelease(); partial && recorded.Fresh && op.Digest != verified.digest {
+		recorded.Fresh = false
+		recorded.HalfInstalledFirst = op.Version
+		return recorded, ""
+	}
+	if s.recordAgreesWith(running, verified) {
+		return recorded, ""
+	}
+	lowest := running.ascending[0]
+	shown := releaseverifier.KnownInstall(releaseverifier.InstalledRelease{Version: lowest}, nil)
+	return releaseverifier.NewRunningInstall(s.facts, shown, 0), s.howToRecord(lowest)
+}
+
+func (s *session) recordAgreesWith(running runningVersions, verified verifiedRelease) bool {
+	installing := verified.manifest.Version
+	if running.includeNoneBut(installing) {
+		return true
+	}
+	applied := s.state.Status.Applied
+	if applied == nil {
+		return running.areAllAtLeast(installing)
+	}
+	return running.areAllAtLeast(applied.Version) || verified.recordIsSigned() && running.onlyOrigin() == applied.Digest
+}
+
+func (v verifiedRelease) recordIsSigned() bool {
+	return v.runningSequence > 0
+}
+
+func (s *session) howToRecord(lowest string) string {
+	applied := s.state.Status.Applied
+	if applied == nil {
+		return fmt.Sprintf("No release is recorded as installed, but release %s runs: set release_version to %s so that it is recorded first", lowest, lowest)
+	}
+	return fmt.Sprintf("Release %s is recorded as installed, but release %s still runs: the PlatformState has to be repaired first", applied.Version, lowest)
+}
+
+func (s *session) checkPromoted(ctx context.Context, w work, verified verifiedRelease) error {
+	if w.promoted {
+		return nil
+	}
+	allowed, _, err := s.deps.AllowList.Get(ctx)
+	if err != nil {
+		return fmt.Errorf("read promoted releases: %w", err)
+	}
+	if allowed.VerifiedReleases[verified.digest].PinnedRootFingerprint == s.pinned {
+		return nil
+	}
+	running, err := s.runningVersions(ctx)
+	if err != nil {
+		return err
+	}
+	version := verified.manifest.Version
+	if s.isReapply(verified) && running.isOnly(version) {
+		return nil
+	}
+	return blocked(ReasonNotPromoted, "release %s (%s) is named by the PlatformState, but the release verifier has not promoted it under the pinned root: it is installed on its own once the verifier promotes it", version, verified.digest)
 }

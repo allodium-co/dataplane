@@ -15,32 +15,6 @@ const (
 	statefulSetsPath = "/apis/apps/v1/namespaces/tenant-storage/statefulsets"
 )
 
-func TestChartVersion(t *testing.T) {
-	t.Parallel()
-	cases := map[string]string{
-		"app-1.2.3":                                "1.2.3",
-		"allodium-agent-0.12.0":                    "0.12.0",
-		"allodium-agent-2-1.2.3":                   "1.2.3",
-		"allodium-dataplane-postgres-1.2.3-rc.1":   "1.2.3-rc.1",
-		"allodium-dataplane-postgres-1.2.3-rc-2.4": "1.2.3-rc-2.4",
-		"":              "",
-		"app":           "",
-		"app-1.2":       "",
-		"app-01.2.3":    "",
-		"app-1.2.3_abc": "",
-		"1.2.3":         "",
-	}
-	for label, want := range cases {
-		t.Run(label, func(t *testing.T) {
-			t.Parallel()
-			got, shown := chartVersion(label)
-			if shown != (want != "") || (shown && got != want) {
-				t.Errorf("chartVersion = %q, %t, want %q", got, shown, want)
-			}
-		})
-	}
-}
-
 func releaseWorkload(version, owner string) map[string]any {
 	return map[string]any{"metadata": map[string]any{"name": "db", "labels": map[string]any{
 		chartLabel: "my-db-" + version, releaseverifier.OwnerLabelKey: owner,

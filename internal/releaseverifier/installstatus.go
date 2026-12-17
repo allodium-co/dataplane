@@ -38,19 +38,36 @@ func (v *Verifier) readInstall(ctx context.Context) Install {
 	case !found:
 		return v.configuredInstall(FreshInstall())
 	}
-	return v.statusInstall(applied)
+	return v.statusInstall(ctx, applied)
 }
 
-func (v *Verifier) statusInstall(applied InstalledRelease) Install {
-	v.status = installStatus{applied: &applied, everRead: true}
+func (v *Verifier) statusInstall(ctx context.Context, applied InstalledRelease) Install {
+	v.status.everRead = true
 	if _, err := releasetrust.ParseRunningVersion(applied.Version); err != nil {
 		slog.Warn("release verifier could not read the installed release", "err", err)
 		return UnknownInstall()
 	}
-	if applied.RootFingerprint != "" && applied.RootFingerprint != pinnedRootFingerprint(v.cfg.PinnedRoot) {
-		return KnownInstall(InstalledRelease{Version: applied.Version, Digest: applied.Digest}, nil)
+	running, err := v.readRunningWorkloads(ctx)
+	if err != nil {
+		slog.Warn("release verifier could not check the recorded release against what runs", "recorded", applied.Version, "err", err)
+		return UnknownInstall()
 	}
-	return KnownInstall(applied, nil)
+	if !v.confirms(ctx, running, applied) {
+		slog.Warn("release verifier does not count the recorded release as installed, because the running workloads do not show it",
+			"recorded", applied.Version, "running", running.versions, "updated_from", running.origins)
+		return UnknownInstall()
+	}
+	if running.show(applied.Version) || v.alreadyLists(ctx, applied.Digest) {
+		v.status.applied = &applied
+	}
+	return KnownInstall(v.underPinnedRoot(applied), nil).besideRunning(running.newest())
+}
+
+func (v *Verifier) underPinnedRoot(applied InstalledRelease) InstalledRelease {
+	if applied.RootFingerprint != "" && applied.RootFingerprint != pinnedRootFingerprint(v.cfg.PinnedRoot) {
+		return InstalledRelease{Version: applied.Version, Digest: applied.Digest}
+	}
+	return applied
 }
 
 func (v *Verifier) configuredInstall(otherwise Install) Install {

@@ -89,12 +89,13 @@ func TestInstalledReleaseStaysInTheAllowList(t *testing.T) {
 				Containers: []PodContainerSummary{{Kind: "containers", Name: "tool", Image: "example.com/tool:latest"}},
 			}}}}
 		}, true},
-		"not installed":  {func(s setup) { s.reader.found = false }, false},
-		"unreadable":     {func(s setup) { s.reader.err = errors.New("unreachable") }, false},
-		"held":           {func(s setup) { s.feed.writeHold(s.reader.installed.Digest, "halt") }, false},
-		"another digest": {func(s setup) { s.reader.installed.Digest = release.Digest(testDigest("f")) }, false},
-		"no version":     {func(s setup) { s.reader.installed.Version = "" }, false},
-		"facts missing":  {func(s setup) { s.cfg.InstallConfig = &memInstallConfigReader{err: errors.New("missing")} }, false},
+		"not installed":        {func(s setup) { s.reader.found = false }, false},
+		"unreadable":           {func(s setup) { s.reader.err = errors.New("unreachable") }, false},
+		"held":                 {func(s setup) { s.feed.writeHold(s.reader.installed.Digest, "halt") }, false},
+		"another digest":       {func(s setup) { s.reader.installed.Digest = release.Digest(testDigest("f")) }, false},
+		"no version":           {func(s setup) { s.reader.installed.Version = "" }, false},
+		"another release runs": {func(s setup) { s.cfg.Workloads = workloadsOf("1.4.1") }, false},
+		"facts missing":        {func(s setup) { s.cfg.InstallConfig = &memInstallConfigReader{err: errors.New("missing")} }, false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -113,6 +114,7 @@ func TestInstalledReleaseStaysInTheAllowList(t *testing.T) {
 				Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 				AllowList:          allowList,
 				Pods:               &memPodReader{},
+				Workloads:          workloadsOf("1.4.2"),
 				Now:                func() time.Time { return now },
 			}
 			tc.arrange(setup{feed: feed, cfg: &cfg, reader: reader})

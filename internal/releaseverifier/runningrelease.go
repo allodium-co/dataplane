@@ -9,6 +9,15 @@ func (v *Verifier) diffOptionsFor(version string) DiffOptions {
 	return opts
 }
 
+func compareRunning(a, b string) int {
+	verA, errA := releasetrust.ParseRunningVersion(a)
+	verB, errB := releasetrust.ParseRunningVersion(b)
+	if errA != nil || errB != nil {
+		return 0
+	}
+	return releasetrust.CompareSemVer(verA, verB)
+}
+
 func sameRelease(a, b string) bool {
 	verA, errA := releasetrust.ParseRunningVersion(a)
 	verB, errB := releasetrust.ParseRunningVersion(b)

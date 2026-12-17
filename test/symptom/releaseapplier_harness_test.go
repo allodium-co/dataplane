@@ -3,6 +3,7 @@ package symptom
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -366,6 +367,8 @@ func (c *movableClock) advance(d time.Duration) {
 }
 
 type applierHarness struct {
+	configuredVersion string
+
 	cluster
 	updaterNS string
 	issuerNS  string
@@ -716,7 +719,7 @@ func (h *applierHarness) poll(v *releaseverifier.Verifier) {
 
 func (h *applierHarness) newVerifier() *releaseverifier.Verifier {
 	h.t.Helper()
-	running := versionBeforeUpdater
+	running := cmp.Or(h.configuredVersion, versionBeforeUpdater)
 	if state, found := h.findState(); found && state.Status.Applied != nil {
 		running = state.Status.Applied.Version
 	}
@@ -735,6 +738,7 @@ func (h *applierHarness) newVerifier() *releaseverifier.Verifier {
 			Approvals:          releaseverifier.NewK8sReleaseApprovalStore(h.verifierClient, h.updaterNS),
 			AllowList:          releaseverifier.NewK8sAllowListStore(h.verifierClient, h.updaterNS, releaseverifier.AllowListObjectName),
 			Pods:               releaseverifier.NewK8sPodReader(h.verifierClient),
+			Workloads:          releaseverifier.NewK8sWorkloadReader(h.verifierClient),
 			Installed:          releaseverifier.NewK8sInstalledReleaseReader(h.verifierClient, h.updaterNS),
 			Now:                h.clock.Now,
 		},

@@ -779,12 +779,33 @@ controller, the agent or a cluster administrator. It checks that:
 
 The verified digests are the ones signed releases list for a component, kept
 in the `ImageAllowList` resource under `spec.verified`. Digests captured from
-running pods, or added by an operator, are in the same resource but don't
-count here, and a component with no verified digest is allowed none. A
-release's digests leave the list when the release is revoked, when a newer one
-is verified as installed, or when the install is pinned to another trusted
-root. The policy never reads a pod label, because whoever creates a pod chooses its
-labels.
+running pods (`spec.baseline`), or added by an operator (`spec.extra`), are in
+the same resource but don't count here, and a component with no verified digest
+is allowed none. The policy never reads a pod label, because whoever creates a
+pod chooses its labels.
+
+`spec.components` is the list for pods in general: the baseline plus the
+verified digests, made again at every check. When a release is revoked, when a
+newer one is verified as installed, or when the install is pinned to another
+trusted root, the release's digests leave both `spec.verified` and
+`spec.components`. A digest stays in both when another listed release has it,
+and in `spec.components` when the baseline has it. The baseline is captured
+again only when the version Terraform configures changes.
+
+The release verifier doesn't take the applier's record of the installed release
+on trust. The record counts only when the platform's Deployments and
+StatefulSets show that release: either it is the only version they show, or they
+show that an unfinished update started from it and the signed feed has the
+recorded version and digest together. When they don't, the verifier adds nothing
+to the list on the strength of the record and promotes no update. The sequence
+it compares with a release's requirements is the signed one, and a release older
+than what runs needs an approval.
+The mark that an update leaves on the workloads can keep a release that is
+already on the list, but can't bring one back by itself.
+
+Two limits remain. Whoever may edit the platform's workloads can forge the
+labels and annotations the verifier reads. And when the record is emptied and
+the verifier restarts, the version Terraform configures counts as installed.
 
 The issuer pods the platform's charts create pass all of these. A mutating
 webhook of your own, such as a service mesh or a monitoring agent that injects

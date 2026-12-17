@@ -2,16 +2,15 @@ package releaseapplier
 
 import (
 	"context"
-	"regexp"
 	"slices"
 	"strings"
 
-	"github.com/allodium-co/dataplane/internal/releasetrust"
+	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
-const chartLabel = "helm.sh/chart"
+const chartLabel = releaseverifier.ChartLabel
 
-var chartVersionPattern = regexp.MustCompile(`-([0-9]+\.[0-9]+\.[0-9]+.*)$`)
+var chartVersion = releaseverifier.ChartVersion
 
 type runningVersions struct {
 	ascending []string
@@ -68,15 +67,6 @@ func (s *session) listInPlatform(ctx context.Context, resources ...resourceType)
 		}
 	}
 	return out, nil
-}
-
-func chartVersion(label string) (string, bool) {
-	match := chartVersionPattern.FindStringSubmatch(label)
-	if match == nil {
-		return "", false
-	}
-	_, err := releasetrust.ParseSemVer(match[1])
-	return match[1], err == nil
 }
 
 func (v runningVersions) isOnly(version string) bool {

@@ -40,7 +40,7 @@ func TestInstalledReleaseIsResolvedFromTheStatusFirst(t *testing.T) {
 		"no reader, configured":            {[]InstalledReleaseReader{nil}, "1.2.5", false, &InstalledRelease{Version: "1.2.5"}},
 		"no reader and nothing configured": {[]InstalledReleaseReader{nil}, "", false, nil},
 	} {
-		v := &Verifier{cfg: Config{RunningVersion: tc.running, PinnedRoot: pinnedRoot}, metrics: NewMetrics()}
+		v := &Verifier{cfg: Config{RunningVersion: tc.running, PinnedRoot: pinnedRoot, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Workloads: workloadsOf("1.2.7")}, metrics: NewMetrics()}
 		for _, reader := range tc.readers {
 			v.cfg.Installed = reader
 			v.resolveInstall(t.Context())
@@ -153,6 +153,7 @@ func TestReplacedReleaseSurvivesRefusedPolls(t *testing.T) {
 		PinnedRoot: feed.pinnedRoot,
 		Channel:    release.ChannelStable,
 		Installed:  stubInstalledRelease{installed: InstalledRelease{Version: "1.2.7", Sequence: 12, Digest: digest}, found: true},
+		Workloads:  workloadsOf("1.2.7"),
 		Render:     RenderOptions{NamespaceMap: testNamespaceMap()},
 		Now:        func() time.Time { return now },
 	}, feed.fsRepo(), nil, store, nil, nil, nil)

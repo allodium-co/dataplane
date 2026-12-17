@@ -19,6 +19,8 @@ type Install struct {
 	fresh      bool
 	known      *InstalledRelease
 	migrations release.Installed
+
+	newestRunning string
 }
 
 func UnknownInstall() Install {
@@ -40,7 +42,16 @@ func (i Install) withManifest(manifest *release.Manifest) Install {
 	if i.known == nil {
 		return i
 	}
-	return KnownInstall(*i.known, manifest)
+	return KnownInstall(*i.known, manifest).besideRunning(i.newestRunning)
+}
+
+func (i Install) besideRunning(newest string) Install {
+	i.newestRunning = newest
+	return i
+}
+
+func (i Install) runsNewerThan(version string) bool {
+	return i.newestRunning != "" && compareRunning(i.newestRunning, version) > 0
 }
 
 func (i Install) Fresh() bool {
@@ -65,6 +76,9 @@ func (i Install) IsPatch(version string) bool {
 }
 
 func ReleaseNeedsApproval(policy UpdatePolicy, installed Install, candidate release.Manifest) bool {
+	if installed.runsNewerThan(candidate.Version) {
+		return true
+	}
 	if slices.ContainsFunc(candidate.PendingMigrations(installed.migrations), CannotBeUndone) {
 		return true
 	}

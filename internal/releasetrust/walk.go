@@ -132,7 +132,10 @@ func (w *planWalker) finish(ctx context.Context, plan selectionPlan) (Result, er
 	}
 	res := buildResult(w.verified, w.refusals, w.tc, plan.newest)
 	res.InstalledManifest = installed
-	res.RunningSequence = plan.runningSeq
+	res.RunningSequence = w.tc.signedRunningSequence
+	if w.vreq.runningDigest == "" {
+		res.RunningSequence = plan.runningSeq
+	}
 	res.NewestPatch = plan.newestPatch
 	res.PatchWalkEnded = w.patchWalkEnded
 	res.Feed = newFeed(w.repo, w.tc, w.vreq, plan.admitted)

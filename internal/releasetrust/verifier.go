@@ -154,10 +154,12 @@ type trustContext struct {
 	revocations release.RevocationList
 	sigsum      resolvedSigsum
 	holds       HoldsIndex
+
+	signedRunningSequence int64
 }
 
 func (tc trustContext) withoutCandidates() Result {
-	return Result{Revocations: tc.revocations, State: tc.state, Versions: tc.versions, Served: tc.served}
+	return Result{Revocations: tc.revocations, State: tc.state, Versions: tc.versions, Served: tc.served, RunningSequence: tc.signedRunningSequence}
 }
 
 func (tc trustContext) withRefusals(refusals []CandidateRefusal) Result {
@@ -196,6 +198,7 @@ func refreshTrustContext(ctx context.Context, repo Repository, vreq validatedReq
 	if err != nil {
 		return tc, err
 	}
+	tc.signedRunningSequence = findSignedRunningSequence(tc.targets, vreq)
 	tc.holds, err = loadHoldsIndex(ctx, repo, tc.snapshot)
 	if err != nil {
 		return tc, err
@@ -567,6 +570,29 @@ func findRunningChannelTarget(targets map[string]*metadata.TargetFiles, vreq val
 		return nil
 	}
 	return []targetCandidate{cand}
+}
+
+func findSignedRunningSequence(targets map[string]*metadata.TargetFiles, vreq validatedRequest) int64 {
+	if !vreq.hasRunningVer || vreq.runningDigest == "" {
+		return 0
+	}
+	for path, tf := range targets {
+		if sequence, signed := signedSequenceOfRunning(path, tf, vreq); signed {
+			return sequence
+		}
+	}
+	return 0
+}
+
+func signedSequenceOfRunning(path string, tf *metadata.TargetFiles, vreq validatedRequest) (int64, bool) {
+	if !isChannelManifestTarget(path, "releases/", tf) {
+		return 0, false
+	}
+	cand, err := parseTUFTarget(path, tf, vreq.runningUpdater)
+	if err != nil || !isRunningDigest(cand, vreq) || CompareSemVer(cand.ver, vreq.runningVer) != 0 {
+		return 0, false
+	}
+	return cand.target.Custom.Sequence, true
 }
 
 func selectExplicitTarget(

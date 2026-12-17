@@ -18,6 +18,7 @@ const (
 	ReasonVerificationFailed    = "verification_failed"
 	ReasonDigestMismatch        = "digest_mismatch"
 	ReasonSigsumNotRequired     = "sigsum_not_required"
+	ReasonNotPromoted           = "not_promoted"
 	ReasonApprovalMissing       = "approval_missing"
 	ReasonCosignatureMissing    = "cosignature_missing"
 	ReasonRequirementsUnmet     = "requirements_unmet"
