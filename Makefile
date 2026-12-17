@@ -107,6 +107,8 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 #   -compute, -issuer and -updater from this checkout: publish its charts and
 #   the images as a signed dev release, apply the Terraform module, and wait
 #   until the tenant's updater has installed that release and is at rest.
+#   If the release needs an approval, because one of its migrations cannot be
+#   undone, this approves it: running it is the choice for that release.
 #   Re-run it to apply chart or module changes. A tenant that Helm installed is
 #   first handed to the updater as it is, without restarting a pod; if that
 #   stops half-way, run the same command again and it continues.

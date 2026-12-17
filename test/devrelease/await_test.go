@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"maps"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -15,7 +17,17 @@ case " $* " in
     while [ ! -f "$FAKE/states/$reads" ] && [ "$reads" -gt 1 ]; do reads=$((reads - 1)); done
     cat "$FAKE/states/$reads" ;;
   *" get releases.lakehouse.allodium.dev/release-"*) cat "$FAKE/release" 2>/dev/null || true ;;
-  *" apply "*) cat >"$FAKE/applied" ;;
+  *" apply "*)
+    echo "$*" >>"$FAKE/applies"
+    cat >"$FAKE/applied"
+    if [ "$(wc -l <"$FAKE/applies")" -le "$(cat "$FAKE/refused-applies" 2>/dev/null || echo 0)" ]; then
+      echo "the API server is away" >&2
+      exit 1
+    fi
+    if [ -f "$FAKE/existing" ] && ! cmp -s <(jq -S .spec "$FAKE/existing") <(jq -S .spec "$FAKE/applied"); then
+      echo "ReleaseApproval spec is immutable once created" >&2
+      exit 1
+    fi ;;
 esac
 `
 
@@ -32,6 +44,15 @@ func awaiting(t *testing.T, statuses ...object) *checkout {
 		c.write(filepath.Join("states", string(rune('1'+i))), string(raw))
 	}
 	return c
+}
+
+func (c *checkout) offersRelease(status object) {
+	c.t.Helper()
+	raw, err := json.Marshal(object{"metadata": object{"name": "release-" + installed}, "status": status})
+	if err != nil {
+		c.t.Fatalf("encode the Release: %v", err)
+	}
+	c.write("release", string(raw))
 }
 
 func with(status object, changes object) object {
@@ -109,10 +130,10 @@ func TestAwaitSaysWhyTheReleaseIsNotInstalled(t *testing.T) {
 			[]string{"within 1s", "target: 0.0.0-dev.6"},
 		},
 		{
-			"it waits for approval", object{"phase": "Idle", "applied": applied("0.0.0-dev.6", 6, "")},
-			object{"phase": "Available", "gate": object{"waitingFor": []string{"approval"}}},
+			"it waits for its soak", object{"phase": "Idle", "applied": applied("0.0.0-dev.6", 6, "")},
+			object{"phase": "Available", "gate": object{"waitingFor": []string{"soak"}}},
 			[]string{"DEV_RELEASE_TIMEOUT=1"},
-			[]string{"release-" + installed + " waits for approval", "waiting for: approval"},
+			[]string{"release-" + installed + " waits for soak", "waiting for: soak"},
 		},
 		{
 			"the updater never reported", nil, nil, []string{"DEV_RELEASE_TIMEOUT=1"},
@@ -123,11 +144,7 @@ func TestAwaitSaysWhyTheReleaseIsNotInstalled(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := awaiting(t, tt.state)
 			if tt.release != nil {
-				raw, err := json.Marshal(object{"metadata": object{"name": "release-" + installed}, "status": tt.release})
-				if err != nil {
-					t.Fatalf("encode the Release: %v", err)
-				}
-				c.write("release", string(raw))
+				c.offersRelease(tt.release)
 			}
 			c.env = append(c.env, tt.env...)
 			out, err := c.run("dev-release.sh", "await")
@@ -136,5 +153,128 @@ func TestAwaitSaysWhyTheReleaseIsNotInstalled(t *testing.T) {
 			}
 			wantMentions(t, out, tt.want...)
 		})
+	}
+}
+
+func waitingFor(reasons ...string) object {
+	return object{
+		"phase": "Available", "verified": true, "version": installed, "sequence": 7,
+		"digest": digest("d"), "pinnedRootFingerprint": digest("f"), "gate": object{"waitingFor": reasons},
+	}
+}
+
+func awaitingApprovalOf(t *testing.T, release object) *checkout {
+	t.Helper()
+	before := object{"phase": "Idle", "lastCheckedAt": "1", "applied": applied("0.0.0-dev.6", 6, "")}
+	c := awaiting(t, before, before, before, object{"phase": "Idle", "lastCheckedAt": "9", "applied": applied(installed, 7, "")})
+	c.offersRelease(release)
+	c.env = append(c.env, "DEV_RELEASE_TIMEOUT=20")
+	return c
+}
+
+func TestAwaitApprovesTheReleaseItWaitsForWhenThatNeedsAnApproval(t *testing.T) {
+	approval := object{
+		"apiVersion": "lakehouse.allodium.dev/v1alpha1", "kind": "ReleaseApproval",
+		"metadata": object{"name": "up-tenant-" + installed},
+		"spec": object{
+			"version": installed, "digest": digest("d"), "pinnedRootFingerprint": digest("f"), "reason": "make up-tenant",
+		},
+	}
+	tests := []struct {
+		name           string
+		refusedApplies string
+		wantApplies    int
+		want           string
+	}{
+		{"at once, and only once while the updater has not seen it yet", "0", 1, "approved " + installed},
+		{"again after the API server refused it", "1", 2, "cannot approve " + installed + " yet: the API server is away"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := awaitingApprovalOf(t, waitingFor("soak", "approval"))
+			c.write("refused-applies", tt.refusedApplies)
+			out, err := c.run("dev-release.sh", "await")
+			if err != nil {
+				t.Fatalf("dev-release.sh await: %v\n%s", err, out)
+			}
+			wantMentions(t, out, tt.want, "approved "+installed+" ("+digest("d")+")", "is installed")
+			var got object
+			if err := json.Unmarshal([]byte(c.read("applied")), &got); err != nil {
+				t.Fatalf("decode the approval: %v", err)
+			}
+			if !reflect.DeepEqual(got, approval) {
+				t.Errorf("it created %v, want %v", got, approval)
+			}
+			applies := strings.Split(strings.TrimSpace(c.read("applies")), "\n")
+			if len(applies) != tt.wantApplies {
+				t.Errorf("it applied %d times, want %d", len(applies), tt.wantApplies)
+			}
+			if want := "--context " + kubeContext + " -n " + updaterNS + " apply"; !strings.HasPrefix(applies[0], want) {
+				t.Errorf("it ran kubectl %s, want %s", applies[0], want)
+			}
+		})
+	}
+}
+
+func TestAwaitApprovesNothingThatNeedsNoApprovalOrIsNotItsRelease(t *testing.T) {
+	needed := waitingFor("approval")
+	tests := map[string]object{
+		"nothing is waited for":       waitingFor(),
+		"it waits for something else": waitingFor("soak", "requirements"),
+		"it is not verified":          with(needed, object{"verified": false}),
+		"another version":             with(needed, object{"version": "0.0.0-dev.8"}),
+		"another sequence":            with(needed, object{"sequence": 8}),
+	}
+	for name, release := range tests {
+		t.Run(name, func(t *testing.T) {
+			c := awaitingApprovalOf(t, release)
+			if out, err := c.run("dev-release.sh", "await"); err != nil {
+				t.Fatalf("dev-release.sh await: %v\n%s", err, out)
+			}
+			if got := c.read("applied"); got != "" {
+				t.Errorf("it created %s", got)
+			}
+		})
+	}
+}
+
+func TestAwaitKeepsAnApprovalThatIsAlreadyThere(t *testing.T) {
+	identical := object{"version": installed, "digest": digest("d"), "pinnedRootFingerprint": digest("f"), "reason": "make up-tenant"}
+	tests := []struct {
+		name     string
+		existing object
+		want     string
+	}{
+		{"an identical one counts", identical, "approved " + installed},
+		{"another one is never replaced", with(identical, object{"digest": digest("e")}), "cannot approve " + installed + " yet: ReleaseApproval spec is immutable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := awaitingApprovalOf(t, waitingFor("approval"))
+			raw, err := json.Marshal(object{"spec": tt.existing})
+			if err != nil {
+				t.Fatalf("encode the approval: %v", err)
+			}
+			c.write("existing", string(raw))
+			out, err := c.run("dev-release.sh", "await")
+			if err != nil {
+				t.Fatalf("dev-release.sh await: %v\n%s", err, out)
+			}
+			if got := strings.Count(out, tt.want); got != 1 {
+				t.Errorf("it said %q %d times, want once:\n%s", tt.want, got, out)
+			}
+		})
+	}
+}
+
+func TestAwaitRefusesToApproveAManifestThisStackDidNotSign(t *testing.T) {
+	c := awaitingApprovalOf(t, with(waitingFor("approval"), object{"digest": digest("e")}))
+	out, err := c.run("dev-release.sh", "await")
+	if err == nil {
+		t.Fatalf("dev-release.sh await succeeded:\n%s", out)
+	}
+	wantMentions(t, out, "not approving "+installed, digest("e"), digest("d"))
+	if got := c.read("applied"); got != "" {
+		t.Errorf("it created %s", got)
 	}
 }

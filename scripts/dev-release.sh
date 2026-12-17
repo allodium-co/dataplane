@@ -5,7 +5,8 @@
 # Usage:
 #   scripts/dev-release.sh publish   sign and serve a release of these images and charts
 #   scripts/dev-release.sh serve     serve a release the tenant's feed already offers
-#   scripts/dev-release.sh await     wait until the tenant's updater has installed it
+#   scripts/dev-release.sh await     wait until the tenant's updater has installed it,
+#                                    and approve it if the updater asks for that
 #   scripts/dev-release.sh record    write down in the cluster what it was built from
 #   scripts/dev-release.sh remove    stop serving the tenant's releases
 # make up-tenant runs all but remove, make dev-release runs publish, and
@@ -269,15 +270,26 @@ sign_release() {
   sign_online_roles
 }
 
+# Sets SEQUENCE and DIGEST to those of $VERSION in $1, the output of
+# verify_feed, so both come from what the stack's keys signed.
+read_offer() {
+  local offer
+  offer="$(awk -v version="$VERSION" '$1 == version { sub(/^seq=/, "", $2); sub(/^digest=/, "", $3); print $2, $3 }' <<<"$1")"
+  [[ $offer =~ ^([0-9]+)\ (sha256:[0-9a-f]{64})$ ]] || return 1
+  SEQUENCE="${BASH_REMATCH[1]}"
+  DIGEST="${BASH_REMATCH[2]}"
+}
+
 check_release() {
-  local snapshot summary
+  local snapshot summary signed="$SEQUENCE"
   snapshot="$(named_version timestamp.json snapshot.json)"
   named_version "$snapshot.snapshot.json" holds-index.json >/dev/null \
     || die "snapshot $snapshot in $FEED_DIR lists no holds-index.json, so the verifier would refuse the feed"
   named_version "$snapshot.snapshot.json" revocations.json >/dev/null \
     || die "snapshot $snapshot in $FEED_DIR lists no revocations.json, so the verifier would refuse the feed"
   summary="$(verify_feed)" || die "the feed in $FEED_DIR does not verify under $PINNED_ROOT"
-  grep -qF "  $VERSION seq=$SEQUENCE " <<<"$summary" || die "the feed in $FEED_DIR verifies but does not offer $VERSION"
+  read_offer "$summary" && [ "$SEQUENCE" = "$signed" ] \
+    || die "the feed in $FEED_DIR verifies but does not offer $VERSION with sequence $signed"
   echo "$summary" >&2
 }
 
@@ -351,7 +363,7 @@ write_release_env() {
   # shellcheck disable=SC2034 # written by name below
   FEED_CIDRS="$ip/32"
   mkdir -p "$(dirname "$RELEASE_ENV")"
-  for name in TENANT KUBE_CONTEXT VERSION SEQUENCE FEED_URL FEED_CIDRS PINNED_ROOT SOURCE_COMMIT SOURCE_TAG IMAGES; do
+  for name in TENANT KUBE_CONTEXT VERSION SEQUENCE DIGEST FEED_URL FEED_CIDRS PINNED_ROOT SOURCE_COMMIT SOURCE_TAG IMAGES; do
     printf '%s=%q\n' "$name" "${!name}"
   done >"$RELEASE_ENV.new"
   mv "$RELEASE_ENV.new" "$RELEASE_ENV"
@@ -387,8 +399,7 @@ cmd_serve() {
   [ -f "$FEED_DIR/metadata/timestamp.json" ] || die "there is no feed for tenant $TENANT in $FEED_DIR"
   build_release_cli
   summary="$(verify_feed)" || die "the feed in $FEED_DIR does not verify under $PINNED_ROOT"
-  SEQUENCE="$(awk -v version="$VERSION" '$1 == version { sub(/^seq=/, "", $2); print $2 }' <<<"$summary")"
-  [[ $SEQUENCE =~ ^[0-9]+$ ]] || die "the feed in $FEED_DIR verifies but does not offer $VERSION"
+  read_offer "$summary" || die "the feed in $FEED_DIR verifies but does not offer $VERSION"
   ensure_server
   IMAGES="" SOURCE_TAG="" SOURCE_COMMIT=""
   write_release_env
@@ -459,13 +470,47 @@ condition_of() {
     else "\(.status.phase) reason=\(.status.reason // "none") target=\(.status.target.version // "none")" end' <<<"${1:-null}"
 }
 
-# Said while there is still time to act on it: a release that waits for approval
-# does so under every policy, and the next publish would be another release.
+# $1: the Release, or nothing.
 gate_of() {
-  local release
-  release="$(get_release "release-$VERSION" 2>/dev/null)" || return 0
   jq -r 'if (.status.gate.waitingFor // []) == [] then empty
-    else ", \(.metadata.name) waits for \(.status.gate.waitingFor | join(", "))" end' <<<"${release:-null}"
+    else ", \(.metadata.name) waits for \(.status.gate.waitingFor | join(", "))" end' <<<"${1:-null}"
+}
+
+# $1: the Release. It is the awaited one, verified, and held up for approval.
+waits_for_approval() {
+  jq -e --arg version "$VERSION" --argjson sequence "$SEQUENCE" '
+    .status.verified == true and .status.version == $version and .status.sequence == $sequence
+    and ((.status.gate.waitingFor // []) | index("approval") != null)' <<<"${1:-null}" >/dev/null
+}
+
+# The name is not one that allodium-release approve or the documentation gives,
+# so it never takes the place of an approval a person made or wants to make.
+approval_of() {
+  jq '{apiVersion: "lakehouse.allodium.dev/v1alpha1", kind: "ReleaseApproval",
+    metadata: {name: "up-tenant-\(.status.version)"},
+    spec: {version: .status.version, digest: .status.digest,
+      pinnedRootFingerprint: .status.pinnedRootFingerprint, reason: "make up-tenant"}}' <<<"$1"
+}
+
+# A release with a migration that cannot be undone waits for an approval under
+# every policy. Whoever runs await chose exactly this release, so that choice is
+# the approval, but only of the manifest this stack signed: anything else under
+# its version is not what they chose.
+#
+# $1: the Release. An approval that cannot be created is tried again on the next
+# round, and its error is said once.
+approve_release() {
+  local digest error
+  digest="$(jq -r '.status.digest // "none"' <<<"$1")"
+  [ "$digest" = "${DIGEST:-}" ] \
+    || die "not approving $VERSION: the updater verified digest $digest, but the release this stack signed has ${DIGEST:-none on record}"
+  if error="$(approval_of "$1" | tenant_kubectl apply -f - 2>&1 >/dev/null)"; then
+    APPROVED=1
+    log "approved $VERSION ($DIGEST) with ReleaseApproval up-tenant-$VERSION, because it needs an approval and make up-tenant was run for it"
+  elif [ "$error" != "$APPROVAL_ERROR" ]; then
+    APPROVAL_ERROR="$error"
+    log "cannot approve $VERSION yet: $error"
+  fi
 }
 
 describe_platform_state() {
@@ -514,7 +559,8 @@ load_release_env() {
 # drifts.
 cmd_await() {
   local timeout="${DEV_RELEASE_TIMEOUT:-1500}" settle="${DEV_RELEASE_SETTLE:-120}"
-  local state latest before now seen="" since=0 outcome=""
+  local state latest release before now seen="" since=0 outcome=""
+  APPROVED="" APPROVAL_ERROR=""
   [[ $timeout =~ ^[0-9]+$ ]] || die "DEV_RELEASE_TIMEOUT must be a number of seconds, got '$timeout'"
   [[ $settle =~ ^[0-9]+$ ]] || die "DEV_RELEASE_SETTLE must be a number of seconds, got '$settle'"
   need jq kubectl
@@ -529,12 +575,14 @@ cmd_await() {
       jq -r '"Dev release \(.status.applied.version) is installed: sequence=\(.status.applied.sequence) phase=\(.status.phase) previous=\(.status.previousApplied.version // "none")"' <<<"$state"
       return 0
     fi
-    now="$(condition_of "$state")$(gate_of)"
+    release="$(get_release "release-$VERSION" 2>/dev/null)" || release=""
+    now="$(condition_of "$state")$(gate_of "$release")"
     if [ "$now" != "$seen" ]; then
       log "$now"
       seen="$now"
       since="$SECONDS"
     fi
+    if [ -z "$APPROVED" ] && waits_for_approval "$release"; then approve_release "$release"; fi
     if is_stuck "$state" && [ $((SECONDS - since)) -ge "$settle" ]; then
       outcome="did not install $VERSION, and has stood still for ${settle}s"
       break

@@ -42,7 +42,7 @@ func writeFile(t *testing.T, path, content string, mode os.FileMode) {
 func (c *checkout) publishedRelease(sourceTag, images string) {
 	c.t.Helper()
 	c.write(".local-charts/dev-release.env", strings.Join([]string{
-		"TENANT=" + tenant, "KUBE_CONTEXT=" + kubeContext, "VERSION=" + installed, "SEQUENCE=7",
+		"TENANT=" + tenant, "KUBE_CONTEXT=" + kubeContext, "VERSION=" + installed, "SEQUENCE=7", "DIGEST=" + digest("d"),
 		"SOURCE_COMMIT=" + headCommit, "SOURCE_TAG=" + sourceTag, "IMAGES='" + images + "'", "",
 	}, "\n"))
 }

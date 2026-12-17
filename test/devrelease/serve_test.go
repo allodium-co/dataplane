@@ -12,8 +12,8 @@ cat >"$2" <<'END'
 #!/usr/bin/env bash
 [ ! -f "$FAKE/feed-is-broken" ] || { echo "bad signature" >&2; exit 1; }
 echo "Verified repository: root v1, targets v2, snapshot v2, timestamp v2"
-echo "  0.0.0-dev.70 seq=70 digest=sha256:0 sigsum= status=OK"
-echo "  0.0.0-dev.7 seq=7 digest=sha256:1 sigsum= status=OK"
+echo "  0.0.0-dev.70 seq=70 digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 sigsum= status=OK"
+echo "  0.0.0-dev.7 seq=7 digest=sha256:1111111111111111111111111111111111111111111111111111111111111111 sigsum= status=OK"
 END
 chmod +x "$2"
 `
@@ -61,7 +61,7 @@ func TestServingAReleaseTheFeedAlreadyOffers(t *testing.T) {
 			if tt.fails && release != "" {
 				t.Errorf("a release it cannot serve was written down:\n%s", release)
 			}
-			if !tt.fails && !strings.Contains(release, "VERSION="+installed+"\nSEQUENCE=7\n") {
+			if !tt.fails && !strings.Contains(release, "VERSION="+installed+"\nSEQUENCE=7\nDIGEST="+digest("1")+"\n") {
 				t.Errorf("the written release is not %s:\n%s", installed, release)
 			}
 		})
