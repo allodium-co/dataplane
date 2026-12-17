@@ -1300,7 +1300,7 @@ variable "updater_feed_url" {
 }
 
 variable "updater_feed_cidrs" {
-  description = "Optional IPv4/IPv6 CIDR blocks the release verifier may dial to reach updater_feed_url under default-deny egress. Empty (the default) opens no outbound feed egress. For the public staging feed (https://allodium-co.github.io/releases/staging), use the CIDRs published at https://allodium-co.github.io/releases/staging/egress-cidrs.json."
+  description = "Optional IPv4/IPv6 CIDR blocks the release verifier and the release applier may dial to reach updater_feed_url under default-deny egress. Empty (the default) opens no outbound feed egress. For the public staging feed (https://allodium-co.github.io/releases/staging), use the CIDRs published at https://allodium-co.github.io/releases/staging/egress-cidrs.json."
   type        = list(string)
   default     = []
   nullable    = false

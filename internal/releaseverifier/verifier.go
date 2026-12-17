@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -18,7 +20,10 @@ import (
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 )
 
-const defaultPollInterval = 5 * time.Minute
+const (
+	defaultPollInterval    = 5 * time.Minute
+	feedProblemOverMessage = "The last problem recorded here is over. This object reports a problem only while there is one."
+)
 
 type Config struct {
 	PinnedRoot          []byte
@@ -926,8 +931,43 @@ func highestSequenceRelease(releases []Release) Release {
 }
 
 func (v *Verifier) clearFeedStatus(ctx context.Context) {
-	if v.store != nil {
-		_ = v.store.Delete(ctx, FeedStatusObjectName(string(v.cfg.Channel)))
+	if v.store == nil {
+		return
+	}
+	if err := v.clearRecordedFeedProblem(ctx); err != nil {
+		slog.Warn("release verifier could not clear the last problem it recorded for the feed; it tries again at the next poll", "err", err)
+	}
+}
+
+func (v *Verifier) clearRecordedFeedProblem(ctx context.Context) error {
+	cleared := v.buildClearedFeedRelease(v.cfg.Now().UTC())
+	recorded, found, err := v.store.Get(ctx, cleared.Metadata.Name)
+	if err != nil || !found || equalApartFromCheckTime(recorded.Status, cleared.Status) {
+		return err
+	}
+	_, err = v.saveRelease(ctx, cleared)
+	return err
+}
+
+func equalApartFromCheckTime(a, b ReleaseStatus) bool {
+	a.LastCheckedAt = b.LastCheckedAt
+	return reflect.DeepEqual(a, b)
+}
+
+func (v *Verifier) buildClearedFeedRelease(now time.Time) Release {
+	return Release{
+		APIVersion: APIVersion,
+		Kind:       ReleaseKind,
+		Metadata:   ObjectMeta{Name: FeedStatusObjectName(string(v.cfg.Channel))},
+		Spec:       ReleaseSpec{Channel: string(v.cfg.Channel)},
+		Status: ReleaseStatus{
+			Phase:                 PhaseReplaced,
+			Channel:               string(v.cfg.Channel),
+			RootFingerprint:       rootFingerprint(v.state.Root, v.cfg.PinnedRoot),
+			PinnedRootFingerprint: pinnedRootFingerprint(v.cfg.PinnedRoot),
+			Message:               feedProblemOverMessage,
+			LastCheckedAt:         now.Format(time.RFC3339),
+		},
 	}
 }
 

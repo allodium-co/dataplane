@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -445,6 +446,7 @@ func sampleManifest(version string, seq int64, chart *release.Chart) release.Man
 type memReleaseStore struct {
 	mu         sync.Mutex
 	items      map[string]Release
+	getErr     error
 	listErr    error
 	upsertErr  error
 	failOnName string
@@ -457,6 +459,9 @@ func newMemReleaseStore() *memReleaseStore {
 func (s *memReleaseStore) Get(_ context.Context, name string) (Release, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.getErr != nil {
+		return Release{}, false, s.getErr
+	}
 	rel, ok := s.items[name]
 	return rel, ok, nil
 }
@@ -487,11 +492,21 @@ func (s *memReleaseStore) Upsert(_ context.Context, rel Release) (Release, error
 	return rel, nil
 }
 
-func (s *memReleaseStore) Delete(_ context.Context, name string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.items, name)
-	return nil
+func (s *memReleaseStore) assertFeedCleared(t *testing.T, at string) {
+	t.Helper()
+	rel, found, _ := s.Get(context.Background(), "feed-stable")
+	if !found {
+		t.Fatal("the feed object is gone, want it kept and cleared")
+	}
+	status := rel.Status
+	if status.RootFingerprint == "" || status.PinnedRootFingerprint == "" {
+		t.Errorf("cleared feed status names no root: %+v", status)
+	}
+	status.RootFingerprint, status.PinnedRootFingerprint = "", ""
+	want := ReleaseStatus{Phase: PhaseReplaced, Channel: "stable", Message: feedProblemOverMessage, LastCheckedAt: at}
+	if !reflect.DeepEqual(status, want) || rel.Spec != (ReleaseSpec{Channel: "stable"}) {
+		t.Errorf("feed object = %+v %+v, want only %+v", rel.Spec, status, want)
+	}
 }
 
 type recordedEvent struct {
@@ -715,9 +730,7 @@ func TestVerifier_PollOnceVerifiedWithDiffDriftMetricsEvents(t *testing.T) {
 	if !rel.Status.Drift.Drifted || rel.Status.Drift.DriftedCount != 1 || rel.Status.Drift.AdoptableCount != 1 {
 		t.Errorf("drift = %+v, want drifted=1 adoptable=1", rel.Status.Drift)
 	}
-	if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
-		t.Error("feed-stable should be cleared after recovery")
-	}
+	store.assertFeedCleared(t, now.Format(time.RFC3339))
 	if len(events.events) != 2 || events.events[0].reason != "ReleaseVerified" || events.events[1].reason != "ReleaseDrifted" {
 		t.Errorf("events = %+v", events.events)
 	}
@@ -837,9 +850,7 @@ func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
 		if err != nil || recovered.Status.Phase != PhaseAvailable {
 			t.Fatalf("recovery = %+v, %v", recovered, err)
 		}
-		if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
-			t.Error("feed-stable should be removed after recovery")
-		}
+		store.assertFeedCleared(t, currentTime.Format(time.RFC3339))
 	})
 
 	t.Run("held release also marks existing release CR refused", func(t *testing.T) {
@@ -1213,9 +1224,7 @@ func TestVerifier_TwoSupportedMinorsUpToDateOn151(t *testing.T) {
 	if !v.Ready() {
 		t.Fatal("verifier should be ready when up to date")
 	}
-	if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
-		t.Error("prior feed-stable refusal should be cleared")
-	}
+	store.assertFeedCleared(t, now.Format(time.RFC3339))
 	if _, exists, _ := store.Get(context.Background(), "release-1.4.3"); exists {
 		t.Error("release-1.4.3 must not be written for install on 1.5.1")
 	}
@@ -1423,9 +1432,7 @@ func TestVerifier_TwoSupportedMinorsCandidateRefusalIsolation(t *testing.T) {
 	if rel151.Spec.Version != "1.5.1" || rel151.Spec.Sequence != 10 || rel151.Spec.Digest != string(tgt151.Digest()) {
 		t.Fatalf("release-1.5.1 spec = %+v", rel151.Spec)
 	}
-	if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
-		t.Error("feed-stable must not exist when one candidate verifies")
-	}
+	store.assertFeedCleared(t, now.Format(time.RFC3339))
 	if len(events.events) != 2 || events.events[0].reason != "ReleaseVerified" || events.events[1].reason != "ReleaseRefused" || events.events[1].releaseName != "release-1.5.1" {
 		t.Errorf("events = %+v", events.events)
 	}

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
-	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releaseapplier"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
@@ -252,19 +251,6 @@ func TestApplierRefusesARootThatDoesNotRequireTheLog(t *testing.T) {
 	h.wantRefused(releaseapplier.ReasonSigsumNotRequired)
 	h.wantEmptyPlatform()
 	h.restart(func(cfg *releaseapplier.Config) { cfg.AllowUnenforcedSigsum = true })
-	h.wantApplied("1.0.0")
-}
-
-func TestApplierWaitsForTheHandoff(t *testing.T) {
-	t.Parallel()
-	h := newApplierHarness(t)
-	h.offer("1.0.0", 1)
-	for _, value := range []string{"null", `"false"`, `"TRUE"`} {
-		h.patch(h.factsPath(), `{"data":{"`+installconfig.HandoffReadyKey+`":`+value+`}}`)
-		h.wantRefused(releaseapplier.ReasonHandoffNotReady)
-	}
-	h.wantEmptyPlatform()
-	h.patch(h.factsPath(), `{"data":{"`+installconfig.HandoffReadyKey+`":"`+installconfig.HandoffReadyValue+`"}}`)
 	h.wantApplied("1.0.0")
 }
 

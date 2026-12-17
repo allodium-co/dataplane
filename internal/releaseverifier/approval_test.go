@@ -36,10 +36,6 @@ func (s *stubReleaseStore) Upsert(_ context.Context, rel Release) (Release, erro
 	return rel, nil
 }
 
-func (s *stubReleaseStore) Delete(_ context.Context, _ string) error {
-	return nil
-}
-
 type stubApprovalStore struct {
 	items     map[string]ReleaseApproval
 	getErr    error

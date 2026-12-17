@@ -24,7 +24,6 @@ type ReleaseStore interface {
 	Get(ctx context.Context, name string) (Release, bool, error)
 	List(ctx context.Context) ([]Release, error)
 	Upsert(ctx context.Context, rel Release) (Release, error)
-	Delete(ctx context.Context, name string) error
 }
 
 type K8sReleaseStore struct {
@@ -229,13 +228,6 @@ func (s *K8sReleaseStore) replaceStatus(ctx context.Context, rel Release) error 
 	return nil
 }
 
-func (s *K8sReleaseStore) Delete(ctx context.Context, name string) error {
-	if name == "" {
-		return errors.New("release name is required")
-	}
-	return s.client.Delete(ctx, s.itemPath(name))
-}
-
 type EventRecorder interface {
 	Record(ctx context.Context, eventType, reason, objectName, message string) error
 }
@@ -364,7 +356,7 @@ func UpdaterNamespaceRBACRules() []PolicyRule {
 		{
 			APIGroups: []string{APIGroup},
 			Resources: []string{ReleaseResource, ReleaseResource + "/status"},
-			Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
+			Verbs:     []string{"get", "list", "watch", "create", "update", "patch"},
 		},
 		{
 			APIGroups: []string{APIGroup},
@@ -393,16 +385,6 @@ func UpdaterNamespaceRBACRules() []PolicyRule {
 			Resources:     []string{"configmaps"},
 			ResourceNames: []string{installconfig.ConfigMapName},
 			Verbs:         []string{"get"},
-		},
-	}
-}
-
-func ApplierUpdaterNamespaceRBACRules() []PolicyRule {
-	return []PolicyRule{
-		{
-			APIGroups: []string{APIGroup},
-			Resources: []string{ReleaseApprovalResource},
-			Verbs:     []string{"get", "list", "watch"},
 		},
 	}
 }

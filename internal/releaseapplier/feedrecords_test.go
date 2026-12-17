@@ -503,8 +503,8 @@ func TestUnneededResetIsNamedInEveryPhase(t *testing.T) {
 	want(h.status())
 	h.api.jobState = "Failed"
 	want(h.wantFailed(ReasonJobFailed))
-	h.writeFacts("one.example.com", "false")
-	want(h.wantBlocked(ReasonHandoffNotReady))
+	h.writeFacts("bad domain\\n")
+	want(h.wantBlocked(ReasonInstallConfigInvalid))
 }
 
 func TestStatusMessageKeepsItsTailWithinTheLimit(t *testing.T) {

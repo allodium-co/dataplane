@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check-install-config.sh — prove the data-plane Terraform module plans a
 # ConfigMap/install-config with:
-#   - schema_version = "1" and handoff_ready = "1";
+#   - schema_version = "1";
 #   - valid install.json containing non-secret install facts and idpMappingHash;
 #   - zero secret values (raw or base64-encoded) anywhere in the ConfigMap;
 #   - zero image references anywhere in the ConfigMap;
@@ -190,9 +190,6 @@ check "ConfigMap name is install-config" \
 
 check "schema_version is 1" \
   jq -e '.data.schema_version == "1"' <<<"$cm_json"
-
-check "handoff_ready marker is 1" \
-  jq -e '.data.handoff_ready == "1"' <<<"$cm_json"
 
 check "crd_revision is the sum of the cluster's schema revisions" \
   jq -e '.data.crd_revision == "11"' <<<"$cm_json"

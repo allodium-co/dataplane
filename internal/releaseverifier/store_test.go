@@ -637,43 +637,6 @@ func TestPreserveFirstVerifiedAt(t *testing.T) {
 	}
 }
 
-func TestK8sReleaseStore_Delete(t *testing.T) {
-	t.Parallel()
-
-	t.Run("empty name errors", func(t *testing.T) {
-		t.Parallel()
-		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		defer srv.Close()
-
-		store := NewK8sReleaseStore(newTestK8sClient(srv), "allodium-updater")
-		if err := store.Delete(context.Background(), ""); err == nil {
-			t.Fatal("expected error for empty name, got nil")
-		}
-	})
-
-	t.Run("deletes and ignores 404", func(t *testing.T) {
-		t.Parallel()
-		statuses := []int{http.StatusOK, http.StatusNotFound}
-		idx := 0
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodDelete {
-				t.Errorf("method = %s, want DELETE", r.Method)
-			}
-			w.WriteHeader(statuses[idx])
-			idx++
-		}))
-		defer srv.Close()
-
-		store := NewK8sReleaseStore(newTestK8sClient(srv), "allodium-updater")
-		if err := store.Delete(context.Background(), "release-1.0.0"); err != nil {
-			t.Fatalf("Delete 200: %v", err)
-		}
-		if err := store.Delete(context.Background(), "release-1.0.0"); err != nil {
-			t.Fatalf("Delete 404: %v", err)
-		}
-	})
-}
-
 func TestK8sEventRecorder_Record(t *testing.T) {
 	t.Parallel()
 
@@ -778,7 +741,7 @@ func TestRBACRulesInvariants(t *testing.T) {
 	}
 	if !slices.Equal(updaterRules[0].APIGroups, []string{APIGroup}) ||
 		!slices.Equal(updaterRules[0].Resources, []string{"releases", "releases/status"}) ||
-		!slices.Equal(updaterRules[0].Verbs, []string{"get", "list", "watch", "create", "update", "patch", "delete"}) {
+		!slices.Equal(updaterRules[0].Verbs, []string{"get", "list", "watch", "create", "update", "patch"}) {
 		t.Errorf("unexpected release RBAC rule: %+v", updaterRules[0])
 	}
 	if !slices.Equal(updaterRules[1].APIGroups, []string{APIGroup}) ||
@@ -818,29 +781,6 @@ func TestRBACRulesInvariants(t *testing.T) {
 		!slices.Equal(updaterRules[4].ResourceNames, []string{PlatformStateObjectName}) ||
 		!slices.Equal(updaterRules[4].Verbs, []string{"get"}) {
 		t.Errorf("unexpected platform state RBAC rule: %+v", updaterRules[4])
-	}
-
-	applierRules := ApplierUpdaterNamespaceRBACRules()
-	if len(applierRules) != 1 {
-		t.Fatalf("ApplierUpdaterNamespaceRBACRules len = %d, want 1", len(applierRules))
-	}
-	if !slices.Equal(applierRules[0].APIGroups, []string{APIGroup}) ||
-		!slices.Equal(applierRules[0].Resources, []string{ReleaseApprovalResource}) ||
-		!slices.Equal(applierRules[0].Verbs, wantReadOnlyApprovalVerbs) ||
-		len(applierRules[0].ResourceNames) != 0 {
-		t.Errorf("unexpected applier releaseapproval RBAC rule: %+v", applierRules[0])
-	}
-	for _, rule := range applierRules {
-		for _, verb := range rule.Verbs {
-			if slices.Contains(forbiddenVerbs, verb) {
-				t.Errorf("applier rule %+v contains forbidden verb %q", rule, verb)
-			}
-		}
-		for _, res := range rule.Resources {
-			if res == "secrets" || res == "*" {
-				t.Errorf("applier rule must never grant access to %q", res)
-			}
-		}
 	}
 
 	platformRules := PlatformReadOnlyRBACRules()

@@ -833,6 +833,36 @@ namespace enforces the `restricted` level, and the storage and compute
 namespaces enforce `baseline`, which among other things rules out privileged
 containers, host namespaces and `hostPath` volumes.
 
+The updater namespace has two ServiceAccounts, and neither can read a Secret,
+change RBAC, impersonate anyone or open a shell in a pod:
+
+- `release-verifier` checks signed releases. It writes `Release` objects, the
+  list of verified images and Events in its own namespace. In the platform
+  namespaces it only reads.
+- `release-applier` may create, change and delete the platform's workloads,
+  Services, ConfigMaps and NetworkPolicies, within the limits of the policies
+  above. As with the agent, RBAC can't stop a workload it creates from mounting
+  a Secret by name; those policies protect the signing key and the platform's
+  ServiceAccounts. It may create storage claims, but not delete them. It can't
+  change what decides a release: the releases, the approvals, the list of images and
+  the install settings. Nothing runs as this account yet.
+
+The updater namespace admits only pods that run the updater image pinned in
+Terraform, also when a cluster administrator creates them. But that policy
+checks the image, not who asks. Whoever can create pods there, directly or
+through a Deployment or Job, or can create ServiceAccount tokens there, can act
+as the applier. So can whoever may impersonate it, exec into a pod there, or
+create a Secret there and read it back, because Kubernetes writes a token into a
+Secret that names a ServiceAccount.
+
+The module gives those rights to nobody, so from the module's side only a cluster
+administrator has them. It can't take away what something else in the cluster was
+given. Any operator that may create pods, Deployments, tokens or Secrets in every
+namespace can act as the applier, and then that guarantee doesn't hold. The
+External Secrets Operator's chart gives it such rights by default. Limit an
+operator like that to the namespaces and accounts it needs, or trust it like a
+cluster administrator.
+
 ### Machine clients
 
 dbt, JDBC drivers and BI tools can't hold a key in a browser, so they reach

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
-	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
@@ -500,7 +499,7 @@ func TestCompletionMarksEveryWorkloadAndTheJobsThatWereMarked(t *testing.T) {
 		u.wantApplied("1.1.0")
 		marker := markerOf("1.1.0", u.next)
 		u.wantMarkers(map[string]string{webPath: marker, migratePath: marker})
-		u.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+		u.writeFacts("two.example.com")
 		u.wantApplied("1.1.0")
 		u.wantMarkers(map[string]string{webPath: marker})
 		digest := u.publish("1.2.0", 3)
@@ -610,7 +609,7 @@ func TestCompletionBesideAnotherVersionAddsItsMark(t *testing.T) {
 	both := markerOf("1.1.0", u.next) + "," + markerOf("1.2.0", next)
 	u.wantMarkers(map[string]string{webPath: both, dbPath: both})
 	u.relabelDB("1.2.0")
-	u.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	u.writeFacts("two.example.com")
 	u.wantApplied("1.2.0")
 	u.wantMarkers(map[string]string{webPath: markerOf("1.2.0", next), dbPath: markerOf("1.2.0", next)})
 }

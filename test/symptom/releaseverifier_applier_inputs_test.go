@@ -205,7 +205,7 @@ func TestFailedPollIsVisibleUntilInstallConfigIsRepaired(t *testing.T) {
 	upsertInstallConfigMap(t, h.updaterNS, h.ic, false)
 	h.now = goodPoll.Add(15 * time.Minute)
 	h.poll(v)
-	assertReleaseNotFound(t, h.updaterNS, applierInputsFeed)
+	assertFeedCleared(t, h.updaterNS)
 	recovered := getReleaseFromEnvtest(t, h.updaterNS, applierInputsRelease)
 	if want := h.now.Format(time.RFC3339); recovered.Status.LastCheckedAt != want {
 		t.Errorf("lastCheckedAt = %q after recovery, want %q", recovered.Status.LastCheckedAt, want)

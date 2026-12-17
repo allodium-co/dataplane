@@ -206,7 +206,6 @@ func upsertInstallConfigMap(t *testing.T, updaterNS string, cfg installconfig.Co
 		},
 		"data": map[string]string{
 			installconfig.SchemaVersionKey: "1",
-			installconfig.HandoffReadyKey:  installconfig.HandoffReadyValue,
 			installconfig.InstallJSONKey:   string(rawJSON),
 		},
 	}
@@ -735,7 +734,7 @@ func TestInstallConfigRBACReadOnlyNamedConfigMap(t *testing.T) {
 	st, err = saClient.Put(ctx, cmPath, otherBody)
 	assertForbidden("PUT install-config", st, err)
 
-	if err := saClient.Patch(ctx, cmPath, []byte(`{"data":{"handoff_ready":"0"}}`)); err == nil || !strings.Contains(err.Error(), "403") {
+	if err := saClient.Patch(ctx, cmPath, []byte(`{"data":{"crd_revision":"0"}}`)); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("PATCH install-config err = %v, want HTTP 403", err)
 	}
 

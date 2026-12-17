@@ -144,7 +144,6 @@ func newMockK8sTLSServer(t *testing.T) *httptest.Server {
 				"metadata":   map[string]any{"name": "install-config", "namespace": "allodium-updater"},
 				"data": map[string]string{
 					"schema_version": "1",
-					"handoff_ready":  "1",
 					"install.json":   `{"schemaVersion":1,"enabled":true}`,
 				},
 			})

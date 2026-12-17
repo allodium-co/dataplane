@@ -91,6 +91,24 @@ control-plane credential.
   its status, and nobody may delete it except together with its namespace. See
   "Repairing the applier's record" in `docs/RELEASE-SIGNING.md` in the
   dataplane repository.
+- A ValidatingAdmissionPolicy and binding
+  `allodium-updater-self-digest.<updater_namespace>` (cluster-scoped) that
+  refuse every pod in `updater_namespace` that runs anything but the module's
+  pinned updater image, whoever creates it. Init and debug containers count
+  too. A webhook that injects a sidecar or an init container must exclude this
+  namespace, or Kubernetes refuses the updater's pods.
+- A ServiceAccount `release-applier` in `updater_namespace`, with a Role of the
+  same name there and in each of the three platform namespaces, and a
+  NetworkPolicy `allow-applier-egress`. Nothing uses this account: the module
+  runs no pod as it. In the platform namespaces it may create, change and
+  delete Deployments, StatefulSets, Jobs, CronJobs, Services, ConfigMaps,
+  PodDisruptionBudgets and NetworkPolicies, and create
+  PersistentVolumeClaims but not change or delete them. In
+  `updater_namespace` it reads releases, approvals, the image list and the
+  install settings, and writes only its own `PlatformState` and Events. It has
+  no access to Secrets, Roles, ServiceAccounts or Ingresses, and can't create
+  pods directly or open a shell in one. `files/updater-rbac.json` has the exact
+  rules.
 - A ClusterRole and ClusterRoleBinding `allodium-gateway-tokenreview-<compute
   namespace>` (cluster-scoped) that let the auth gateway create TokenReviews
   and nothing else. The gateway uses them to check the token each warehouse
@@ -166,6 +184,7 @@ filesystem dependency on anything outside itself.
 
 ## Requirements
 
+- Terraform 1.7 or newer.
 - Kubernetes 1.30 or newer. The compute and agent charts declare
   `kubeVersion: ">=1.30.0-0"`, because the Spark admission policy is a
   ValidatingAdmissionPolicy (`admissionregistration.k8s.io/v1`), GA in 1.30.
@@ -176,6 +195,8 @@ filesystem dependency on anything outside itself.
   that is injected (see `allodium-updater-pod-fence` above). Exclude the
   storage and compute namespaces too, or make sure what it injects meets their
   Pod Security level: Kubernetes refuses a pod that doesn't.
+  Always exclude `updater_namespace`: a pod there that runs any image but the
+  pinned updater image is refused.
 - The credentials Terraform's Helm and Kubernetes providers use must be able
   to create namespaces, ValidatingAdmissionPolicies and their bindings, and
   ClusterRoles and ClusterRoleBindings, all cluster-scoped. To bind the
@@ -184,6 +205,16 @@ filesystem dependency on anything outside itself.
   verb on it. The same holds for the gateway's ClusterSpec role (`get`,
   `list` and `watch` on `clusterspecs.lakehouse.allodium.dev`), which the
   credentials already hold when they can create the agent's Role.
+  It holds for the Roles of the two updater ServiceAccounts too: the
+  credentials need the rights in `files/updater-rbac.json`, or the `escalate`
+  verb on Roles and the `bind` verb on these. A cluster administrator has all
+  of this.
+- No operator in the cluster that may create pods, Deployments, tokens or
+  Secrets in every namespace, unless you trust it like a cluster
+  administrator. The module gives nobody else access to the updater's
+  accounts, but such an operator can act as them. The External Secrets
+  Operator's chart gives it these rights by default; limit it to the
+  namespaces and accounts it needs.
 - The credentials the Kubernetes provider uses must be able to list
   `customresourcedefinitions` (`apiextensions.k8s.io`), cluster-wide, for the
   CRD schema check (see "Cluster CRDs and upgrades" below).
@@ -458,7 +489,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `updater_soak` | `72h` | How long a patch, or a release that needs approval, waits after it was first verified before it is promoted, as a Go duration. Not applied under `manual` or to a first install. |
 | `updater_minor_soak` | `168h` | The same for every other release. |
 | `updater_feed_url` | `""` (offline mode) | Optional HTTP(S) base URL of the signed TUF release feed to poll. Empty keeps the verifier offline (allow-list reconciliation and drift scanning only) so customer installs never silently dial staging. See "Release verifier" below. |
-| `updater_feed_cidrs` | `[]` (no feed egress) | Optional IPv4/IPv6 CIDRs the release verifier may dial to reach `updater_feed_url` under default-deny egress. For the public staging feed, use `https://allodium-co.github.io/releases/staging/egress-cidrs.json`. |
+| `updater_feed_cidrs` | `[]` (no feed egress) | Optional IPv4/IPv6 CIDRs the release verifier and the release applier may dial to reach `updater_feed_url` under default-deny egress. For the public staging feed, use `https://allodium-co.github.io/releases/staging/egress-cidrs.json`. |
 | `updater_channel` | `stable` | Release channel the verifier tracks: `stable`, `beta`, or `dev`. |
 | `updater_image_registry` | `""` (`ghcr.io/allodium-co/dataplane`) | Registry and path first-party images are run from, e.g. `registry.example.com/allodium`. Set it when the image inputs name a mirror, so the verifier does not report every mirrored image as a change. |
 | `updater_poll_interval` | `5m` | How often the release verifier polls the feed and scans platform namespaces for image drift, as a positive Go duration. |

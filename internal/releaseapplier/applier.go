@@ -382,9 +382,6 @@ func (s *session) loadFacts(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !facts.HandoffReady {
-		return blocked(ReasonHandoffNotReady, "install-config does not carry %s=%s", installconfig.HandoffReadyKey, installconfig.HandoffReadyValue)
-	}
 	s.facts = facts
 	return nil
 }

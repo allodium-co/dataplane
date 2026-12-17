@@ -268,7 +268,6 @@ func TestCLI_RenderAndDiffWithInstallConfig(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]string{
 					installconfig.SchemaVersionKey: "1",
-					installconfig.HandoffReadyKey:  installconfig.HandoffReadyValue,
 					installconfig.InstallJSONKey:   string(icRaw),
 				},
 			})
@@ -409,7 +408,6 @@ func TestCLI_DaemonInstallConfigDefaultAndFailClosed(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]string{
 					installconfig.SchemaVersionKey: "1",
-					installconfig.HandoffReadyKey:  installconfig.HandoffReadyValue,
 					installconfig.InstallJSONKey:   string(icRaw),
 				},
 			})

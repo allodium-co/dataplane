@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
-	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
@@ -93,7 +92,7 @@ func TestChangedFactsReapplyTheAppliedRelease(t *testing.T) {
 	before := h.wantApplied("1.0.0")
 	h.api.drop(releasePath("1.0.0"))
 	h.api.forgetWrites()
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	status := h.wantApplied("1.0.0")
 
 	if status.Applied.ConfigHash == before.Applied.ConfigHash || status.PreviousApplied != nil {
@@ -147,8 +146,7 @@ func TestUnclearInputsBlockWithoutWriting(t *testing.T) {
 		message string
 	}{
 		{"install-config missing", func(h *harness) { h.api.drop(factsPath) }, ReasonInstallConfigInvalid, "install-config"},
-		{"install-config invalid", func(h *harness) { h.writeFacts("bad domain\\n", "1") }, ReasonInstallConfigInvalid, "domain"},
-		{"handoff not ready", func(h *harness) { h.publish("1.0.0", 1); h.writeFacts("a.example.com", "0") }, ReasonHandoffNotReady, "handoff_ready=1"},
+		{"install-config invalid", func(h *harness) { h.writeFacts("bad domain\\n") }, ReasonInstallConfigInvalid, "domain"},
 		{"release checked too long ago", func(h *harness) { h.publish("1.0.0", 1); h.clock.advance(31 * time.Minute) }, ReasonReleaseStale, "1.0.0"},
 		{"release checked in the future", func(h *harness) { h.publish("1.0.0", 1); h.clock.advance(-6 * time.Minute) }, ReasonReleaseStale, "1.0.0"},
 		{"release never checked", func(h *harness) {
@@ -322,7 +320,7 @@ func TestApprovePolicyGatesReleasesButNotFacts(t *testing.T) {
 	h.approve(digest)
 	h.wantApplied("1.0.0")
 	h.api.drop(approvalsPath + "/" + releaseverifier.ReleaseApprovalObjectName("1.0.0"))
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	h.wantApplied("1.0.0")
 }
 
@@ -369,13 +367,13 @@ func TestHoldRefusesFactsAndResumes(t *testing.T) {
 	h := newHarness(t)
 	digest := h.publish("1.0.0", 1)
 	h.wantApplied("1.0.0")
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	h.crashOn(http.MethodPatch, webPath)
 	h.feed.writeHold(release.Digest(digest))
 	if status := h.wantBlocked(string(releasetrust.ReasonHeld)); status.Operation == nil {
 		t.Error("the interrupted operation was dropped")
 	}
-	h.writeFacts("three.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("three.example.com")
 	h.wantBlocked(string(releasetrust.ReasonHeld))
 	h.wantNoPlatformWrites()
 }
@@ -514,7 +512,7 @@ func TestChangedFactsWithoutAReleaseLeaveAnIncompleteOperation(t *testing.T) {
 	h.publish("1.0.0", 1)
 	h.crashOn(http.MethodPatch, webPath)
 	h.api.drop(releasePath("1.0.0"))
-	h.writeFacts("two.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("two.example.com")
 	h.wantBlocked(ReasonOperationIncomplete)
 	h.wantNoPlatformWrites()
 }
@@ -531,7 +529,7 @@ func TestFailedReleaseWaitsForAChange(t *testing.T) {
 				setMetadataEntry(child(o, "metadata"), "annotations", RetryAnnotation, "again")
 			})
 		}, "1.0.0"},
-		{"changed facts", func(h *harness) { h.writeFacts("two.example.com", "1") }, "1.0.0"},
+		{"changed facts", func(h *harness) { h.writeFacts("two.example.com") }, "1.0.0"},
 		{"newer release", func(h *harness) {
 			h.publish("1.0.1", 2)
 			h.reconfigure(releaseverifier.UpdatePolicyAuto, "1.0.1")

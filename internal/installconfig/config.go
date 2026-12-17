@@ -17,8 +17,6 @@ const (
 	CurrentSchemaVersion = 1
 	ConfigMapName        = "install-config"
 	SchemaVersionKey     = "schema_version"
-	HandoffReadyKey      = "handoff_ready"
-	HandoffReadyValue    = "1"
 	InstallJSONKey       = "install.json"
 	CRDRevisionKey       = "crd_revision"
 	ModuleVersionKey     = "module_version"
@@ -238,9 +236,8 @@ type ServiceAccounts struct {
 }
 
 type Facts struct {
-	Config       Config
-	HandoffReady bool
-	Hash         string
+	Config Config
+	Hash   string
 
 	CRDRevision   int
 	ModuleVersion string
@@ -257,7 +254,6 @@ func ParseFacts(data map[string]string) (Facts, error) {
 	}
 	return Facts{
 		Config:        cfg,
-		HandoffReady:  data[HandoffReadyKey] == HandoffReadyValue,
 		Hash:          hash,
 		CRDRevision:   knownRevision(data[CRDRevisionKey]),
 		ModuleVersion: strings.TrimSpace(data[ModuleVersionKey]),

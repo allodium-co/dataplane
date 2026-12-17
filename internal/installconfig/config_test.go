@@ -152,7 +152,6 @@ func TestParseConfigMapAndToRenderValues(t *testing.T) {
 	}
 	parsed, err := ParseConfigMap(map[string]string{
 		SchemaVersionKey: "1",
-		HandoffReadyKey:  HandoffReadyValue,
 		InstallJSONKey:   string(raw),
 	})
 	if err != nil {
@@ -250,7 +249,6 @@ func TestK8sReaderAndLoadFile(t *testing.T) {
 	bodyToReturn, _ := json.Marshal(map[string]any{
 		"data": map[string]string{
 			SchemaVersionKey: "1",
-			HandoffReadyKey:  HandoffReadyValue,
 			InstallJSONKey:   string(raw),
 		},
 	})

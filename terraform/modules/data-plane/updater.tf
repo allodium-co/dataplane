@@ -54,6 +54,10 @@ locals {
   updater_self_digest_policy_name      = "allodium-updater-self-digest.${kubernetes_namespace.pl_updater.metadata[0].name}"
   updater_allowlist_name               = "image-digest-allowlist"
   updater_applier_service_account_name = "release-applier"
+
+  # The rules of every updater Role, as data, so that one file says what both
+  # ServiceAccounts may do and the repository's tests and live check read it too.
+  updater_rbac = jsondecode(file("${path.module}/files/updater-rbac.json"))
 }
 
 resource "kubernetes_namespace" "pl_updater" {
@@ -125,36 +129,14 @@ resource "kubernetes_role" "updater_own" {
     namespace = kubernetes_namespace.pl_updater.metadata[0].name
   }
 
-  rule {
-    api_groups = ["lakehouse.allodium.dev"]
-    resources  = ["releases", "releases/status"]
-    verbs      = ["get", "list", "watch", "create", "update", "patch", "delete"]
-  }
-
-  rule {
-    api_groups = ["lakehouse.allodium.dev"]
-    resources  = ["releaseapprovals"]
-    verbs      = ["get", "list", "watch"]
-  }
-
-  rule {
-    api_groups = [""]
-    resources  = ["events"]
-    verbs      = ["create", "patch"]
-  }
-
-  rule {
-    api_groups     = ["lakehouse.allodium.dev"]
-    resources      = ["imageallowlists"]
-    resource_names = [local.updater_allowlist_name]
-    verbs          = ["get", "update", "patch"]
-  }
-
-  rule {
-    api_groups     = [""]
-    resources      = ["configmaps"]
-    resource_names = [local.install_config_name]
-    verbs          = ["get"]
+  dynamic "rule" {
+    for_each = local.updater_rbac.verifier_updater
+    content {
+      api_groups     = rule.value.apiGroups
+      resources      = rule.value.resources
+      resource_names = try(rule.value.resourceNames, null)
+      verbs          = rule.value.verbs
+    }
   }
 }
 
@@ -177,40 +159,6 @@ resource "kubernetes_role_binding" "updater_own" {
   }
 }
 
-# Strictly read-only access to ReleaseApproval CRs for the release-applier
-# ServiceAccount; neither updater ServiceAccount may mutate admin approvals.
-resource "kubernetes_role" "updater_applier_approvals" {
-  metadata {
-    name      = "release-applier-approvals"
-    namespace = kubernetes_namespace.pl_updater.metadata[0].name
-  }
-
-  rule {
-    api_groups = ["lakehouse.allodium.dev"]
-    resources  = ["releaseapprovals"]
-    verbs      = ["get", "list", "watch"]
-  }
-}
-
-resource "kubernetes_role_binding" "updater_applier_approvals" {
-  metadata {
-    name      = "release-applier-approvals"
-    namespace = kubernetes_namespace.pl_updater.metadata[0].name
-  }
-
-  role_ref {
-    api_group = "rbac.authorization.k8s.io"
-    kind      = "Role"
-    name      = kubernetes_role.updater_applier_approvals.metadata[0].name
-  }
-
-  subject {
-    kind      = "ServiceAccount"
-    name      = local.updater_applier_service_account_name
-    namespace = kubernetes_namespace.pl_updater.metadata[0].name
-  }
-}
-
 # Strictly read-only, non-Secret inventory access in the three platform
 # namespaces so the release verifier can detect image drift and reconcile the
 # allow-list without ever reading Secrets or mutating platform workloads.
@@ -222,34 +170,14 @@ resource "kubernetes_role" "updater_readonly" {
     namespace = each.value
   }
 
-  rule {
-    api_groups = ["apps"]
-    resources  = ["deployments", "statefulsets", "daemonsets"]
-    verbs      = ["get", "list"]
-  }
-
-  rule {
-    api_groups = [""]
-    resources  = ["pods", "services", "configmaps", "persistentvolumeclaims"]
-    verbs      = ["get", "list"]
-  }
-
-  rule {
-    api_groups = ["policy"]
-    resources  = ["poddisruptionbudgets"]
-    verbs      = ["get", "list"]
-  }
-
-  rule {
-    api_groups = ["networking.k8s.io"]
-    resources  = ["ingresses"]
-    verbs      = ["get", "list"]
-  }
-
-  rule {
-    api_groups = ["batch"]
-    resources  = ["jobs", "cronjobs"]
-    verbs      = ["get", "list"]
+  dynamic "rule" {
+    for_each = local.updater_rbac.verifier_platform
+    content {
+      api_groups     = rule.value.apiGroups
+      resources      = rule.value.resources
+      resource_names = try(rule.value.resourceNames, null)
+      verbs          = rule.value.verbs
+    }
   }
 }
 
@@ -529,6 +457,14 @@ resource "kubernetes_manifest" "updater_self_digest_policy" {
     name            = "allodium-dataplane-updater"
     force_conflicts = true
   }
+
+  # The Deployment waits for these too. An upgrade that fails on one of them
+  # then leaves both on the old digest, so the updater's pod can still restart.
+  depends_on = [
+    helm_release.pl_issuer,
+    helm_release.pl_storage,
+    helm_release.pl_compute,
+  ]
 }
 
 resource "kubernetes_manifest" "updater_self_digest_policy_binding" {
@@ -540,7 +476,7 @@ resource "kubernetes_manifest" "updater_self_digest_policy_binding" {
     }
     spec = {
       policyName        = local.updater_self_digest_policy_name
-      validationActions = ["Audit", "Warn"]
+      validationActions = ["Deny"]
       matchResources = {
         namespaceSelector = {
           matchLabels = {
@@ -843,6 +779,9 @@ resource "kubernetes_deployment" "updater" {
     kubernetes_network_policy.updater_apiserver_egress,
     kubernetes_network_policy.updater_feed_egress,
     kubernetes_manifest.updater_image_digests_policy_binding,
+    # The policy names the one digest the namespace admits, so it has to carry a
+    # new image's digest before the Deployment asks for a pod with it.
+    kubernetes_manifest.updater_self_digest_policy,
     kubernetes_manifest.updater_self_digest_policy_binding,
   ]
 }

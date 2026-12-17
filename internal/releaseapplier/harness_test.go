@@ -185,7 +185,7 @@ func newHarnessWithRoot(t *testing.T, mode releasetrust.LogProofMode, configure 
 		change(&h.cfg)
 	}
 	h.restart()
-	h.writeFacts("one.example.com", installconfig.HandoffReadyValue)
+	h.writeFacts("one.example.com")
 	h.api.put(t, versionPath, map[string]any{"gitVersion": "v1.33.2-eks-1"})
 	h.allowImages(appImage)
 	return h
@@ -233,11 +233,10 @@ func installing(version string) func(*Config) {
 	return func(cfg *Config) { cfg.ReleaseVersion = version }
 }
 
-func (h *harness) writeFacts(domain, ready string) {
+func (h *harness) writeFacts(domain string) {
 	h.t.Helper()
 	h.api.put(h.t, factsPath, map[string]any{"metadata": map[string]any{"name": "install-config"}, "data": map[string]string{
 		installconfig.SchemaVersionKey: "1",
-		installconfig.HandoffReadyKey:  ready,
 		installconfig.InstallJSONKey:   `{"schemaVersion":1,"enabled":true,"domain":"` + domain + `"}`,
 		installconfig.CRDRevisionKey:   "19",
 		installconfig.ModuleVersionKey: "1.4.0",
