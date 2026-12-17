@@ -554,6 +554,10 @@ and an edited `PlatformState` does not change that.
   `<version>@<manifest digest>`. Before the applier removes what a release no
   longer has, it copies the marks to every Deployment and StatefulSet. If they
   name different releases, each gets all the names, with commas between them.
+  It removes nothing while a Deployment or StatefulSet of the new release is
+  missing or lacks the marks. The status is then `Blocked` with the reason
+  `operation_incomplete`, and the next reconcile runs the steps of the release
+  again.
   Like the other annotation, it is never on the pods and restarts nothing.
 
 **What the mark decides.** The applier reads it from the cluster, so editing the
@@ -585,20 +589,27 @@ and StatefulSets:
   release again, with all its steps and the watch period, and marks it. When the
   workloads show another version, different versions or none, this needs a `ReleaseApproval`.
   When the recorded release can no longer be installed, a newer one takes its
-  place. A release without Deployments and StatefulSets is not installed again.
+  place.
   When the record names an older release than the one that was completed here, for
   example after an old backup was restored, the mark refuses that install: the
   status is `Blocked` with the reason `point_of_no_return`.
+- No Deployment or StatefulSet of the platform exists, for example because
+  somebody deleted them all: the applier reads the recorded release from the feed.
+  When that release has none, this is fine. Otherwise the status is `Blocked`
+  with the reason `approval_missing`. Create a `ReleaseApproval` for the recorded
+  release, and the applier installs it again. While the feed cannot
+  be read, the status is not `Idle` either.
 - A workload runs a newer version than the recorded one although a workload
   carries the mark of the recorded release, or workloads are marked but the record
   names no release: when there is nothing newer to install, the applier shows
   `Blocked` with the reason `record_contradicted` and changes nothing.
 
-In both `Blocked` cases, restore the record (see "Restoring a backup" below), so
+When the reason is `point_of_no_return` or `record_contradicted`, restore the record (see "Restoring a backup" below), so
 that `status.applied` names the release that runs.
 
 So when the applier is `Idle` and records a release, a workload carries the mark
 of that release, no update is left open, and no workload shows a newer version.
+Only a release without Deployments and StatefulSets carries no mark.
 
 **An older release by hand.** When the `PlatformState` is intact, the applier
 never installs a release with a lower version than the applied one, also not
@@ -631,7 +642,13 @@ one, unless the policy is `manual`, `release_version` names it, and a
   stays `Idle`, so this does not look like a problem. When an expected update does
   not come, compare the recorded sequence with the one of the recorded release.
 - A workload without a version label does not count as newer than the record, so
-  `record_contradicted` does not notice it.
+  `record_contradicted` does not notice it. When the workloads carry the marks of
+  two releases, an edited record can then name the older one while the status is
+  `Idle`. Nothing is installed, and the older release stays refused.
+- On a first install, a migration that cannot be undone can run before the first
+  Deployment or StatefulSet exists. Then only its Job carries the mark. When that
+  Job has expired, the release is no longer offered and the record is emptied, an
+  older release can be installed over the migration.
 - When a completion keeps older marks, because another version still runs or no
   workload shows a version, a later failed update is not rolled back by itself.
 - Whoever gets around the same rule can also make the applier mark a release
@@ -644,7 +661,9 @@ one, unless the policy is `manual`, `release_version` names it, and a
 - An edited record can show a half-installed release as applied, with the status
   `Idle`. `status.drift` then names the objects that differ. It does not name
   steps that were skipped: **the status can be `Idle` and the drift empty although
-  a migration never ran.** See "Checking that a migration ran" below.
+  a migration never ran.** See "Checking that a migration ran" below. It also does
+  not name objects that an adoption had not taken over yet. The next update or
+  change of settings is then `Blocked` with the reason `not_adopted`.
 - Run one replica of the applier. The lock that keeps a second one out is part of
   the `PlatformState`. If someone forges it and two appliers run at once, one may
   overwrite a mark of the other. This case is not tested.

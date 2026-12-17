@@ -13,6 +13,7 @@ const chartLabel = releaseverifier.ChartLabel
 var chartVersion = releaseverifier.ChartVersion
 
 type runningVersions struct {
+	workloads int
 	ascending []string
 	origins   []string
 }
@@ -22,7 +23,7 @@ func (s *session) runningVersions(ctx context.Context) (runningVersions, error) 
 	if err != nil {
 		return runningVersions{}, err
 	}
-	var running runningVersions
+	running := runningVersions{workloads: len(workloads)}
 	for _, workload := range workloads {
 		if version, shown := chartVersion(text(workload.live, "metadata", "labels", chartLabel)); shown {
 			running.ascending = append(running.ascending, version)
@@ -86,6 +87,9 @@ func (v runningVersions) areAllAtLeast(version string) bool {
 }
 
 func (v runningVersions) String() string {
+	if v.workloads == 0 {
+		return "no Deployment or StatefulSet of the platform exists"
+	}
 	if len(v.ascending) == 0 {
 		return "no running workload shows a release version"
 	}

@@ -62,7 +62,7 @@ func claimAppliedAndBegun(status *releaseapplier.PlatformStatus, claimed release
 func (h *applierHarness) editStatus(change func(status *releaseapplier.PlatformStatus)) {
 	h.t.Helper()
 	state, found := h.findState()
-	if !found || state.Status.Applied == nil {
+	if !found || (state.Status.Applied == nil && state.Status.Operation == nil) {
 		h.t.Fatal("the forgery needs a real install to start from")
 	}
 	change(&state.Status)

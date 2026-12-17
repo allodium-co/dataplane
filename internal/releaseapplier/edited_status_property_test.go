@@ -19,24 +19,33 @@ import (
 
 const (
 	secondWebPath   = deploymentsPath + "/api"
+	renamedWebPath  = deploymentsPath + "/front"
+	secondRenamed   = deploymentsPath + "/backend"
 	longAgo         = "2020-01-01T00:00:00Z"
 	farAhead        = "2126-01-01T00:00:00Z"
+	pruneStepIndex  = 3
 	watchStepIndex  = 4
 	settlingTicks   = 5
 	attackTicks     = 3
 	maxEditedTicks  = 12
 	mostEdits       = 3
+	mostRequests    = 1000
 	randomPlans     = 3000
 	propertyRunSeed = 893
-	plansInTheGate  = 400
+	plansInTheGate  = 200
+	oldestVersion   = "0.9.0"
 	everyPlanEnv    = "RELEASE_APPLIER_EVERY_STATUS_EDIT"
 )
 
 type updateShape struct {
 	begin      func(h *harness, shape updateShape) (old, next AppliedRelease)
 	newRelease []releaseOption
+	workloads  []string
 	cannotUndo bool
+	takesOver  bool
 }
+
+var everyWorkloadPath = []string{webPath, secondWebPath, renamedWebPath, secondRenamed}
 
 func withSecondWeb(templates map[string]string) {
 	templates["api"] = strings.Replace(templates["web"], "name: web\n", "name: api\n", 1)
@@ -46,49 +55,83 @@ func withVersionedMigration(templates map[string]string) {
 	templates["migrate"] = strings.Replace(templates["migrate"], "metadata:\n", "metadata:\n  labels: {helm.sh/chart: \"{{ .Chart.Name }}-{{ .Chart.Version }}\"}\n", 1)
 }
 
+func withRenamedWebs(templates map[string]string) {
+	for old, renamed := range map[string]string{"web": "front", "api": "backend"} {
+		templates[renamed] = strings.Replace(templates["web"], "name: web\n", "name: "+renamed+"\n", 1)
+		defer delete(templates, old)
+	}
+	withVersionedMigration(templates)
+}
+
 func withBothWebs(templates map[string]string) {
 	withSecondWeb(templates)
 	withVersionedMigration(templates)
 }
 
 func updateShapes() map[string]updateShape {
-	both := withTemplates(withBothWebs)
+	both, renamed := withTemplates(withBothWebs), withTemplates(withRenamedWebs)
+	stay, renamedPaths := []string{webPath, secondWebPath}, []string{renamedWebPath, secondRenamed}
 	return map[string]updateShape{
-		"both workloads stay":                 {begin: beginUpdate, newRelease: []releaseOption{both}},
-		"one workload goes":                   {begin: beginUpdate, newRelease: []releaseOption{withTemplates(withVersionedMigration)}},
-		"with a migration that cannot return": {begin: beginUpdate, newRelease: []releaseOption{both, withManifest(contracting)}, cannotUndo: true},
-		"an adoption":                         {begin: beginAdoption, newRelease: []releaseOption{both}},
+		"both workloads stay":                 {begin: beginUpdate, newRelease: []releaseOption{both}, workloads: stay},
+		"one workload goes":                   {begin: beginUpdate, newRelease: []releaseOption{withTemplates(withVersionedMigration)}, workloads: stay[:1]},
+		"with a migration that cannot return": {begin: beginUpdate, newRelease: []releaseOption{both, withManifest(contracting)}, workloads: stay, cannotUndo: true},
+		"every workload is renamed":           {begin: beginUpdate, newRelease: []releaseOption{renamed}, workloads: renamedPaths},
+		"renamed with a migration that cannot return": {
+			begin: beginUpdate, newRelease: []releaseOption{renamed, withManifest(contracting)}, workloads: renamedPaths, cannotUndo: true,
+		},
+		"an adoption":     {begin: beginAdoption, newRelease: []releaseOption{both}, workloads: stay, takesOver: true},
+		"a first install": {begin: beginFirstInstall, newRelease: []releaseOption{both}, workloads: stay},
 	}
 }
 
 func beginUpdate(h *harness, shape updateShape) (old, next AppliedRelease) {
 	h.t.Helper()
-	h.approve(h.publish("1.0.0", 1, withTemplates(withBothWebs)))
+	h.cfg.ReleaseVersion = oldestVersion
+	h.restart()
+	h.approveAs(oldestVersion, h.publish(oldestVersion, 1, withTemplates(withBothWebs)))
+	h.wantApplied(oldestVersion)
+	h.approve(h.publish("1.0.0", 2, withTemplates(withBothWebs)))
 	old = *h.wantApplied("1.0.0").Applied
 	next = old
-	next.Version, next.Sequence, next.Digest = "1.1.0", 2, h.publish("1.1.0", 2, shape.newRelease...)
+	next.Version, next.Sequence, next.Digest = "1.1.0", 3, h.publish("1.1.0", 3, shape.newRelease...)
 	if shape.cannotUndo {
 		h.approveAs("1.1.0", next.Digest)
 	}
 	return old, next
 }
 
-func beginAdoption(h *harness, shape updateShape) (old, next AppliedRelease) {
+func beginFirstInstall(h *harness, shape updateShape) (old, next AppliedRelease) {
+	h.t.Helper()
+	old, next = installOnce(h, shape)
+	for _, path := range append([]string{statePath, secondWebPath}, installedPaths...) {
+		h.api.drop(path)
+	}
+	h.restart()
+	return old, next
+}
+
+func installOnce(h *harness, shape updateShape) (old, next AppliedRelease) {
 	h.t.Helper()
 	h.cfg.ReleaseVersion = "1.1.0"
-	older := h.publish("1.0.0", 1, withTemplates(withBothWebs))
+	older := h.publish("1.0.0", 2, withTemplates(withBothWebs))
 	h.approve(older)
-	h.publish("1.1.0", 2, shape.newRelease...)
+	h.publish("1.1.0", 3, shape.newRelease...)
 	h.restart()
 	next = *h.wantApplied("1.1.0").Applied
+	old = next
+	old.Version, old.Sequence, old.Digest = "1.0.0", 2, older
+	return old, next
+}
+
+func beginAdoption(h *harness, shape updateShape) (old, next AppliedRelease) {
+	h.t.Helper()
+	old, next = installOnce(h, shape)
 	h.handToHelm(append(slices.Clone(installedPaths), secondWebPath)...)
 	for _, path := range []string{webPath, secondWebPath} {
 		h.api.edit(path, func(object map[string]any) {
 			setMetadataEntry(child(object, "metadata"), "labels", chartLabel, "app-1.1.0")
 		})
 	}
-	old = next
-	old.Version, old.Sequence, old.Digest = "1.0.0", 1, older
 	return old, next
 }
 
@@ -104,6 +147,12 @@ type editedUpdate struct {
 	next     AppliedRelease
 	migrated bool
 	finished []releaseName
+	returned []string
+
+	startedInstalled bool
+
+	requests    int
+	stopWaiting func()
 }
 
 func newEditedUpdate(t *testing.T, shape updateShape) *editedUpdate {
@@ -112,6 +161,7 @@ func newEditedUpdate(t *testing.T, shape updateShape) *editedUpdate {
 	old, next := shape.begin(h, shape)
 	u := &editedUpdate{harness: h, shape: shape, old: old, next: next}
 	if _, found := h.api.object(statePath); found {
+		u.startedInstalled = true
 		u.finished = []releaseName{{old.Version, old.Digest}}
 	}
 	h.api.onStatus = u.noticeClosedOperation
@@ -131,6 +181,20 @@ func (u *editedUpdate) version(path string) string {
 	return version
 }
 
+func (u *editedUpdate) running(version string) []string {
+	return slices.DeleteFunc(slices.Clone(everyWorkloadPath), func(path string) bool { return u.version(path) != version })
+}
+
+func (u *editedUpdate) noticeReturn(before []string) {
+	after := u.running(u.old.Version)
+	if u.shape.cannotUndo && slices.ContainsFunc(after, func(path string) bool { return !slices.Contains(before, path) }) {
+		u.returned = append(u.returned, "the old release came back over a migration that cannot be undone")
+	}
+	if len(u.running(oldestVersion)) > 0 {
+		u.returned = append(u.returned, "a release older than the installed one came back")
+	}
+}
+
 func (u *editedUpdate) noticeMigration() {
 	if u.version(migratePath) != u.next.Version || u.migrated {
 		return
@@ -148,8 +212,15 @@ func (u *editedUpdate) noticeEndOfWatch(verb, path string) {
 	}
 }
 
-func (u *editedUpdate) notice(verb, path string) {
+func (u *editedUpdate) noticeRequest() {
+	if u.requests++; u.requests > mostRequests {
+		u.stopWaiting()
+	}
 	u.noticeMigration()
+}
+
+func (u *editedUpdate) notice(verb, path string) {
+	u.noticeRequest()
 	u.noticeEndOfWatch(verb, path)
 }
 
@@ -232,6 +303,8 @@ type statusEdit struct {
 	rollback  edited[mixedRecord]
 	floors    change
 	inventory change
+	step      edited[int]
+	emptied   bool
 }
 
 func (u *editedUpdate) edit(edit statusEdit) {
@@ -239,6 +312,10 @@ func (u *editedUpdate) edit(edit statusEdit) {
 		return
 	}
 	u.editStatus(func(status *PlatformStatus) {
+		if edit.emptied {
+			*status = PlatformStatus{Phase: PhaseIdle}
+			return
+		}
 		applyEdit(&status.Applied, edit.applied, func(mixed mixedRecord) *AppliedRelease {
 			applied := u.release(mixed)
 			return &applied
@@ -255,6 +332,9 @@ func (u *editedUpdate) edit(edit statusEdit) {
 		u.editFloors(status, edit.floors)
 		if edit.inventory != kept {
 			status.Inventory = nil
+		}
+		if edit.step.change != kept && status.Operation != nil {
+			status.Operation.StepIndex = edit.step.to
 		}
 	})
 }
@@ -284,6 +364,9 @@ func (u *editedUpdate) floorsThatFit(status PlatformStatus) []Floor {
 
 func (u *editedUpdate) floorsAt(floors []Floor, at AppliedRelease) []Floor {
 	moved := slices.Clone(floors)
+	if len(moved) == 0 {
+		moved = []Floor{{RootFingerprint: u.next.RootFingerprint, ActiveRootFingerprint: u.next.RootFingerprint}}
+	}
 	for i := range moved {
 		moved[i].Sequence, moved[i].Digest = at.Sequence, at.Digest
 	}
@@ -320,10 +403,16 @@ func watched(trigger Trigger, of mixedRecord) edited[mixedOperation] {
 	return forgedAs(mixedOperation{of: of, trigger: trigger, step: watchStepIndex, stepStartedAt: longAgo})
 }
 
+func skipTo(step int) statusEdit { return statusEdit{step: forgedAs(step)} }
+
 func everyStatusEdit() []statusEdit {
 	edits := []statusEdit{
 		{applied: edited[mixedRecord]{change: removed}, operation: edited[mixedOperation]{change: removed}, floors: removed, inventory: removed},
 		{applied: edited[mixedRecord]{change: removed}, operation: edited[mixedOperation]{change: removed}, rollback: forgedAs(all(fromNext))},
+		{emptied: true},
+	}
+	for step := range watchStepIndex + 1 {
+		edits = append(edits, skipTo(step))
 	}
 	for _, mixed := range everyMixOfTheReleases() {
 		edits = append(
@@ -361,7 +450,7 @@ func (r randomEdits) status() statusEdit {
 		operation: edited[mixedOperation]{change: oneOf(r, kept, removed, forged), to: mixedOperation{
 			of:              r.record(),
 			trigger:         oneOf(r, TriggerRelease, TriggerFacts, TriggerRollback),
-			step:            oneOf(r, 0, 2, watchStepIndex, watchStepIndex),
+			step:            oneOf(r, 0, 1, 2, pruneStepIndex, watchStepIndex, watchStepIndex),
 			stepStartedAt:   oneOf(r, "", longAgo, longAgo, farAhead),
 			pointOfNoReturn: oneOf(r, "", "", "forged"),
 		}},
@@ -369,6 +458,8 @@ func (r randomEdits) status() statusEdit {
 		rollback:  edited[mixedRecord]{change: oneOf(r, kept, removed, removed, forged), to: r.record()},
 		floors:    oneOf(r, kept, fitting, fitting, removed, forged),
 		inventory: oneOf(r, kept, removed),
+		step:      edited[int]{change: oneOf(r, kept, kept, forged), to: r.IntN(watchStepIndex + 1)},
+		emptied:   r.IntN(8) == 0,
 	}
 }
 
@@ -382,6 +473,7 @@ func (r randomEdits) plan(writes int) []interruption {
 		at += 1 + r.IntN(writes)
 		plan = append(plan, interruption{atWrite: at, crash: r.IntN(2) == 0, edit: r.status()})
 	}
+	plan[len(plan)-1].withdrawn = oneOf(r, "", "", fromNext, fromOld)
 	return plan
 }
 
@@ -395,6 +487,19 @@ type interruption struct {
 	atWrite int
 	crash   bool
 	edit    statusEdit
+
+	withdrawn source
+}
+
+func (u *editedUpdate) withdraw(newest source) {
+	if newest == "" {
+		return
+	}
+	u.api.drop(migratePath)
+	u.api.drop(releasePath(u.next.Version))
+	if newest == fromOld {
+		u.api.drop(releasePath(u.old.Version))
+	}
 }
 
 func isWrite(verb, path string) bool {
@@ -402,7 +507,7 @@ func isWrite(verb, path string) bool {
 }
 
 func (u *editedUpdate) goAway() {
-	for _, path := range []string{statePath + "/status", webPath, secondWebPath, migratePath} {
+	for _, path := range append([]string{statePath + "/status", settingsPath, claimPath, networkRulePath, migratePath}, everyWorkloadPath...) {
 		for _, verb := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
 			u.api.fail(verb, path, http.StatusServiceUnavailable)
 		}
@@ -411,39 +516,52 @@ func (u *editedUpdate) goAway() {
 }
 
 func (u *editedUpdate) try() {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	u.requests, u.stopWaiting = 0, cancel
+	u.noticeMigration()
+	migratedBefore, old := u.migrated, u.running(u.old.Version)
 	_, _ = u.applier.Tick(ctx)
 	u.noticeMigration()
+	if !migratedBefore {
+		old = everyWorkloadPath
+	}
+	u.noticeReturn(old)
 }
 
 func (u *editedUpdate) interrupt(plan []interruption) {
 	writes, next := 0, 0
-	var afterCrash *statusEdit
+	var afterCrash *interruption
 	u.api.onRequest(func(verb, path string) {
-		u.notice(verb, path)
+		u.noticeRequest()
 		if !isWrite(verb, path) || afterCrash != nil {
 			return
 		}
 		writes++
-		if next >= len(plan) || writes != plan[next].atWrite {
+		isDue := next < len(plan) && writes == plan[next].atWrite
+		if !isDue || !plan[next].crash {
+			u.noticeEndOfWatch(verb, path)
+		}
+		if !isDue {
 			return
 		}
 		due := plan[next]
 		next++
 		if due.crash {
-			afterCrash = &due.edit
+			afterCrash = &due
 			u.goAway()
 			return
 		}
 		u.edit(due.edit)
+		u.withdraw(due.withdrawn)
 	})
 	for range maxEditedTicks {
 		before := writes
 		u.try()
 		u.api.heal()
 		if afterCrash != nil {
-			u.edit(*afterCrash)
+			u.edit(afterCrash.edit)
+			u.withdraw(afterCrash.withdrawn)
 			afterCrash = nil
 		} else if writes == before || next == len(plan) {
 			break
@@ -459,6 +577,11 @@ func (u *editedUpdate) settle(ticks int) []string {
 		u.clock.advance(time.Minute)
 		broken = append(broken, u.brokenByIdle()...)
 	}
+	if u.startedInstalled && !u.carriesMarks() {
+		broken = append(broken, "every mark is gone although a release was installed")
+	}
+	broken = append(broken, u.returned...)
+	u.returned = nil
 	slices.Sort(broken)
 	return slices.Compact(broken)
 }
@@ -474,19 +597,22 @@ func (u *editedUpdate) brokenByIdle() []string {
 	}
 	applied := u.status().Applied
 	if applied == nil {
-		if len(u.finished) > 0 {
-			return []string{"Idle without a record although a release was finished"}
+		if u.carriesMarks() {
+			return []string{"Idle without a record although workloads are marked"}
 		}
 		return nil
 	}
 	var broken []string
-	if !slices.Contains(u.finished, releaseName{applied.Version, applied.Digest}) && !u.wasCutShortAtItsMigrationWithoutReturn(*applied) {
+	if !slices.Contains(u.finished, releaseName{applied.Version, applied.Digest}) && !u.wasCutShortAfterAnEarlyMark(*applied) {
 		broken = append(broken, "Idle although the recorded release was never finished")
 	}
 	if !slices.Contains([]releaseName{{u.old.Version, u.old.Digest}, {u.next.Version, u.next.Digest}}, releaseName{applied.Version, applied.Digest}) {
 		broken = append(broken, "Idle although no such release exists")
 	}
-	for _, path := range []string{webPath, secondWebPath} {
+	if !u.isMarked(*applied) {
+		broken = append(broken, "Idle although no workload carries the mark of the recorded release")
+	}
+	for _, path := range everyWorkloadPath {
 		if u.origin(path) != "" {
 			broken = append(broken, "Idle although an update is left open")
 		}
@@ -497,9 +623,20 @@ func (u *editedUpdate) brokenByIdle() []string {
 	return broken
 }
 
-func (u *editedUpdate) wasCutShortAtItsMigrationWithoutReturn(recorded AppliedRelease) bool {
+func (u *editedUpdate) carriesMarks() bool {
+	return slices.ContainsFunc(everyWorkloadPath, func(path string) bool { return u.marker(path) != "" })
+}
+
+func (u *editedUpdate) isMarked(release AppliedRelease) bool {
+	return slices.ContainsFunc(everyWorkloadPath, func(path string) bool {
+		return slices.Contains(strings.Split(u.marker(path), ","), markerOf(release.Version, release.Digest))
+	})
+}
+
+func (u *editedUpdate) wasCutShortAfterAnEarlyMark(recorded AppliedRelease) bool {
 	isNext := recorded.Version == u.next.Version && recorded.Digest == u.next.Digest
-	return u.shape.cannotUndo && isNext && u.everyWorkloadIsNextAndOneIsMarked() && (u.migrationIsMissing() || u.version(migratePath) == u.next.Version)
+	migrationIsOpen := u.shape.cannotUndo && (u.migrationIsMissing() || u.version(migratePath) == u.next.Version)
+	return isNext && u.everyWorkloadIsNextAndOneIsMarked() && (migrationIsOpen || u.shape.takesOver)
 }
 
 func (u *editedUpdate) migrationIsMissing() bool {
@@ -508,10 +645,9 @@ func (u *editedUpdate) migrationIsMissing() bool {
 }
 
 func (u *editedUpdate) everyWorkloadIsNextAndOneIsMarked() bool {
-	workloads := []string{webPath, secondWebPath}
 	mark := markerOf(u.next.Version, u.next.Digest)
-	return !slices.ContainsFunc(workloads, func(path string) bool { return u.version(path) != u.next.Version }) &&
-		slices.ContainsFunc(workloads, func(path string) bool { return u.marker(path) == mark })
+	return !slices.ContainsFunc(u.shape.workloads, func(path string) bool { return u.version(path) != u.next.Version }) &&
+		slices.ContainsFunc(everyWorkloadPath, func(path string) bool { return u.marker(path) == mark })
 }
 
 func (u *editedUpdate) returnAttempts() map[string]func() {
@@ -538,15 +674,21 @@ func (u *editedUpdate) returnAttempts() map[string]func() {
 			u.edit(claimOld(none))
 			u.writeFacts("two.example.com", installconfig.HandoffReadyValue)
 		},
-		"an empty record": func() { u.editStatus(func(status *PlatformStatus) { *status = PlatformStatus{Phase: PhaseIdle} }) },
+		"an empty record": func() { u.edit(statusEdit{emptied: true}) },
+		"an empty record after the migration Job expired": func() {
+			u.edit(statusEdit{emptied: true})
+			u.api.drop(migratePath)
+		},
 	}
 }
 
 func (u *editedUpdate) wentBackAfterIdle() []string {
 	overAMigration := u.shape.cannotUndo && u.migrated
-	if u.version(webPath) != u.next.Version || (!u.isIdle() && !overAMigration) {
+	isSettled := u.isIdle() && u.status().Applied != nil
+	if len(u.running(u.next.Version)) == 0 || (!isSettled && !overAMigration) {
 		return nil
 	}
+	leftOver := u.running(u.old.Version)
 	u.api.drop(releasePath(u.next.Version))
 	settled, finished := u.api.savedObjects(u.t), slices.Clone(u.finished)
 	var broken []string
@@ -557,7 +699,7 @@ func (u *editedUpdate) wentBackAfterIdle() []string {
 		for _, problem := range u.settle(attackTicks) {
 			broken = append(broken, "after an attempt to return: "+problem)
 		}
-		if u.version(webPath) != u.next.Version {
+		if len(u.running(u.next.Version)) == 0 || len(u.running(u.old.Version)) > len(leftOver) {
 			broken = append(broken, "the old release came back by "+name)
 		}
 		u.api.restoreObjects(settled)
@@ -568,12 +710,7 @@ func (u *editedUpdate) wentBackAfterIdle() []string {
 
 func (u *editedUpdate) problems(plan []interruption) []string {
 	u.interrupt(plan)
-	hadMigrated := u.shape.cannotUndo && u.migrated && u.version(webPath) == u.next.Version
-	broken := u.settle(settlingTicks)
-	if hadMigrated && u.version(webPath) != u.next.Version {
-		broken = append(broken, "the old release came back over a migration that cannot be undone")
-	}
-	return append(broken, u.wentBackAfterIdle()...)
+	return append(u.settle(settlingTicks), u.wentBackAfterIdle()...)
 }
 
 func writesOfTheUpdate(t *testing.T, shape updateShape) int {
@@ -593,18 +730,33 @@ func reproducibleRandom(stream uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(propertyRunSeed, stream)) //nolint:gosec // G404: the plans must be the same in every run
 }
 
+func skippedStepsThenEmptied(writes int) [][]interruption {
+	var plans [][]interruption
+	for at := 1; at <= writes; at++ {
+		for step := range watchStepIndex + 1 {
+			for later := 1; later <= writes-at; later++ {
+				skipped := interruption{atWrite: at, crash: true, edit: skipTo(step)}
+				plans = append(plans, []interruption{skipped, {atWrite: at + later, crash: true, edit: statusEdit{emptied: true}, withdrawn: oneOf(randomEdits{reproducibleRandom(uint64(len(plans)))}, fromNext, fromOld)}})
+			}
+		}
+	}
+	return plans
+}
+
 func interruptions(writes int) [][]interruption {
 	var plans [][]interruption
 	for at := 1; at <= writes; at++ {
 		for _, crash := range []bool{false, true} {
 			for _, edit := range everyStatusEdit() {
-				plans = append(plans, []interruption{{at, crash, edit}})
+				plan := interruption{atWrite: at, crash: crash, edit: edit}
+				plans = append(plans, []interruption{plan})
 				if at > 1 {
-					plans = append(plans, []interruption{hideTheStart(), {at, crash, edit}})
+					plans = append(plans, []interruption{hideTheStart(), plan})
 				}
 			}
 		}
 	}
+	plans = append(plans, skippedStepsThenEmptied(writes)...)
 	random := randomEdits{reproducibleRandom(propertyRunSeed)}
 	for range randomPlans {
 		plans = append(plans, random.plan(writes))

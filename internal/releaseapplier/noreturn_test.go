@@ -1,6 +1,7 @@
 package releaseapplier
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strings"
@@ -806,5 +807,164 @@ func TestCompletionRecordsTheSignedRelease(t *testing.T) {
 	status := u.wantApplied("1.1.0")
 	if applied := status.Applied; applied.Sequence != 2 || applied.Channel != string(release.ChannelStable) || status.Floors[0].Sequence != 2 {
 		t.Errorf("applied = %+v floors = %+v, want what the feed signed for 1.1.0", applied, status.Floors)
+	}
+}
+
+func withOnly(name string) releaseOption {
+	return withTemplates(func(templates map[string]string) {
+		templates[name] = strings.Replace(templates["web"], "name: web\n", "name: "+name+"\n", 1)
+		delete(templates, "web")
+	})
+}
+
+func (h *harness) skipToPruneAndCrashAfterIt() {
+	h.t.Helper()
+	h.editStatus(func(status *PlatformStatus) { status.Operation.StepIndex = pruneStepIndex })
+	h.api.onRequest(func(verb, path string) {
+		if verb == http.MethodDelete && path == webPath {
+			h.api.fail(http.MethodPut, statePath+"/status", http.StatusServiceUnavailable)
+		}
+	})
+	ctx, cancel := context.WithTimeout(h.t.Context(), 20*time.Second)
+	defer cancel()
+	_, _ = h.applier.Tick(ctx)
+	h.api.onRequest(nil)
+	h.api.heal()
+}
+
+func (h *harness) emptyTheRecord() {
+	h.editStatus(func(status *PlatformStatus) { *status = PlatformStatus{Phase: PhaseIdle} })
+}
+
+func TestSkippedStepsDoNotPruneTheLastMark(t *testing.T) {
+	t.Parallel()
+	t.Run("of a completed release", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		h.publish("1.0.0", 1)
+		h.wantApplied("1.0.0")
+		completed := h.publish("1.1.0", 2)
+		h.wantApplied("1.1.0")
+		h.publish("1.2.0", 3, withOnly("front"))
+		h.crashOn(http.MethodPatch, deploymentsPath+"/front")
+		h.skipToPruneAndCrashAfterIt()
+		h.wantMarkers(map[string]string{webPath: markerOf("1.1.0", completed)})
+		h.emptyTheRecord()
+		h.api.drop(releasePath("1.1.0"))
+		h.api.drop(releasePath("1.2.0"))
+		for range 2 {
+			h.wantBlocked(ReasonPointOfNoReturn)
+		}
+		h.wantStillRunning("1.1.0")
+	})
+	t.Run("of a migration whose Job expires", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		h.approve(h.publish("1.0.0", 1))
+		h.wantApplied("1.0.0")
+		next := h.publish("1.1.0", 2, withOnly("front"), withManifest(contracting))
+		h.approveAs("1.1.0", next)
+		h.crashOn(http.MethodPatch, deploymentsPath+"/front")
+		h.editStatus(func(status *PlatformStatus) { status.Operation.StepIndex = 1 })
+		h.api.drop(migratePath)
+		h.crashOn(http.MethodPost, jobsPath)
+		h.wantMarkers(map[string]string{webPath: markerOf("1.1.0", next)})
+		h.skipToPruneAndCrashAfterIt()
+		h.emptyTheRecord()
+		h.api.drop(releasePath("1.1.0"))
+		h.api.forgetWrites()
+		for range 2 {
+			h.wantBlocked(ReasonPointOfNoReturn)
+		}
+		h.wantNoPlatformWrites()
+	})
+}
+
+func TestUpdateGoesOnAfterAPruneThatMissedAWorkload(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.publish("1.0.0", 1)
+	h.wantApplied("1.0.0")
+	digest := h.publish("1.1.0", 2, withOnly("front"))
+	h.crashOn(http.MethodPatch, deploymentsPath+"/front")
+	h.editStatus(func(status *PlatformStatus) { status.Operation.StepIndex = pruneStepIndex })
+	status := h.wantBlocked(ReasonOperationIncomplete)
+	if !strings.Contains(status.Message, "front") || !strings.Contains(status.Message, "again") {
+		t.Errorf("message = %q, want it to name the missing workload and what happens next", status.Message)
+	}
+	h.wantWritten("DELETE "+webPath, false)
+	h.wantApplied("1.1.0")
+	h.wantMarkers(map[string]string{deploymentsPath + "/front": markerOf("1.1.0", digest)})
+	if _, found := h.api.object(webPath); found {
+		t.Error("web is still there, want it removed once front exists")
+	}
+}
+
+func TestReleaseWithoutItsWorkloadsIsNotFinished(t *testing.T) {
+	t.Parallel()
+	t.Run("claimed before the first write of a first install", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		digest := h.publish("1.0.0", 1)
+		h.crashOn(http.MethodPatch, settingsPath)
+		root := string(release.DigestBytes(h.cfg.PinnedRoot))
+		h.editStatus(func(status *PlatformStatus) {
+			status.Applied = &AppliedRelease{Version: "1.0.0", Sequence: 1, Digest: digest, Channel: "stable", RootFingerprint: root, ConfigHash: status.Operation.ConfigHash, AppliedAt: longAgo}
+			status.Operation = nil
+			status.Floors = []Floor{{RootFingerprint: root, ActiveRootFingerprint: root, Sequence: 1, Digest: digest}}
+		})
+		for range 2 {
+			h.wantBlocked(ReasonApprovalMissing)
+		}
+		h.wantNoPlatformWrites()
+		h.approve(digest)
+		h.wantApplied("1.0.0")
+		h.wantMarkers(map[string]string{webPath: markerOf("1.0.0", digest)})
+	})
+	t.Run("in a feed that cannot be read", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		h.publish("1.0.0", 1)
+		h.wantApplied("1.0.0")
+		h.api.drop(webPath)
+		h.restart()
+		h.feed.unreachable = true
+		if status := h.tick(); status.Phase == PhaseIdle {
+			t.Errorf("status = %s/%s, want nothing settled while no workload exists", status.Phase, status.Reason)
+		}
+	})
+	t.Run("which it never had", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		h.publish("1.0.0", 1, withTemplates(func(templates map[string]string) { delete(templates, "web") }))
+		h.wantApplied("1.0.0")
+		h.restart()
+		h.api.forgetWrites()
+		h.wantApplied("1.0.0")
+		h.wantNoPlatformWrites()
+	})
+}
+
+func TestNothingIsPrunedWhileANewWorkloadLacksTheMark(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.publish("1.0.0", 1)
+	mark := markerOf("1.0.0", h.wantApplied("1.0.0").Applied.Digest)
+	for name, carried := range map[string]string{"with it": mark, "without it": "", "with another": markerOf("1.0.0", digestOf("a"))} {
+		h.api.put(t, dbPath, releaseWorkload("1.0.0", releaseverifier.OwnerLabelValue))
+		h.mark(dbPath, mark)
+		h.unmark(webPath)
+		if carried != "" {
+			h.mark(webPath, carried)
+		}
+		s := &session{Applier: h.applier, state: PlatformState{Status: PlatformStatus{Operation: &Operation{Version: "1.0.0", StepIndex: pruneStepIndex}}}}
+		rendered := []releaseverifier.RenderedObject{{APIVersion: "apps/v1", Kind: "Deployment", Namespace: computeNamespace, Name: "web"}}
+		err := s.startOverUnlessKept(t.Context(), rendered)
+		if kept := err == nil; kept != (carried == mark) {
+			t.Errorf("%s: startOverUnlessKept = %v", name, err)
+		}
+		if startsOver := s.state.Status.Operation.StepIndex == 0; startsOver == (err == nil) {
+			t.Errorf("%s: step = %d after %v", name, s.state.Status.Operation.StepIndex, err)
+		}
 	}
 }

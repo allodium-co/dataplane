@@ -54,11 +54,19 @@ func (s *session) finishUpdateLeftOpen(ctx context.Context, sel selection) (outc
 
 func (s *session) workloadsShowFinished(ctx context.Context, recorded AppliedRelease) (bool, error) {
 	workloads, err := s.listOwned(ctx, deploymentType, statefulSetType)
-	if err != nil || len(workloads) == 0 {
-		return true, err
+	if err != nil {
+		return false, err
+	}
+	if len(workloads) == 0 {
+		return s.rendersNoWorkload(ctx, recorded), nil
 	}
 	leftOpen := slices.ContainsFunc(workloads, func(workload ownedObject) bool { return workload.annotation(OriginAnnotation) != "" })
 	return !leftOpen && slices.ContainsFunc(workloads, func(workload ownedObject) bool { return workload.isMarkedWith(recorded) }), nil
+}
+
+func (s *session) rendersNoWorkload(ctx context.Context, recorded AppliedRelease) bool {
+	objects, known := s.appliedObjects(ctx, recorded)
+	return known && len(everyWorkload(objects)) == 0
 }
 
 func (s *session) checkRecordFitsWorkloads(ctx context.Context, applied *AppliedRelease) error {

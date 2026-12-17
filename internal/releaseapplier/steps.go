@@ -163,6 +163,10 @@ func stepTimeout(step release.Step) time.Duration {
 	return time.Duration(step.TimeoutSeconds) * time.Second
 }
 
+func everyWorkload(objects []releaseverifier.RenderedObject) []objectKey {
+	return scalableKeys(objects, func(releaseverifier.RenderedObject) bool { return true })
+}
+
 func scalableKeys(objects []releaseverifier.RenderedObject, include func(releaseverifier.RenderedObject) bool) []objectKey {
 	var keys []objectKey
 	for _, obj := range objects {
