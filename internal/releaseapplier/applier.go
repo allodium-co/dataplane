@@ -343,7 +343,7 @@ func (s *session) reconcileWithoutCandidates(ctx context.Context, filter release
 		return s.failedOutcome(), nil
 	}
 	if !found && refusal == nil {
-		return s.idle(ctx, filter.idleMessage(s.state.Status.Applied, sel.whyNamedIsBlocked)), nil
+		return s.idleOrContradicted(ctx, filter.idleMessage(s.state.Status.Applied, sel.whyNamedIsBlocked))
 	}
 	if refusal == nil {
 		return s.execute(ctx, next)
@@ -399,6 +399,14 @@ func (s *session) releaseFilter() releaseFilter {
 		maxAge:         s.cfg.ReleaseMaxAge,
 		now:            s.cfg.Now(),
 	}
+}
+
+func (s *session) idleOrContradicted(ctx context.Context, message string) (outcome, error) {
+	result := s.idle(ctx, message)
+	if err := s.checkRecordFitsWorkloads(ctx); err != nil {
+		return blockedOutcome(err, result.target)
+	}
+	return result, nil
 }
 
 func (s *session) idle(ctx context.Context, message string) outcome {
@@ -474,10 +482,10 @@ func (s *session) install(ctx context.Context, plan plannedRelease) error {
 	if err := run(ctx, plan); err != nil {
 		return err
 	}
-	if err := s.removeOrigins(ctx); err != nil {
+	if err := s.markCompleted(ctx, plan); err != nil {
 		return err
 	}
-	return s.markCompleted(ctx, plan)
+	return s.removeOrigins(ctx)
 }
 
 func (s *session) prepare(ctx context.Context, w work) (plannedRelease, error) {

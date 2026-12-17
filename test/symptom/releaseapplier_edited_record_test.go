@@ -558,3 +558,119 @@ func TestInstallRecoversFromTheMarkOfAReleaseThatNeverRan(t *testing.T) {
 		h.wantMarked("1.0.0", release.Digest(old.Digest))
 	})
 }
+
+func (h *applierHarness) cutShortDuringWatch() {
+	h.t.Helper()
+	var away, watching atomic.Bool
+	away.Store(true)
+	h.refuseCalls(func(call apiCall) bool {
+		if !away.Load() {
+			return false
+		}
+		return watching.Load() || (call.writesState() && strings.Contains(call.body, `"stepName":"watch"`) && watching.Swap(true))
+	})
+	h.tickThatCrashes()
+	away.Store(false)
+	if op := h.status().Operation; op == nil || op.StepName != "watch" {
+		h.t.Fatalf("control: operation = %+v, want the update at its watch period", op)
+	}
+	h.settleWorkloads()
+}
+
+func (h *applierHarness) cutShortBeforeMark() {
+	h.t.Helper()
+	var away atomic.Bool
+	away.Store(true)
+	h.refuseCalls(func(call apiCall) bool {
+		return away.Load() && call.isJSONPatch() && strings.Contains(call.body, "no-return-from")
+	})
+	h.tickThatCrashes()
+	away.Store(false)
+	h.settleWorkloads()
+}
+
+func TestReleaseRecordedAsInstalledIsMarkedHoweverTheRecordCameAbout(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		hideTheStart bool
+		cut          func(h *applierHarness)
+	}{
+		"claimed during the watch period of an update without a proven start": {true, (*applierHarness).cutShortDuringWatch},
+		"claimed after the write of the mark failed":                          {false, (*applierHarness).cutShortBeforeMark},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newUpdateHarness(t)
+			old := *h.status().Applied
+			h.approve("1.0.0", release.Digest(old.Digest), "")
+			next := appliedFrom(old, "1.1.0", 2, h.offer("1.1.0", 2))
+			if tc.hideTheStart {
+				h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Digest = unapprovedDigest })
+			}
+			tc.cut(h)
+			h.wantWorkloadsLabelled("1.1.0")
+			if mark := h.get(deploymentResource, h.computeNS, "web").Metadata.Annotations[releaseapplier.NoReturnAnnotation]; strings.Contains(mark, next.Digest) {
+				t.Fatalf("control: web carries mark %q, want none of 1.1.0", mark)
+			}
+			h.editStatus(func(status *releaseapplier.PlatformStatus) {
+				status.Operation, status.Failure = nil, nil
+				claimInstalled(status, next)
+			})
+			h.wantApplied("1.1.0")
+			h.wantMarked("1.1.0", release.Digest(next.Digest))
+			if h.updateIsLeftOpen() {
+				t.Error("the recorded release left its update open")
+			}
+			h.wantNoReturnTo(old, "1.1.0")
+		})
+	}
+}
+
+func TestRecordThatContradictsTheWorkloadsIsNotIdle(t *testing.T) {
+	t.Parallel()
+	t.Run("an older release is recorded during the watch period", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdateHarness(t)
+		old := *h.status().Applied
+		next := appliedFrom(old, "1.1.0", 2, h.offer("1.1.0", 2))
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { status.Applied.Digest = unapprovedDigest })
+		h.cutShortDuringWatch()
+		h.editStatus(func(status *releaseapplier.PlatformStatus) {
+			status.Operation = nil
+			claimInstalled(status, next)
+			status.Applied.Version, status.Applied.Digest = old.Version, old.Digest
+		})
+		h.wantBlockedUnchanged("1.1.0")
+		h.editStatus(func(status *releaseapplier.PlatformStatus) { claimInstalled(status, next) })
+		h.wantApplied("1.1.0")
+		h.wantMarked("1.1.0", release.Digest(next.Digest))
+	})
+	t.Run("the record is empty", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdateHarness(t)
+		digest := h.offer("1.1.0", 2)
+		h.wantApplied("1.1.0")
+		h.remove(h.releasePath("1.0.0"))
+		h.remove(h.releasePath("1.1.0"))
+		h.editStatus(func(status *releaseapplier.PlatformStatus) {
+			*status = releaseapplier.PlatformStatus{Phase: releaseapplier.PhaseIdle}
+		})
+		h.wantBlockedUnchanged("1.1.0")
+		h.restart(installing("1.1.0"))
+		h.verifierPoll()
+		h.wantApplied("1.1.0")
+		h.wantMarked("1.1.0", digest)
+	})
+}
+
+func (h *applierHarness) wantBlockedUnchanged(running string) {
+	h.t.Helper()
+	before := h.platform()
+	for range 2 {
+		h.wantRefused(releaseapplier.ReasonRecordContradicted)
+		h.clock.advance(5 * time.Minute)
+	}
+	h.wantPlatform(before)
+	h.wantWorkloadsLabelled(running)
+}

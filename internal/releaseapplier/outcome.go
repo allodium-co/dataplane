@@ -29,6 +29,7 @@ const (
 	ReasonNotAdoptable          = "not_adoptable"
 	ReasonWriteRefused          = "write_refused"
 	ReasonTrustRecordUnreadable = "trust_record_unreadable"
+	ReasonRecordContradicted    = "record_contradicted"
 
 	ReasonPodsRefused     = "pods_refused"
 	ReasonUnschedulable   = "unschedulable"

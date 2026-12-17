@@ -631,3 +631,15 @@ func TestRollbackByHandDoesNotInstallTheUnfinishedReleaseAgain(t *testing.T) {
 		t.Errorf("message = %q", status.Message)
 	}
 }
+
+func TestRollbackWithoutAnInstalledReleaseDoesNotStopTheApplier(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.tick()
+	h.editStatus(func(status *PlatformStatus) {
+		status.Rollback = &Rollback{Version: "1.1.0", Sequence: 2, Digest: digestOf("f"), StartedAt: "2026-12-15T12:00:00Z"}
+	})
+	if status := h.tick(); status.Phase != PhaseIdle || status.Applied != nil {
+		t.Errorf("status = %s/%s applied %+v, want Idle with nothing installed", status.Phase, status.Reason, status.Applied)
+	}
+}

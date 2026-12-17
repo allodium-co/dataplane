@@ -27,6 +27,11 @@ func (h *harness) marker(path string) string {
 	return text(live, "metadata", "annotations", NoReturnAnnotation)
 }
 
+func (h *harness) origin(path string) string {
+	live, _ := h.api.object(path)
+	return text(live, "metadata", "annotations", OriginAnnotation)
+}
+
 func (h *harness) mark(path, marker string) {
 	h.api.edit(path, func(object map[string]any) {
 		setMetadataEntry(child(object, "metadata"), "annotations", NoReturnAnnotation, marker)
@@ -638,10 +643,10 @@ func TestCrashAroundTheRewriteNeverOpensAWayBack(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		verb, path string
-		rewritten  bool
+		originLeft bool
 	}{
-		"before it":                             {http.MethodPatch, webPath, false},
-		"after it, before the release is saved": {http.MethodPut, statePath + "/status", true},
+		"after it, before the origin is removed":  {http.MethodPatch, webPath, true},
+		"after both, before the release is saved": {http.MethodPut, statePath + "/status", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -649,24 +654,18 @@ func TestCrashAroundTheRewriteNeverOpensAWayBack(t *testing.T) {
 			u.wantApplied("1.1.0")
 			before := u.status()
 			next := u.publish("1.2.0", 3)
-			wrote := 0
 			u.api.onRequest(func(verb, path string) {
-				if verb != http.MethodPatch || path != webPath {
-					return
-				}
-				if live, _ := u.api.object(webPath); text(live, "metadata", "annotations", OriginAnnotation) == "" && wrote > 0 {
+				if verb == tc.verb && path == tc.path && u.marker(webPath) == markerOf("1.2.0", next) && u.origin(webPath) != "" == tc.originLeft {
 					u.api.fail(tc.verb, tc.path, http.StatusServiceUnavailable)
 				}
-				wrote++
 			})
 			_ = u.tickError()
 			u.api.onRequest(nil)
 			u.api.heal()
-			want := markerOf("1.1.0", u.next)
-			if tc.rewritten {
-				want = markerOf("1.2.0", next)
+			u.wantMarkers(map[string]string{webPath: markerOf("1.2.0", next)})
+			if left := u.origin(webPath) != ""; left != tc.originLeft {
+				t.Fatalf("control: origin left = %t, want %t", left, tc.originLeft)
 			}
-			u.wantMarkers(map[string]string{webPath: want})
 			if status := u.status(); status.Applied.Version != "1.1.0" || status.Operation == nil {
 				t.Fatalf("control: applied = %+v operation = %+v, want 1.2.0 not recorded", status.Applied, status.Operation)
 			}
@@ -734,4 +733,29 @@ func TestOlderReleaseOverAMarkerNeedsItsNameAndItsApproval(t *testing.T) {
 		}
 		u.wantNoPlatformWrites()
 	})
+}
+
+func TestFinishedReleaseIsNotAppliedAgain(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		release []releaseOption
+		arrange func(h *harness)
+	}{
+		"a release without workloads": {[]releaseOption{withTemplates(func(templates map[string]string) { delete(templates, "web") })}, func(*harness) {}},
+		"a workload without the mark beside a marked one": {nil, func(h *harness) {
+			h.api.put(h.t, dbPath, releaseWorkload("1.0.0", releaseverifier.OwnerLabelValue))
+		}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t)
+			h.publish("1.0.0", 1, tc.release...)
+			h.wantApplied("1.0.0")
+			tc.arrange(h)
+			h.api.forgetWrites()
+			h.wantApplied("1.0.0")
+			h.wantNoPlatformWrites()
+		})
+	}
 }
