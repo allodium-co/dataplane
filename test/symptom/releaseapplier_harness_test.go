@@ -365,10 +365,14 @@ func (k *fakeKubelet) patchStatus(ctx context.Context, resource kubeResource, ob
 		return err
 	}
 	err = k.cluster.admin.Patch(ctx, resource.item(object.Metadata.Namespace, object.Metadata.Name)+"/status", raw)
-	if err != nil && strings.HasSuffix(err.Error(), "returned 404") {
+	if isGone(err) {
 		return nil
 	}
 	return err
+}
+
+func isGone(err error) bool {
+	return err != nil && strings.HasSuffix(err.Error(), "returned 404")
 }
 
 type movableClock struct {

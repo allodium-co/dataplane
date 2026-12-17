@@ -947,24 +947,52 @@ func TestReleaseWithoutItsWorkloadsIsNotFinished(t *testing.T) {
 
 func TestNothingIsPrunedWhileANewWorkloadLacksTheMark(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t)
-	h.publish("1.0.0", 1)
-	mark := markerOf("1.0.0", h.wantApplied("1.0.0").Applied.Digest)
-	for name, carried := range map[string]string{"with it": mark, "without it": "", "with another": markerOf("1.0.0", digestOf("a"))} {
-		h.api.put(t, dbPath, releaseWorkload("1.0.0", releaseverifier.OwnerLabelValue))
-		h.mark(dbPath, mark)
-		h.unmark(webPath)
-		if carried != "" {
-			h.mark(webPath, carried)
-		}
-		s := &session{Applier: h.applier, state: PlatformState{Status: PlatformStatus{Operation: &Operation{Version: "1.0.0", StepIndex: pruneStepIndex}}}}
-		rendered := []releaseverifier.RenderedObject{{APIVersion: "apps/v1", Kind: "Deployment", Namespace: computeNamespace, Name: "web"}}
-		err := s.startOverUnlessKept(t.Context(), rendered)
-		if kept := err == nil; kept != (carried == mark) {
-			t.Errorf("%s: startOverUnlessKept = %v", name, err)
-		}
-		if startsOver := s.state.Status.Operation.StepIndex == 0; startsOver == (err == nil) {
-			t.Errorf("%s: step = %d after %v", name, s.state.Status.Operation.StepIndex, err)
-		}
+	const computeSets, storageDeployments = "/apis/apps/v1/namespaces/tenant-compute/statefulsets", "/apis/apps/v1/namespaces/tenant-storage/deployments"
+	mark, another := markerOf("1.0.0", digestOf("a")), markerOf("1.0.0", digestOf("b"))
+	ours := releaseverifier.OwnerLabelValue
+	type workload struct{ path, owner, mark string }
+	cases := map[string]struct {
+		live []workload
+		kept bool
+	}{
+		"both carry it":                      {[]workload{{webPath, ours, mark}, {secondWebPath, ours, mark}}, true},
+		"the first is missing":               {[]workload{{secondWebPath, ours, mark}}, false},
+		"the second is missing":              {[]workload{{webPath, ours, mark}}, false},
+		"the second lacks it":                {[]workload{{webPath, ours, mark}, {secondWebPath, ours, ""}}, false},
+		"the second carries another":         {[]workload{{webPath, ours, mark}, {secondWebPath, ours, another}}, false},
+		"the second has another kind":        {[]workload{{webPath, ours, mark}, {computeSets + "/api", ours, mark}}, false},
+		"the second is in another place":     {[]workload{{webPath, ours, mark}, {storageDeployments + "/api", ours, mark}}, false},
+		"the second belongs to someone else": {[]workload{{webPath, ours, mark}, {secondWebPath, "someone", mark}}, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t)
+			for _, live := range append(tc.live, workload{dbPath, ours, mark}) {
+				object := releaseWorkload("1.0.0", live.owner)
+				child(object, "metadata")["name"] = live.path[strings.LastIndex(live.path, "/")+1:]
+				h.api.put(t, live.path, object)
+				if live.mark != "" {
+					h.mark(live.path, live.mark)
+				}
+			}
+			s := &session{Applier: h.applier}
+			s.state.Status.Operation = &Operation{Version: "1.0.0", StepIndex: pruneStepIndex, StepName: pruneStepName}
+			rendered := []releaseverifier.RenderedObject{
+				{APIVersion: "apps/v1", Kind: "Deployment", Namespace: computeNamespace, Name: "web"},
+				{APIVersion: "apps/v1", Kind: "Deployment", Namespace: computeNamespace, Name: "api"},
+			}
+			err := s.startOverUnlessKept(t.Context(), rendered)
+			if kept := err == nil; kept != tc.kept {
+				t.Errorf("startOverUnlessKept = %v, want kept = %t", err, tc.kept)
+			}
+			step, name := pruneStepIndex, pruneStepName
+			if !tc.kept {
+				step, name = 0, ""
+			}
+			if op := s.state.Status.Operation; op.StepIndex != step || op.StepName != name {
+				t.Errorf("step = %d %q, want %d %q", op.StepIndex, op.StepName, step, name)
+			}
+		})
 	}
 }

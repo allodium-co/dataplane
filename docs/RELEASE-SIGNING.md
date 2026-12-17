@@ -636,19 +636,27 @@ one, unless the policy is `manual`, `release_version` names it, and a
   again or by claiming that the update is unfinished or failed. While it is
   open, they can force the old release back, but never past a mark: not once a
   migration that cannot be undone has started, and not once the update has
-  completed. When the old release comes back this way, the status does not stay
-  `Idle` with the newer release recorded.
+  completed. The exceptions are below: a first install, and a release without
+  Deployments and StatefulSets. When the old release comes back this way, the
+  status does not stay `Idle` with the newer release recorded.
 - A `status.applied.sequence` that is too high hides newer releases. The status
   stays `Idle`, so this does not look like a problem. When an expected update does
   not come, compare the recorded sequence with the one of the recorded release.
 - A workload without a version label does not count as newer than the record, so
-  `record_contradicted` does not notice it. When the workloads carry the marks of
-  two releases, an edited record can then name the older one while the status is
-  `Idle`. Nothing is installed, and the older release stays refused.
+  `record_contradicted` does not notice it.
+- The workloads can carry the marks of two releases, because one of them still
+  runs the older version or has no version label. An edited record that skipped
+  steps can cause this too. An edited record can then name the older release
+  while the status is `Idle`. Nothing is installed, and the older release stays
+  refused.
 - On a first install, a migration that cannot be undone can run before the first
-  Deployment or StatefulSet exists. Then only its Job carries the mark. When that
-  Job has expired, the release is no longer offered and the record is emptied, an
-  older release can be installed over the migration.
+  Deployment or StatefulSet exists. Then only its Job carries the mark. Once that
+  Job is gone, an edited record can lead to the installation of an older release
+  over the migration. The Job can expire, and an edited record can also make the
+  applier delete it. As soon as a Deployment or StatefulSet exists when the
+  migration starts, it carries the mark too, and this is not possible.
+- A release without Deployments and StatefulSets leaves no mark. After it, an
+  edited record can bring the previous release back.
 - When a completion keeps older marks, because another version still runs or no
   workload shows a version, a later failed update is not rolled back by itself.
 - Whoever gets around the same rule can also make the applier mark a release

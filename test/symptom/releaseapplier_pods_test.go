@@ -130,7 +130,7 @@ func (k *fakeKubelet) playDeployment(ctx context.Context, deployment kubeObject,
 		return nil
 	}
 	delete(k.running, deployment.Metadata.UID)
-	if err := k.startRevision(ctx, deployment, revision); err != nil {
+	if exists, err := k.startRevision(ctx, deployment, revision); err != nil || !exists {
 		return err
 	}
 	ns, name := deployment.Metadata.Namespace, deployment.Metadata.Name+"-"+revision
@@ -198,15 +198,18 @@ func refusalConditions(fate podFate) []any {
 	return []any{map[string]any{"type": "ReplicaFailure", "status": "True", "reason": "FailedCreate", "message": fate.refusal}}
 }
 
-func (k *fakeKubelet) startRevision(ctx context.Context, deployment kubeObject, revision string) error {
+func (k *fakeKubelet) startRevision(ctx context.Context, deployment kubeObject, revision string) (exists bool, err error) {
 	ns, name := deployment.Metadata.Namespace, deployment.Metadata.Name
 	body, st, err := k.cluster.admin.Get(ctx, deploymentResource.item(ns, name))
+	if err == nil && st == http.StatusNotFound {
+		return false, nil
+	}
 	if err != nil || st != http.StatusOK {
-		return fmt.Errorf("get Deployment %s: HTTP %d, %w", name, st, err)
+		return false, fmt.Errorf("get Deployment %s: HTTP %d, %w", name, st, err)
 	}
 	var live map[string]any
 	if err := json.Unmarshal(body, &live); err != nil {
-		return err
+		return false, err
 	}
 	annotations := map[string]any{revisionKey: revision}
 	if err := k.createOnce(ctx, replicaSetResource, ns, map[string]any{
@@ -214,13 +217,17 @@ func (k *fakeKubelet) startRevision(ctx context.Context, deployment kubeObject, 
 		"metadata": map[string]any{"name": name + "-" + revision, "annotations": annotations, "ownerReferences": controlledBy("Deployment", "apps/v1", deployment)},
 		"spec":     map[string]any{"replicas": 1, "selector": at(live, "spec", "selector"), "template": at(live, "spec", "template")},
 	}); err != nil {
-		return err
+		return false, err
 	}
 	raw, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
 	if err != nil {
-		return err
+		return false, err
 	}
-	return k.cluster.admin.Patch(ctx, deploymentResource.item(ns, name)+"/status", raw)
+	err = k.cluster.admin.Patch(ctx, deploymentResource.item(ns, name)+"/status", raw)
+	if isGone(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (k *fakeKubelet) playPod(ctx context.Context, owner []any, ns, name string, fate podFate) error {
