@@ -19,7 +19,7 @@ const (
 
 	DefaultTimeout  = 25 * time.Minute
 	DefaultInterval = 5 * time.Second
-	DefaultSettle   = 2 * time.Minute
+	DefaultSettle   = 3 * time.Minute
 
 	defaultNamespace = "allodium-updater"
 )

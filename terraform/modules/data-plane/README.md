@@ -415,8 +415,9 @@ terraform apply -target=module.crds \
 
 The second apply ends when a release is installed, or fails with the reason the
 updater gives. It waits up to 25 minutes for that answer, and up to 35 when the
-pod that waits can't start. When the updater can't go on and nothing changes for
-two minutes, the apply ends early.
+pod that waits can't start. A longer `updater_watch_period` adds its extra time
+to both. When the updater can't go on and nothing changes for three minutes, the
+apply ends early.
 
 The updater installs `release_version` at once, whatever `update_policy` says.
 Only with `approve`, or with `updater_cosign_public_keys` set, does it first

@@ -7,10 +7,16 @@ locals {
     "app.kubernetes.io/component" = "await-install"
   }
 
+  # A release is recorded as installed only after its watch period, which is the
+  # updater's own five minutes unless an input says otherwise.
+  updater_watch_minutes = var.updater_watch_period == "" ? 5 : ceil(sum([
+    for part in regexall("([0-9]+)(h|m|s)", var.updater_watch_period) : tonumber(part[0]) * { h = 60, m = 1, s = 1 / 60 }[part[1]]
+  ]))
+
   # Terraform has to outwait the command, or it gives up before the verdict.
   # The difference is room for scheduling, pulling the image and a retry.
-  await_install_timeout_minutes     = 25
-  await_install_job_timeout_minutes = 35
+  await_install_timeout_minutes     = 20 + local.updater_watch_minutes
+  await_install_job_timeout_minutes = local.await_install_timeout_minutes + 10
 
   # Read before anything is changed. Once a release is recorded as applied it
   # stays recorded, through failed upgrades too.
@@ -19,8 +25,8 @@ locals {
     length(data.kubernetes_resources.platform_state_before.objects[0].status.applied.version) > 0, false
   )
 
-  # Another value replaces the Job, and so waits again: at every apply until a
-  # release is installed, and not after.
+  # Another value makes the Job run again: at every apply until a release is
+  # installed, and not after. The Job carries it, for the next plan to read.
   await_install_waited_at = local.release_applied_before ? try(
     data.kubernetes_resources.await_install_before.objects[0].spec.template.metadata.annotations["allodium.io/waited-at"],
     "a release was installed already",
@@ -147,6 +153,12 @@ resource "kubernetes_network_policy" "await_install_egress" {
   }
 }
 
+# Replaces the Job. Its annotation alone would not: the provider updates a Job in
+# place when its pod template changes, which leaves the finished one as it is.
+resource "terraform_data" "await_install_run" {
+  input = local.await_install_waited_at
+}
+
 # The command exits 0 with any verdict, a failed install included: Terraform
 # reads nothing after a failed Job in the same apply, and the reason would be
 # lost. The postcondition below is what fails the apply.
@@ -242,6 +254,12 @@ resource "kubernetes_job_v1" "await_install" {
   timeouts {
     create = "${local.await_install_job_timeout_minutes}m"
     update = "${local.await_install_job_timeout_minutes}m"
+  }
+
+  lifecycle {
+    replace_triggered_by = [
+      terraform_data.await_install_run,
+    ]
   }
 
   depends_on = [

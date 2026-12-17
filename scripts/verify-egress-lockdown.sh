@@ -53,6 +53,12 @@
 #   query-log      — the query-log service's labels outside the compute
 #                    namespace: not Postgres
 #   reader         — the query-log reader: reaches Postgres; no internet
+# In the updater namespace, which admits only the updater's own image, the script
+# probes from inside the network of the running verifier and applier instead,
+# through a privileged pod in a namespace of its own on their node:
+#   verifier, applier — reach DNS and the API server; no internet, no
+#                  control-plane internals, not Postgres, Polaris or the object
+#                  store
 # The polaris, agent and driver probes use labels their controllers don't
 # select, so no Deployment or Job adopts them. The query-log, collector,
 # gateway, coordinator and reader probes carry their workload's exact labels,
@@ -137,6 +143,7 @@ fi
 
 PG_HOST="postgres.${STORAGE_NS}.svc.cluster.local"
 PROBE_PREFIX="egress-probe-$$"
+NODE_PROBE_NS="egress-node-probe-$$"
 FAILURES=0
 UNCOUNTED=0
 RESIDUALS=0
@@ -159,9 +166,7 @@ cleanup() {
   for ns in "$COMPUTE_NS" "$STORAGE_NS"; do
     kubectl delete pod -n "$ns" -l "egress-probe=$$" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
   done
-  if [ -n "${UPDATER_NS:-}" ]; then
-    kubectl delete pod -n "$UPDATER_NS" -l "egress-probe=$$" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
-  fi
+  kubectl delete namespace "$NODE_PROBE_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   if [ -n "${INGRESS_NS:-}" ]; then
     kubectl delete pod -n "$INGRESS_NS" -l "egress-probe=$$" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
   fi
@@ -200,6 +205,43 @@ probe() {
   kubectl wait pod "$pod" -n "$ns" --for=jsonpath='{.status.phase}'=Succeeded --timeout=2m >/dev/null 2>&1 || true
   out=$(kubectl logs "$pod" -n "$ns" 2>/dev/null) || true
   kubectl delete pod "$pod" -n "$ns" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
+  RAW+="$out"$'\n'
+}
+
+# probe_inside <namespace> <selector> <name> <sh script> — run the script in the
+# network of a running pod, and append its KEY=EXIT lines to RAW. For a
+# namespace that admits no probe pod. It starts a privileged pod on that pod's
+# node, in a namespace of its own, which enters the pod's network namespace
+# only, so what decides is what the CNI enforces on the real pod.
+probe_inside() {
+  local ns="$1" selector="$2" pod="node-probe-$3" script="$4" target node id out err manifest
+  target=$(kubectl get pods -n "$ns" -l "$selector" --field-selector=status.phase=Running -o json \
+    | jq -r '[.items[] | select(.metadata.deletionTimestamp == null and .status.containerStatuses[0].state.running != null)][0]
+      | select(. != null) | "\(.spec.nodeName) \(.status.containerStatuses[0].containerID | sub("^.*://"; ""))"')
+  if [ -z "$target" ]; then
+    warn "no running pod with $selector in $ns to probe from"
+    return
+  fi
+  read -r node id <<<"$target"
+  script="for p in /proc/[0-9]*; do
+      if grep -q '$id' \$p/cgroup 2>/dev/null; then pid=\${p#/proc/}; break; fi
+    done
+    [ -n \"\${pid:-}\" ] || { echo 'no process of the container found' >&2; exit 1; }
+    nsenter -t \$pid -n sh -c '$script'"
+  manifest=$(jq -n --arg ns "$NODE_PROBE_NS" --arg pod "$pod" --arg node "$node" --arg script "$script" '
+    {apiVersion: "v1", kind: "List", items: [
+      {apiVersion: "v1", kind: "Namespace", metadata: {name: $ns, labels: {"pod-security.kubernetes.io/enforce": "privileged"}}},
+      {apiVersion: "v1", kind: "Pod", metadata: {name: $pod, namespace: $ns}, spec: {
+        nodeName: $node, hostPID: true, restartPolicy: "Never", automountServiceAccountToken: false,
+        tolerations: [{operator: "Exists"}],
+        containers: [{name: "probe", image: "busybox:stable", command: ["sh", "-c", $script], securityContext: {privileged: true}}]}}]}')
+  if ! err=$(kubectl apply -f - <<<"$manifest" 2>&1 >/dev/null); then
+    warn "could not start $pod in $NODE_PROBE_NS: $err"
+    return
+  fi
+  kubectl wait pod "$pod" -n "$NODE_PROBE_NS" --for=jsonpath='{.status.phase}'=Succeeded --timeout=2m >/dev/null 2>&1 || true
+  out=$(kubectl logs "$pod" -n "$NODE_PROBE_NS" 2>&1) || true
+  grep -q '=' <<<"$out" || warn "$pod reported nothing: $out"
   RAW+="$out"$'\n'
 }
 
@@ -807,28 +849,22 @@ fi
 
 # ── Updater namespace probes ─────────────────────────────────────────────────
 if [ "$UPDATER" = 1 ]; then
-  section "Running probe pods in $UPDATER_NS"
+  section "Probing from the updater's pods in $UPDATER_NS"
 
-  probe "$UPDATER_NS" updater-any "" "
-    nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip_updater_any=\$?\"
-    nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo \"pg_core_updater_any=\$?\"
-    nc -w3 allodium-workspace.allodium-controlplane.svc.cluster.local 50051 >/dev/null 2>&1; echo \"gw_updater_any=\$?\"
-    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_updater_any=\$?\"
-    nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_updater_any=\$?\"
-    nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_updater_any=\$?\"
-  "
-
-  probe "$UPDATER_NS" updater-verifier \
-    "app.kubernetes.io/name=allodium-release-verifier,app.kubernetes.io/component=release-verifier" "
-    nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns_updater_verifier=\$?\"
-    nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_updater_verifier=\$?\"
-    nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip_updater_verifier=\$?\"
-    nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo \"pg_core_updater_verifier=\$?\"
-    nc -w3 allodium-workspace.allodium-controlplane.svc.cluster.local 50051 >/dev/null 2>&1; echo \"gw_updater_verifier=\$?\"
-    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_updater_verifier=\$?\"
-    nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_updater_verifier=\$?\"
-    nc -w3 ${S3_HOST} ${S3_PORT} >/dev/null 2>&1; echo \"s3_updater_verifier=\$?\"
-  "
+  # The namespace admits only the updater's own image, which has no shell.
+  for component in release-verifier release-applier; do
+    key="updater_${component#release-}"
+    probe_inside "$UPDATER_NS" "app.kubernetes.io/component=$component" "$component" "
+      nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns_$key=\$?\"
+      nc -w3 kubernetes.default.svc.cluster.local 443 </dev/null >/dev/null 2>&1; echo \"apiserver_$key=\$?\"
+      nc -w3 1.1.1.1 80 </dev/null >/dev/null 2>&1; echo \"external_ip_$key=\$?\"
+      nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 </dev/null >/dev/null 2>&1; echo \"pg_core_$key=\$?\"
+      nc -w3 allodium-workspace.allodium-controlplane.svc.cluster.local 50051 </dev/null >/dev/null 2>&1; echo \"gw_$key=\$?\"
+      nc -w3 ${PG_HOST} 5432 </dev/null >/dev/null 2>&1; echo \"pg_$key=\$?\"
+      nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} </dev/null >/dev/null 2>&1; echo \"polaris_$key=\$?\"
+      nc -w3 ${S3_HOST} ${S3_PORT} </dev/null >/dev/null 2>&1; echo \"s3_$key=\$?\"
+    "
+  done
 fi
 
 # ── Ingress-controller namespace probes ──────────────────────────────────────
@@ -1015,23 +1051,20 @@ fi
 
 # ── Updater namespace lockdown ───────────────────────────────────────────────
 if [ "$UPDATER" = 1 ]; then
-  section "Updater namespace ($UPDATER_NS) ALLOWED (expect: zero exit)"
-  check_allowed dns_updater_verifier "kube-dns (nslookup kubernetes.default) from release-verifier pod in $UPDATER_NS"
-  check_allowed apiserver_updater_verifier "Kubernetes API server (kubernetes.default:443) from release-verifier pod in $UPDATER_NS"
+  for component in release-verifier release-applier; do
+    key="updater_${component#release-}"
+    section "Updater ($component in $UPDATER_NS) ALLOWED (expect: zero exit)"
+    check_allowed "dns_$key" "kube-dns (nslookup kubernetes.default) from $component"
+    check_allowed "apiserver_$key" "Kubernetes API server (kubernetes.default:443) from $component"
 
-  section "Updater namespace ($UPDATER_NS) BLOCKED (expect: non-zero exit)"
-  check_blocked external_ip_updater_any "External internet (1.1.1.1:80) from unlabelled pod in $UPDATER_NS"
-  check_blocked pg_core_updater_any "allodium-controlplane Postgres (postgres.allodium-controlplane:5432) from unlabelled pod in $UPDATER_NS"
-  check_blocked gw_updater_any "allodium-controlplane Agent Gateway (allodium-workspace:50051) from unlabelled pod in $UPDATER_NS"
-  check_blocked pg_updater_any "Postgres (${PG_HOST}:5432) from unlabelled pod in $UPDATER_NS"
-  check_blocked polaris_updater_any "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from unlabelled pod in $UPDATER_NS"
-  check_blocked apiserver_updater_any "Kubernetes API server (kubernetes.default:443) from unlabelled pod in $UPDATER_NS"
-  check_blocked external_ip_updater_verifier "External internet (1.1.1.1:80) from release-verifier pod in $UPDATER_NS"
-  check_blocked pg_core_updater_verifier "allodium-controlplane Postgres (postgres.allodium-controlplane:5432) from release-verifier pod in $UPDATER_NS"
-  check_blocked gw_updater_verifier "allodium-controlplane Agent Gateway (allodium-workspace:50051) from release-verifier pod in $UPDATER_NS"
-  check_blocked pg_updater_verifier "Postgres (${PG_HOST}:5432) from release-verifier pod in $UPDATER_NS"
-  check_blocked polaris_updater_verifier "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from release-verifier pod in $UPDATER_NS"
-  check_blocked s3_updater_verifier "Object store (${S3_HOST}:${S3_PORT}) from release-verifier pod in $UPDATER_NS"
+    section "Updater ($component in $UPDATER_NS) BLOCKED (expect: non-zero exit)"
+    check_blocked "external_ip_$key" "External internet (1.1.1.1:80) from $component"
+    check_blocked "pg_core_$key" "allodium-controlplane Postgres (postgres.allodium-controlplane:5432) from $component"
+    check_blocked "gw_$key" "allodium-controlplane Agent Gateway (allodium-workspace:50051) from $component"
+    check_blocked "pg_$key" "Postgres (${PG_HOST}:5432) from $component"
+    check_blocked "polaris_$key" "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from $component"
+    check_blocked "s3_$key" "Object store (${S3_HOST}:${S3_PORT}) from $component"
+  done
 fi
 
 # ── Ingress-controller perimeter ─────────────────────────────────────────────

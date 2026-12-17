@@ -114,9 +114,18 @@ func (c *checkout) recordsRelease(version string) {
 
 func (c *checkout) runsHelmAgent(version string) {
 	c.t.Helper()
-	c.inCluster(computeNS, agentWorkload, object{"metadata": object{"labels": object{
+	c.inCluster(computeNS, agentWorkload, agentObject(version, object{"meta.helm.sh/release-name": "allodium-dataplane-compute"}))
+}
+
+func (c *checkout) runsUpdaterAgent(version string) {
+	c.t.Helper()
+	c.inCluster(computeNS, agentWorkload, agentObject(version, nil))
+}
+
+func agentObject(version string, annotations object) object {
+	return object{"metadata": object{"annotations": annotations, "labels": object{
 		"app.kubernetes.io/managed-by": "Helm", "helm.sh/chart": "allodium-agent-" + version,
-	}}})
+	}}}
 }
 
 func (c *checkout) hasInstallConfig(spark object) {
@@ -188,7 +197,7 @@ func TestUpTenantInstallsThroughTheUpdater(t *testing.T) {
 			c := newTenant(t)
 			c.holdsTerraformResource("kubernetes_namespace")
 			c.inCluster(updaterNS, platformState, object{"status": object{"phase": "Failed"}})
-			c.inCluster(computeNS, agentWorkload, object{"metadata": object{"labels": object{"app.kubernetes.io/managed-by": "allodium-updater"}}})
+			c.runsUpdaterAgent(installed)
 			c.pinsRoot(stackRoot)
 			return c
 		}, normalPath("")},
@@ -239,7 +248,7 @@ func TestUpTenantInstallsThroughTheUpdater(t *testing.T) {
 			c := newHelmTenant(t)
 			c.holdsTerraformResource("kubernetes_namespace")
 			c.inCluster(updaterNS, platformState, object{"status": object{"phase": "Applying"}})
-			c.inCluster(computeNS, agentWorkload, object{"metadata": object{"labels": object{"app.kubernetes.io/managed-by": "allodium-updater"}}})
+			c.runsUpdaterAgent(installed)
 			return c
 		}, append(takeOverPath(), normalPath("")...)},
 	}

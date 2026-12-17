@@ -107,6 +107,9 @@ read_terraform_state() {
     || die "cannot read $file as Terraform state, and it decides who installs this tenant"
 }
 
+# Only Helm itself sets the annotation. The chart's managed-by label says Helm
+# whoever installs it.
+#
 # Every one of these is empty for a tenant that lacks it. Read outside of any
 # condition, where a kubectl that fails stops the script instead of looking like
 # an absent object.
@@ -121,7 +124,7 @@ read_tenant() {
   RECORD="$(kubectl_in updater get configmap dev-release --ignore-not-found -o json)"
   LIVE_ROOT="$(kubectl_in updater get configmap updater-pinned-root --ignore-not-found -o json)"
   AGENT_HELM_CHART="$(kubectl_in compute get deployment agent --ignore-not-found -o json \
-    | jq -r 'select(.metadata.labels["app.kubernetes.io/managed-by"] == "Helm") | .metadata.labels["helm.sh/chart"] // "unknown"')"
+    | jq -r 'select(.metadata.annotations["meta.helm.sh/release-name"] != null) | .metadata.labels["helm.sh/chart"] // "unknown"')"
 }
 
 # The state alone does not say it: an apply removes the Helm releases from it

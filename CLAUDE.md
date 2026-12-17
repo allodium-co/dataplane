@@ -65,7 +65,8 @@ make scan                           # all scanners: gitleaks, govulncheck, trivy
   `scripts/check-install-refusals.sh` proves the module refuses at plan time,
   with a message that says what to do, an install the updater could never
   complete (missing or malformed updater inputs, absent or stale CRDs,
-  contradicting storage, Spark or tool inputs), each beside a plan that passes.
+  contradicting storage, Spark or tool inputs), each beside a plan that passes,
+  and that an apply after a failed first install waits for the updater again.
   `scripts/check-updater-digest-order.sh --self-test` reads `terraform graph`
   and fails when the policy that names the updater's one allowed digest isn't
   the last thing to change before the updater's Deployments, since an apply that

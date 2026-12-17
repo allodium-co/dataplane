@@ -127,7 +127,7 @@ func TestCLIRefusesBadInput(t *testing.T) {
 func TestFlagsComeFromTheEnvironment(t *testing.T) {
 	t.Parallel()
 	defaults, err := parseFlags(nil, func(string) string { return "" }, io.Discard)
-	if want := (cliFlags{namespace: "allodium-updater", timeout: 25 * time.Minute, interval: 5 * time.Second, settle: 2 * time.Minute}); err != nil || defaults != want {
+	if want := (cliFlags{namespace: "allodium-updater", timeout: 25 * time.Minute, interval: 5 * time.Second, settle: 3 * time.Minute}); err != nil || defaults != want {
 		t.Errorf("defaults = %+v, %v, want %+v", defaults, err, want)
 	}
 	env := map[string]string{"VERIFIER_NAMESPACE": "ns", "AWAIT_TIMEOUT": "1m", "AWAIT_INTERVAL": "2s", "AWAIT_SETTLE": "3s"}

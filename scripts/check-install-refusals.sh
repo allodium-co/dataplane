@@ -9,6 +9,9 @@
 # Each refusal has a control: the same plan with valid inputs passes. No
 # message may show a secret input.
 #
+# Also that an apply after a failed first install waits again: its plan replaces
+# the finished Job that waits. The plan after an installed release leaves it.
+#
 # Usage:
 #   scripts/check-install-refusals.sh
 #
@@ -184,5 +187,50 @@ plan_case "refuses Polaris's key as Spark's" "is the same key as s3_access_key" 
   "$ALL_CRDS" "spark_s3_access_key = \"$SECRET\"" "spark_s3_secret_key = \"${SECRET}_secret\""
 plan_case "refuses a tool gateway outside the ingress namespace" "tool_gateway_address names a Service in namespace \"edge\"" \
   "$ALL_CRDS" 'tool_gateway_address = "ingress.edge.svc.cluster.local:443"'
+
+# The Job that waits for a release. The plans below need no cluster, so they
+# leave out what it waits for and state the value that makes it run again.
+WAIT_JOB="module.data_plane.kubernetes_job_v1.await_install"
+
+# plan_wait <value>: the plan's JSON.
+plan_wait() {
+  cat >"$module/wait_override.tf" <<EOF
+locals {
+  await_install_waited_at = "$1"
+}
+EOF
+  terraform -chdir="$root" plan -refresh=false -input=false -no-color -out=wait.plan \
+    -target="$WAIT_JOB" >"$root/wait.txt" 2>&1 || { cat "$root/wait.txt" >&2; return 1; }
+  terraform -chdir="$root" show -json wait.plan
+}
+
+# wait_case <name> <value> <expected actions on the Job>
+wait_case() {
+  local got
+  got="$(plan_wait "$2" | jq -c --arg job "$WAIT_JOB" '.resource_changes[] | select(.address == $job) | .change.actions')" || got="no plan"
+  if [ "$got" = "$3" ]; then
+    printf 'check-install-refusals: PASS  %s\n' "$1"
+  else
+    printf 'check-install-refusals: FAIL  %s (the plan for the Job is %s, want %s)\n' "$1" "$got" "$3" >&2
+    failed=1
+  fi
+}
+
+write_root "$ALL_CRDS"
+# The provider gives a Job's resource limits only once it exists.
+perl -0pi -e 's/    kubernetes_deployment\.updater(_applier)?,\n//g; s/\n          resources \{\n.*?\n          \}\n/\n/s' "$module/install_wait.tf"
+# As the state of an apply that ran the Job: what its plan creates, with values
+# for what only the cluster knows.
+plan_wait first | jq '{
+  version: 4, terraform_version: .terraform_version, serial: 1, lineage: "check", outputs: {},
+  resources: [.resource_changes[] | select(.mode == "managed") | {
+    module: .module_address, mode, type, name, provider: "provider[\"\(.provider_name)\"]",
+    instances: [{
+      schema_version: 0,
+      attributes: (.change.after + {id: "\(.type)/\(.name)"}
+        + (if .type == "terraform_data" then (.change.after.input | {value: ., type: "string"} | {input: ., output: .}) else {} end))
+    }]}]}' >"$root/terraform.tfstate"
+wait_case "keeps the Job that waited once a release is installed" first '["no-op"]'
+wait_case "runs the Job that waits again until a release is installed" second '["delete","create"]'
 
 exit "$failed"
