@@ -4,9 +4,31 @@ variable "kubeconfig_path" {
   default     = "~/.kube/config"
 }
 
-variable "chart_version" {
-  description = "Pinned semver version of the published data-plane charts to install (also used to pin the module source ref)"
+variable "release_version" {
+  description = "Version of the data-plane release to install first, e.g. 1.2.3. The updater installs later releases by itself, within what update_policy allows"
   type        = string
+}
+
+variable "update_policy" {
+  description = "Which later releases the updater installs by itself: patch-auto (patches; every other release waits for your approval), auto (all), approve (none without your approval) or manual (only release_version)"
+  type        = string
+  default     = "patch-auto"
+}
+
+variable "updater_feed_url" {
+  description = "Base URL of the signed release feed the updater installs from"
+  type        = string
+}
+
+variable "updater_feed_cidrs" {
+  description = "CIDR(s) the updater_feed_url host resolves to, published in the feed's egress-cidrs.json. The updater may reach the feed only at these"
+  type        = list(string)
+}
+
+variable "updater_pinned_root_file" {
+  description = "Path to the feed's 1.root.json, which every release is verified against. Download it once, compare its SHA-256 with the published one, and keep it with this configuration"
+  type        = string
+  default     = "root.json"
 }
 
 variable "s3_endpoint" {

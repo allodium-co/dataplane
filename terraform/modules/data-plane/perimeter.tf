@@ -510,10 +510,6 @@ resource "kubernetes_ingress_v1" "issuer" {
       }
     }
   }
-
-  depends_on = [
-    helm_release.pl_issuer,
-  ]
 }
 
 # ── Storage namespace perimeter ──────────────────────────────────────────────
@@ -1346,8 +1342,4 @@ resource "kubernetes_ingress_v1" "gateway" {
       }
     }
   }
-
-  depends_on = [
-    helm_release.pl_compute,
-  ]
 }

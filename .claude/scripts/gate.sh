@@ -566,6 +566,19 @@ run_tf() {
   step "check-install-config"
   scripts/check-install-config.sh || fail "check-install-config"
 
+  # The module must refuse, at plan time, an install the updater could never
+  # complete: missing release inputs, a reset for another root, absent or stale
+  # CRDs. Same as ci.yml.
+  step "check-install-refusals"
+  scripts/check-install-refusals.sh || fail "check-install-refusals"
+
+  # The policy that names the one updater image digest must be the last thing
+  # to change before the updater Deployments, or an apply that fails half-way
+  # leaves pods that can't restart. The self-test proves the check can fail.
+  # Same as ci.yml.
+  step "check-updater-digest-order --self-test"
+  scripts/check-updater-digest-order.sh --self-test || fail "check-updater-digest-order"
+
   # The release workflow stamps the module with its version and updater image
   # and checks the archive with module-release.sh. This runs both on the module
   # here, and proves that each refuses what it exists to refuse. Same as ci.yml.

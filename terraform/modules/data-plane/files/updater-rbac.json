@@ -135,5 +135,13 @@
       "resources": ["clusterspecs"],
       "verbs": ["list"]
     }
+  ],
+  "install_wait": [
+    {
+      "apiGroups": ["lakehouse.allodium.dev"],
+      "resources": ["platformstates"],
+      "resourceNames": ["platform"],
+      "verbs": ["get"]
+    }
   ]
 }

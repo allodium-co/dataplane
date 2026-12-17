@@ -1421,7 +1421,7 @@ func assertStagingRootRole(t *testing.T, root *metadata.Metadata[metadata.RootTy
 func TestStagingRootParsesWithReleaseTrust(t *testing.T) {
 	const wantDigest = release.Digest("sha256:d40f58e79c25878983fbfe8ea287667cc7a4985fc55e775f646309177766b09a")
 
-	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "files", "staging-root.json"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "examples", "allodium-reference-tiers", "staging-root.json"))
 	if err != nil {
 		t.Fatalf("read staging-root.json: %v", err)
 	}

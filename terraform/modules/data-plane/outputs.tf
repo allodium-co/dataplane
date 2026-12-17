@@ -13,28 +13,13 @@ output "issuer_namespace" {
   value       = kubernetes_namespace.pl_issuer.metadata[0].name
 }
 
-output "storage_release_name" {
-  description = "Helm release name for the allodium-dataplane-storage chart."
-  value       = helm_release.pl_storage.name
-}
-
-output "compute_release_name" {
-  description = "Helm release name for the allodium-dataplane-compute chart."
-  value       = helm_release.pl_compute.name
-}
-
-output "issuer_release_name" {
-  description = "Helm release name for the allodium-dataplane-issuer chart."
-  value       = helm_release.pl_issuer.name
-}
-
-output "chart_version" {
-  description = "Chart version deployed to both namespaces (echoes var.chart_version)."
-  value       = helm_release.pl_compute.version
+output "installed_release" {
+  description = "Version of the release the updater has installed, as recorded in its PlatformState. During an upgrade, and after a failed one, this is the release before it."
+  value       = try(coalesce(data.kubernetes_resources.platform_state.objects[0].status.applied.version), "")
 }
 
 output "updater_namespace" {
-  description = "Kubernetes namespace the read-only release verifier is installed into."
+  description = "Kubernetes namespace the updater (the release verifier and the release applier) is installed into."
   value       = kubernetes_namespace.pl_updater.metadata[0].name
 }
 
@@ -44,7 +29,7 @@ output "updater_allowlist_name" {
 }
 
 output "updater_install_config_name" {
-  description = "Name of the ConfigMap in updater_namespace holding the non-secret install facts rendered by the release verifier."
+  description = "Name of the ConfigMap in updater_namespace holding the non-secret install facts the updater renders the platform charts from."
   value       = kubernetes_config_map.install_config.metadata[0].name
 }
 

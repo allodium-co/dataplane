@@ -4,7 +4,8 @@ locals {
     "app.kubernetes.io/component" = "release-verifier"
   }
 
-  updater_pinned_root_json = var.updater_pinned_root != "" ? var.updater_pinned_root : file("${path.module}/files/staging-root.json")
+  # As the applier computes it: the digest of the file the ConfigMap mounts.
+  updater_pinned_root_fingerprint = "sha256:${sha256(var.updater_pinned_root)}"
 
   # Which published release this copy of the module is, and the updater image
   # built with it. Both are null in git: the image's digest exists only once
@@ -19,14 +20,6 @@ locals {
   # says what to do rather than on this expression.
   updater_image_digest = try(regex("@(sha256:[0-9a-f]{64})$", local.updater_image)[0], "")
 
-  # The verifier checks only releases newer than the version it is told runs.
-  # A dev feed offers the very release Helm installs, as 0.0.0-dev.<sequence>,
-  # and that one must be checked too, so on that channel it is told the same
-  # sequence as 0.0.0-base.<sequence>: "base" sorts below "dev" in semver. The
-  # sequence stays in, because the verifier records the running images again
-  # only when this version changes, which every install has to cause.
-  updater_running_version = var.updater_channel == "dev" ? replace(var.chart_version, "-dev.", "-base.") : var.chart_version
-
   updater_feed_scheme = try(regex("^(https?)://", var.updater_feed_url)[0], "https")
   updater_feed_explicit_port = try(
     tonumber(regex("^https?://(?:\\[[0-9A-Fa-f:]+\\]|[^/:]+):([0-9]+)", var.updater_feed_url)[0]),
@@ -35,6 +28,44 @@ locals {
   updater_feed_port = coalesce(local.updater_feed_explicit_port, local.updater_feed_scheme == "https" ? 443 : 80)
 
   updater_image_pull_secrets = [for s in kubernetes_secret.updater_image_pull : { name = s.metadata[0].name }]
+
+  # What both processes have to be told alike: the verifier promotes a release by
+  # these settings, and the applier checks it again by the same ones.
+  updater_common_env = concat(
+    [
+      { name = "VERIFIER_NAMESPACE", value = kubernetes_namespace.pl_updater.metadata[0].name },
+      { name = "VERIFIER_PINNED_ROOT", value = "/etc/allodium-updater/root.json" },
+      { name = "VERIFIER_MIN_SEQUENCE", value = tostring(var.updater_min_sequence) },
+      { name = "VERIFIER_CHANNEL", value = var.updater_channel },
+      { name = "VERIFIER_UPDATE_POLICY", value = var.update_policy },
+      { name = "VERIFIER_RELEASE_VERSION", value = var.release_version },
+      { name = "VERIFIER_FEED_URL", value = var.updater_feed_url },
+      { name = "VERIFIER_IMAGE_REGISTRY", value = var.updater_image_registry },
+      { name = "VERIFIER_ALLOWLIST_NAME", value = local.updater_allowlist_name },
+      { name = "VERIFIER_INSTALL_CONFIG_NAME", value = kubernetes_config_map.install_config.metadata[0].name },
+      {
+        name = "VERIFIER_NAMESPACE_MAP"
+        value = join(",", [
+          "issuer=${kubernetes_namespace.pl_issuer.metadata[0].name}",
+          "storage=${kubernetes_namespace.pl_storage.metadata[0].name}",
+          "compute=${kubernetes_namespace.pl_compute.metadata[0].name}",
+        ])
+      },
+    ],
+    length(var.updater_cosign_public_keys) > 0 ? [
+      { name = "VERIFIER_COSIGN_PUBLIC_KEYS_FILE", value = "/etc/allodium-updater-cosign/keys.pem" },
+    ] : [],
+  )
+
+  # Both processes read these only at start, so a change has to restart them.
+  updater_pod_annotations = merge(
+    {
+      "checksum/pinned-root" = sha256(var.updater_pinned_root)
+    },
+    length(var.updater_cosign_public_keys) > 0 ? {
+      "checksum/cosign-keys" = sha256(join("\n", var.updater_cosign_public_keys))
+    } : {},
+  )
 
   updater_readonly_namespaces = {
     issuer  = kubernetes_namespace.pl_issuer.metadata[0].name
@@ -209,7 +240,7 @@ resource "kubernetes_config_map" "updater_pinned_root" {
   }
 
   data = {
-    "root.json" = local.updater_pinned_root_json
+    "root.json" = var.updater_pinned_root
   }
 }
 
@@ -249,6 +280,11 @@ resource "kubernetes_manifest" "updater_allowlist" {
   lifecycle {
     ignore_changes = [manifest]
   }
+
+  # Planning this needs its CRD, and the check says what to do without one.
+  depends_on = [
+    terraform_data.install_checks,
+  ]
 }
 
 resource "kubernetes_network_policy" "updater_default_deny_egress" {
@@ -362,8 +398,6 @@ resource "kubernetes_network_policy" "updater_apiserver_egress" {
 }
 
 resource "kubernetes_network_policy" "updater_feed_egress" {
-  count = var.updater_feed_url != "" && length(var.updater_feed_cidrs) > 0 ? 1 : 0
-
   metadata {
     name      = "allow-updater-feed-egress"
     namespace = kubernetes_namespace.pl_updater.metadata[0].name
@@ -447,6 +481,147 @@ resource "kubernetes_manifest" "updater_image_digests_policy_binding" {
   ]
 }
 
+# Everything the two updater Deployments need, in one place, so that the policy
+# naming the one digest this namespace admits is the last thing to change
+# before them. An apply that stops on anything here leaves the policy and the
+# Deployments on the same digest, and their pods can still restart.
+# scripts/check-updater-digest-order.sh fails when a Deployment waits for
+# something that is missing here.
+#
+# The updater creates pods that mount, pull with or run as what is listed, so
+# each has to exist before the first release is applied.
+resource "terraform_data" "updater_prerequisites" {
+  depends_on = [
+    terraform_data.install_checks,
+    kubernetes_config_map.install_config,
+
+    # The issuer, storage and compute namespaces.
+    kubernetes_namespace.pl_issuer,
+    kubernetes_namespace.pl_compute,
+    kubernetes_namespace.pl_storage,
+    kubernetes_secret.issuer_image_pull,
+    kubernetes_service_account.issuer,
+    kubernetes_service_account.issuer_key_rotator,
+    kubernetes_service_account.issuer_key_init,
+    kubernetes_service_account.issuer_jwks_tls_init,
+    kubernetes_service_account.issuer_sa_init,
+    kubernetes_service_account.issuer_valkey_init,
+    kubernetes_service_account.gateway,
+    kubernetes_cluster_role.issuer_tokenreview,
+    kubernetes_cluster_role_binding.issuer_tokenreview,
+    kubernetes_role.issuer_event_writer,
+    kubernetes_role_binding.issuer_event_writer,
+    kubernetes_role.issuer_key_rotator,
+    kubernetes_role_binding.issuer_key_rotator,
+    kubernetes_role_binding.issuer_key_rotator_cron,
+    kubernetes_role.issuer_jwks_tls_init,
+    kubernetes_role_binding.issuer_jwks_tls_init,
+    kubernetes_role.issuer_jwks_ca_mirror,
+    kubernetes_role_binding.issuer_jwks_ca_mirror,
+    kubernetes_role.issuer_sa_init,
+    kubernetes_role_binding.issuer_sa_init,
+    kubernetes_role.issuer_key_init,
+    kubernetes_role_binding.issuer_key_init,
+    kubernetes_role.issuer_valkey_init,
+    kubernetes_role_binding.issuer_valkey_init,
+    kubernetes_config_map.issuer_idp_mapping,
+    kubernetes_network_policy.issuer_default_deny_egress,
+    kubernetes_network_policy.issuer_default_deny_ingress,
+    kubernetes_network_policy.issuer_dns_egress,
+    kubernetes_network_policy.issuer_idp_egress,
+    kubernetes_network_policy.issuer_apiserver_egress,
+    kubernetes_network_policy.issuer_jwks_tls_init_apiserver_egress,
+    kubernetes_network_policy.issuer_valkey_init_apiserver_egress,
+    kubernetes_network_policy.issuer_signing_key_init_apiserver_egress,
+    kubernetes_network_policy.issuer_sa_init_apiserver_egress,
+    kubernetes_network_policy.issuer_signing_key_rotate_apiserver_egress,
+    kubernetes_network_policy.issuer_public_ingress,
+    kubernetes_secret.postgres_admin,
+    kubernetes_secret.storage_image_pull,
+    kubernetes_service_account.postgres_role_secrets,
+    kubernetes_role.postgres_role_secrets,
+    kubernetes_role_binding.postgres_role_secrets,
+    kubernetes_role.postgres_role_secrets_mirror,
+    kubernetes_role_binding.postgres_role_secrets_mirror,
+    kubernetes_network_policy.storage_query_log_reader_default_deny,
+    kubernetes_network_policy.storage_query_log_reader_dns_egress,
+    kubernetes_secret.agent_token,
+    kubernetes_secret.spark_object_store_credentials,
+    kubernetes_secret.control_plane_ca,
+    kubernetes_config_map.tool_gateway_ca,
+    kubernetes_secret.image_pull,
+    kubernetes_service_account.agent,
+    kubernetes_service_account.trino_warehouse,
+    kubernetes_service_account.spark_driver,
+    kubernetes_service_account.spark_executor,
+    kubernetes_service_account.polaris_bootstrap,
+    kubernetes_service_account.polaris_creds_init,
+    kubernetes_service_account.trino_internal_init,
+    kubernetes_service_account.gateway_mask_salt_init,
+    kubernetes_service_account.gateway_valkey_init,
+    kubernetes_role.agent_compute_manager,
+    kubernetes_role_binding.agent_compute_manager,
+    kubernetes_role.spark_driver,
+    kubernetes_role_binding.spark_driver,
+    kubernetes_role.trino_internal_init,
+    kubernetes_role_binding.trino_internal_init,
+    kubernetes_role.polaris_bootstrap,
+    kubernetes_role_binding.polaris_bootstrap,
+    kubernetes_role.polaris_creds_init,
+    kubernetes_role_binding.polaris_creds_init,
+    kubernetes_cluster_role.gateway_tokenreview,
+    kubernetes_cluster_role_binding.gateway_tokenreview,
+    kubernetes_role.gateway_mask_salt_init,
+    kubernetes_role_binding.gateway_mask_salt_init,
+    kubernetes_role.gateway_valkey_init,
+    kubernetes_role_binding.gateway_valkey_init,
+    kubernetes_priority_class.spark_executor,
+    kubernetes_resource_quota.spark_executors,
+    kubernetes_manifest.spark_admission_policy,
+    kubernetes_manifest.spark_admission_policy_binding,
+    kubernetes_network_policy.compute_default_deny_egress,
+    kubernetes_network_policy.compute_default_deny_ingress,
+    kubernetes_network_policy.compute_dns_egress,
+    kubernetes_network_policy.compute_agent_gateway_egress,
+    kubernetes_network_policy.compute_object_store_egress_polaris,
+    kubernetes_network_policy.compute_object_store_egress_trino,
+    kubernetes_network_policy.compute_object_store_egress_spark_driver,
+    kubernetes_network_policy.compute_object_store_egress_spark_executor,
+    kubernetes_network_policy.compute_object_store_egress_gateway,
+    kubernetes_network_policy.compute_agent_apiserver_egress,
+    kubernetes_network_policy.compute_polaris_bootstrap_apiserver_egress,
+    kubernetes_network_policy.compute_spark_driver_apiserver_egress,
+    kubernetes_network_policy.compute_gateway_apiserver_egress,
+    kubernetes_network_policy.compute_init_secrets_apiserver_egress,
+    kubernetes_network_policy.compute_polaris_schema_bootstrap_postgres_egress,
+    kubernetes_network_policy.compute_query_log_collector_egress,
+    kubernetes_network_policy.compute_query_log_collector_metrics_ingress,
+    kubernetes_network_policy.compute_gateway_public_ingress,
+    kubernetes_network_policy.compute_tool_session_ingress_controller_egress,
+
+    # The verifier and the applier.
+    kubernetes_role_binding.updater_own,
+    kubernetes_role_binding.updater_readonly,
+    kubernetes_role_binding.updater_applier_own,
+    kubernetes_role.updater_applier_platform,
+    kubernetes_config_map.updater_pinned_root,
+    kubernetes_config_map.updater_cosign_keys,
+    kubernetes_secret.updater_image_pull,
+    kubernetes_network_policy.updater_default_deny_egress,
+    kubernetes_network_policy.updater_default_deny_ingress,
+    kubernetes_network_policy.updater_dns_egress,
+    kubernetes_network_policy.updater_apiserver_egress,
+    kubernetes_network_policy.updater_feed_egress,
+    kubernetes_network_policy.updater_applier_egress,
+    kubernetes_manifest.updater_allowlist,
+    kubernetes_manifest.updater_image_digests_policy_binding,
+    kubernetes_manifest.updater_applier_fence_policy_binding,
+    kubernetes_manifest.updater_networkpolicy_fence_policy_binding,
+    kubernetes_manifest.updater_pod_fence_policy_binding,
+    kubernetes_manifest.updater_state_fence_policy_binding,
+  ]
+}
+
 resource "kubernetes_manifest" "updater_self_digest_policy" {
   manifest = yamldecode(templatefile("${path.module}/files/updater-self-digest-policy.yaml.tftpl", {
     updater_namespace    = kubernetes_namespace.pl_updater.metadata[0].name
@@ -458,12 +633,8 @@ resource "kubernetes_manifest" "updater_self_digest_policy" {
     force_conflicts = true
   }
 
-  # The Deployment waits for these too. An upgrade that fails on one of them
-  # then leaves both on the old digest, so the updater's pod can still restart.
   depends_on = [
-    helm_release.pl_issuer,
-    helm_release.pl_storage,
-    helm_release.pl_compute,
+    terraform_data.updater_prerequisites,
   ]
 }
 
@@ -517,15 +688,8 @@ resource "kubernetes_deployment" "updater" {
 
     template {
       metadata {
-        labels = local.updater_pod_labels
-        annotations = merge(
-          {
-            "checksum/pinned-root" = sha256(local.updater_pinned_root_json)
-          },
-          length(var.updater_cosign_public_keys) > 0 ? {
-            "checksum/cosign-keys" = sha256(join("\n", var.updater_cosign_public_keys))
-          } : {},
-        )
+        labels      = local.updater_pod_labels
+        annotations = local.updater_pod_annotations
       }
 
       spec {
@@ -561,34 +725,12 @@ resource "kubernetes_deployment" "updater" {
             protocol       = "TCP"
           }
 
-          env {
-            name  = "VERIFIER_NAMESPACE"
-            value = kubernetes_namespace.pl_updater.metadata[0].name
-          }
-
-          env {
-            name  = "VERIFIER_PINNED_ROOT"
-            value = "/etc/allodium-updater/root.json"
-          }
-
-          env {
-            name  = "VERIFIER_MIN_SEQUENCE"
-            value = tostring(var.updater_min_sequence)
-          }
-
-          env {
-            name  = "VERIFIER_CHANNEL"
-            value = var.updater_channel
-          }
-
-          env {
-            name  = "VERIFIER_UPDATE_POLICY"
-            value = var.update_policy
-          }
-
-          env {
-            name  = "VERIFIER_RELEASE_VERSION"
-            value = var.release_version
+          dynamic "env" {
+            for_each = local.updater_common_env
+            content {
+              name  = env.value.name
+              value = env.value.value
+            }
           }
 
           env {
@@ -606,29 +748,6 @@ resource "kubernetes_deployment" "updater" {
             value = var.updater_minor_soak
           }
 
-          dynamic "env" {
-            for_each = length(var.updater_cosign_public_keys) > 0 ? [1] : []
-            content {
-              name  = "VERIFIER_COSIGN_PUBLIC_KEYS_FILE"
-              value = "/etc/allodium-updater-cosign/keys.pem"
-            }
-          }
-
-          env {
-            name  = "VERIFIER_FEED_URL"
-            value = var.updater_feed_url
-          }
-
-          env {
-            name  = "VERIFIER_IMAGE_REGISTRY"
-            value = var.updater_image_registry
-          }
-
-          env {
-            name  = "VERIFIER_RUNNING_VERSION"
-            value = local.updater_running_version
-          }
-
           env {
             name  = "VERIFIER_POLL_INTERVAL"
             value = var.updater_poll_interval
@@ -641,25 +760,6 @@ resource "kubernetes_deployment" "updater" {
               kubernetes_namespace.pl_storage.metadata[0].name,
               kubernetes_namespace.pl_compute.metadata[0].name,
             ])
-          }
-
-          env {
-            name = "VERIFIER_NAMESPACE_MAP"
-            value = join(",", [
-              "issuer=${kubernetes_namespace.pl_issuer.metadata[0].name}",
-              "storage=${kubernetes_namespace.pl_storage.metadata[0].name}",
-              "compute=${kubernetes_namespace.pl_compute.metadata[0].name}",
-            ])
-          }
-
-          env {
-            name  = "VERIFIER_ALLOWLIST_NAME"
-            value = local.updater_allowlist_name
-          }
-
-          env {
-            name  = "VERIFIER_INSTALL_CONFIG_NAME"
-            value = kubernetes_config_map.install_config.metadata[0].name
           }
 
           env {
@@ -763,25 +863,8 @@ resource "kubernetes_deployment" "updater" {
   }
 
   depends_on = [
-    helm_release.pl_issuer,
-    helm_release.pl_storage,
-    helm_release.pl_compute,
-    kubernetes_role_binding.updater_own,
-    kubernetes_role_binding.updater_readonly,
-    kubernetes_config_map.updater_pinned_root,
-    kubernetes_config_map.updater_cosign_keys,
-    kubernetes_config_map.install_config,
-    kubernetes_manifest.updater_allowlist,
-    kubernetes_secret.updater_image_pull,
-    kubernetes_network_policy.updater_default_deny_egress,
-    kubernetes_network_policy.updater_default_deny_ingress,
-    kubernetes_network_policy.updater_dns_egress,
-    kubernetes_network_policy.updater_apiserver_egress,
-    kubernetes_network_policy.updater_feed_egress,
-    kubernetes_manifest.updater_image_digests_policy_binding,
-    # The policy names the one digest the namespace admits, so it has to carry a
-    # new image's digest before the Deployment asks for a pod with it.
     kubernetes_manifest.updater_self_digest_policy,
     kubernetes_manifest.updater_self_digest_policy_binding,
+    kubernetes_role_binding.updater_applier_platform,
   ]
 }

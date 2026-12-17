@@ -171,7 +171,7 @@ check_stamp() {
 }
 
 # plan_module <module dir> [updater_image]: plans install-config and the
-# updater container's image, into $work/plan/plan.json. Returns 1 when
+# updater containers' image, into $work/plan/plan.json. Returns 1 when
 # terraform refuses the plan, with its output in $work/plan/plan.txt.
 plan_module() {
   local dir="$1" updater_line="" root="$work/plan" image
@@ -187,11 +187,12 @@ locals {
   installed_crd_revisions = {}
 }
 EOF
-  # The updater's Deployment can't be planned without a cluster, so the
-  # expression of its image is repeated in a resource that needs none.
-  image="$(sed -n 's/^ *image *= *//p' "$root/module/updater.tf")"
+  # The updater's workloads can't be planned without a cluster, so the
+  # expression of their image is repeated in a resource that needs none. The
+  # namespace admits one digest, so all of them have to share it.
+  image="$(sed -n 's/^ *image *= *//p' "$root"/module/*.tf | sort -u)"
   if [ -z "$image" ] || [[ "$image" == *$'\n'* ]]; then
-    fail "want exactly one container image in updater.tf, found: ${image:-none}"
+    fail "want one image expression in all of the module's containers, found: ${image:-none}"
   fi
   cat >"$root/module/check_updater_image.tf" <<EOF
 resource "terraform_data" "check_updater_image" {
@@ -202,10 +203,6 @@ EOF
   cat >"$root/main.tf" <<EOF
 terraform {
   required_providers {
-    helm = {
-      source  = "hashicorp/helm"
-      version = "~> 2.12"
-    }
     kubernetes = {
       source  = "hashicorp/kubernetes"
       version = "~> 2.27"
@@ -217,17 +214,14 @@ provider "kubernetes" {
   host = "https://127.0.0.1:1"
 }
 
-provider "helm" {
-  kubernetes {
-    host = "https://127.0.0.1:1"
-  }
-}
-
 module "data_plane" {
   source = "./module"
 
   # Not the module's version, so that a module_version taken from it shows.
-  chart_version          = "0.0.0-charts"
+  release_version        = "0.0.0-platform"
+  updater_pinned_root    = jsonencode({ signed = { _type = "root" } })
+  updater_feed_url       = "https://releases.example.com"
+  updater_feed_cidrs     = ["10.0.0.0/8"]
   s3_endpoint            = "https://s3.example.com"
   s3_access_key          = "ak"
   s3_secret_key          = "sk"
