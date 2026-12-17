@@ -457,6 +457,14 @@ resource "kubernetes_manifest" "updater_self_digest_policy" {
     name            = "allodium-dataplane-updater"
     force_conflicts = true
   }
+
+  # The Deployment waits for these too. An upgrade that fails on one of them
+  # then leaves both on the old digest, so the updater's pod can still restart.
+  depends_on = [
+    helm_release.pl_issuer,
+    helm_release.pl_storage,
+    helm_release.pl_compute,
+  ]
 }
 
 resource "kubernetes_manifest" "updater_self_digest_policy_binding" {

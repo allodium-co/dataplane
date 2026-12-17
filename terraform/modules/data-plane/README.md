@@ -184,6 +184,7 @@ filesystem dependency on anything outside itself.
 
 ## Requirements
 
+- Terraform 1.7 or newer.
 - Kubernetes 1.30 or newer. The compute and agent charts declare
   `kubeVersion: ">=1.30.0-0"`, because the Spark admission policy is a
   ValidatingAdmissionPolicy (`admissionregistration.k8s.io/v1`), GA in 1.30.
@@ -482,7 +483,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `updater_soak` | `72h` | How long a patch, or a release that needs approval, waits after it was first verified before it is promoted, as a Go duration. Not applied under `manual` or to a first install. |
 | `updater_minor_soak` | `168h` | The same for every other release. |
 | `updater_feed_url` | `""` (offline mode) | Optional HTTP(S) base URL of the signed TUF release feed to poll. Empty keeps the verifier offline (allow-list reconciliation and drift scanning only) so customer installs never silently dial staging. See "Release verifier" below. |
-| `updater_feed_cidrs` | `[]` (no feed egress) | Optional IPv4/IPv6 CIDRs the release verifier may dial to reach `updater_feed_url` under default-deny egress. For the public staging feed, use `https://allodium-co.github.io/releases/staging/egress-cidrs.json`. |
+| `updater_feed_cidrs` | `[]` (no feed egress) | Optional IPv4/IPv6 CIDRs the release verifier and the release applier may dial to reach `updater_feed_url` under default-deny egress. For the public staging feed, use `https://allodium-co.github.io/releases/staging/egress-cidrs.json`. |
 | `updater_channel` | `stable` | Release channel the verifier tracks: `stable`, `beta`, or `dev`. |
 | `updater_image_registry` | `""` (`ghcr.io/allodium-co/dataplane`) | Registry and path first-party images are run from, e.g. `registry.example.com/allodium`. Set it when the image inputs name a mirror, so the verifier does not report every mirrored image as a change. |
 | `updater_poll_interval` | `5m` | How often the release verifier polls the feed and scans platform namespaces for image drift, as a positive Go duration. |

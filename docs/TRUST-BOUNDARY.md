@@ -851,10 +851,12 @@ The updater namespace admits only pods that run the updater image pinned in
 Terraform, also when a cluster administrator creates them. But that policy
 checks the image, not who asks. Whoever can create pods there, directly or
 through a Deployment or Job, or can create ServiceAccount tokens there, can act
-as the applier. So can whoever may impersonate it or exec into a pod there.
-Give those rights in that namespace only to cluster administrators; the module
-gives them to nobody. A cluster-wide right, such as an operator that may create
-Deployments in every namespace, counts too.
+as the applier. So can whoever may impersonate it, exec into a pod there, or
+create a Secret there and read it back, because Kubernetes writes a token into a
+Secret that names a ServiceAccount. Give those rights in that namespace only to
+cluster administrators; the module gives them to nobody. A cluster-wide right
+counts too: an operator that may create Deployments, tokens or Secrets in every
+namespace, as External Secrets may, has to be trusted like an administrator.
 
 ### Machine clients
 

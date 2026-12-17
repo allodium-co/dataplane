@@ -272,8 +272,8 @@ verify-agent-rbac:
 # Live:   each holds every right in the module's files/updater-rbac.json
 #         and is denied Secrets, RBAC, pods, the other's objects and the other
 #         tenant; the updater namespace refuses any image but the pinned one;
-#         nobody but Kubernetes and cluster administrators can act as the
-#         applier.
+#         nobody but Kubernetes, cluster administrators and the subjects in
+#         TRUSTED_SUBJECTS can act as the applier.
 # Requires: make up-tenant already done for two tenants. OTHER_TENANT names the
 #   second one (default: one found on the cluster). ALLOW_SINGLE_TENANT=1 skips
 #   the isolation checks when there is only one.

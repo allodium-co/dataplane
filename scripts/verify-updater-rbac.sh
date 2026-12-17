@@ -7,7 +7,8 @@
 #   - Secrets, RBAC, impersonation, tokens, pods, the updater's own objects and
 #     cluster-scoped objects are out of reach, as is the other tenant;
 #   - the updater namespace refuses a pod with any image but the pinned one;
-#   - only Kubernetes itself and cluster administrators can act as the applier.
+#   - only Kubernetes itself, cluster administrators and the subjects named in
+#     TRUSTED_SUBJECTS can act as the applier.
 # It changes nothing: it creates access reviews, dry-run pods and tokens.
 #
 # Usage: scripts/verify-updater-rbac.sh <tenant> [other-tenant]
@@ -17,6 +18,11 @@
 #   OTHER_TENANT         second tenant, for the isolation checks (default: another
 #                        updater namespace found on the cluster)
 #   ALLOW_SINGLE_TENANT  1 skips the isolation checks when there is no other tenant
+#   TRUSTED_SUBJECTS     subjects that may act as the applier because whoever runs
+#                        the cluster trusts them like an administrator, such as an
+#                        operator that creates tokens in every namespace. Comma
+#                        separated, as this check names them:
+#                        "ServiceAccount external-secrets/external-secrets"
 #   UPDATER_NS, ISSUER_NS, STORAGE_NS, COMPUTE_NS
 #                        the tenant's namespaces (default: tenant-<tenant>-<role>)
 #   KUBE_CONTEXT         kubectl context (default: current context)
@@ -221,10 +227,11 @@ judge_resources() {
 # Report lines for every subject that can act as the applier in the updater
 # namespace. $1: file with that namespace's Roles and RoleBindings, $2: file with
 # the ClusterRoles and ClusterRoleBindings, $3: the updater namespace.
-# "strict" permissions fail for anyone but Kubernetes itself and cluster
-# administrators; the others are roundabout ways, which are listed to judge.
+# $4: the trusted subjects, comma separated. "strict" permissions fail for anyone
+# but Kubernetes itself, cluster administrators and those; the others are
+# roundabout ways, which are listed to judge.
 judge_applier_impostors() {
-  jq -nr --slurpfile own "$1" --slurpfile cluster "$2" --arg ns "$3" --arg applier "$APPLIER" '
+  jq -nr --slurpfile own "$1" --slurpfile cluster "$2" --arg ns "$3" --arg trusted "$4" --arg applier "$APPLIER" '
     def covers($wanted): (. // []) | any(. == "*" or . == $wanted);
     def covers_resource($wanted):
       ($wanted | split("/")[1] // "") as $sub
@@ -246,7 +253,7 @@ judge_applier_impostors() {
         {g: "", r: "pods/ephemeralcontainers", v: ["update", "patch"]}
       ] as $strict
     | [
-        {g: "", r: "secrets", v: ["create", "update", "patch"], why: "a token Secret for the applier"},
+        {g: "", r: "secrets", v: ["create", "update", "patch"], why: "a token Secret for the applier, with help from someone who can read it"},
         {g: "", r: "nodes/proxy", v: ["get", "create"], why: "exec through the kubelet", cluster_only: true},
         (("roles", "clusterroles") | {g: "rbac.authorization.k8s.io", r: ., v: ["bind", "escalate"], why: "granting itself more"})
       ] as $roundabout
@@ -256,12 +263,24 @@ judge_applier_impostors() {
           | [$p.v[] | . as $verb | select(any($rules[];
               (.apiGroups | covers($p.g)) and (.resources | covers_resource($p.r)) and (.verbs | covers($verb)) and names_reach($p.names)))]
           | select(. != []) | "\(join(",")) \($p.r)\(if $p.why then " (\($p.why))" else "" end)"];
+      # Kubernetes writes a lasting token into a Secret that names an account, so
+      # creating one and reading it back is a token for that account.
+      def makes_token_secrets:
+        . as $rules
+        | def may($verb): any($rules[]; (.apiGroups | covers("")) and (.resources | covers_resource("secrets"))
+            and (.verbs | covers($verb)) and ($verb == "create" or (.resourceNames // []) == []));
+        if may("create") and (may("get") or may("list") or may("watch")) then ["create and read secrets"] else [] end;
       def subject:
         if .kind == "ServiceAccount" then "ServiceAccount \(.namespace // "")/\(.name)" else "\(.kind) \(.name)" end;
-      def of_kubernetes:
-        (.kind == "Group" and (.name | . == "system:masters" or . == "kubeadm:cluster-admins" or . == "system:serviceaccounts:kube-system"))
-        or (.kind == "User" and (.name | . == "system:kube-controller-manager" or . == "system:kube-scheduler" or startswith("system:serviceaccount:kube-system:")))
-        or (.kind == "ServiceAccount" and .namespace == "kube-system");
+      ($trusted | split(",") | map(gsub("^ +| +$"; "")) | map(select(. != ""))) as $trusted_subjects
+    | def of_kubernetes($b):
+        (.kind == "Group" and .name == "system:masters")
+        or ($b.kind == "ClusterRoleBinding" and (
+          ($b.metadata.name | startswith("system:controller:"))
+            and ((.kind == "ServiceAccount" and .namespace == "kube-system")
+              or (.kind == "User" and (.name | startswith("system:serviceaccount:kube-system:"))))
+          or (.kind == "User" and (.name | . == "system:kube-controller-manager" or . == "system:kube-scheduler"))));
+      def an_administrator($b): $b.kind == "ClusterRoleBinding" and $b.roleRef.name == "cluster-admin";
       def a_node: .kind == "Group" and .name == "system:nodes";
 
       ([$own[].items[]?, $cluster[].items[]?]) as $objects
@@ -272,18 +291,20 @@ judge_applier_impostors() {
        else "FAIL\tno RoleBindings in \($ns) or no ClusterRoleBindings were read, so nothing shows who can act as \($applier)" end),
       ([$bindings[] | . as $b
         | ([$roles[] | select(.kind == $b.roleRef.kind and .metadata.name == $b.roleRef.name) | .rules[]?]) as $rules
-        | ($rules | holds($strict; $b.kind == "ClusterRoleBinding")) as $direct
+        | ($rules | holds($strict; $b.kind == "ClusterRoleBinding") + makes_token_secrets) as $direct
         | ($rules | holds($roundabout; $b.kind == "ClusterRoleBinding")) as $indirect
         | $b.subjects[]? | . as $s
         | "\($s | subject), bound by \($b.kind) \($b.metadata.name) to \($b.roleRef.kind) \($b.roleRef.name)" as $who
-        | if ($s | of_kubernetes) then {level: "ok"}
+        | if ($s | of_kubernetes($b)) then {level: "ok"}
+          elif ($s | an_administrator($b)) then {level: "NOTE", text: "\($s | subject) is a cluster administrator, through \($b.metadata.name)"}
+          elif $direct != [] and ($trusted_subjects | index($s | subject)) then {level: "NOTE", text: "\($who), is trusted to act as \($applier): \($direct | join("; "))"}
           elif $direct != [] and ($s | a_node) then {level: "NOTE", text: "nodes, through \($b.metadata.name), may: \($direct | join("; "))"}
           elif $direct != [] then {level: "FAIL", text: "\($who), can act as \($applier): \($direct | join("; "))"}
           elif $indirect != [] then {level: "NOTE", text: "\($who), has a roundabout way to act as \($applier): \($indirect | join("; "))"}
           else {level: "ok"} end] as $verdicts
        | ($verdicts[] | select(.level != "ok") | "\(.level)\t\(.text)"),
          (if any($verdicts[]; .level == "FAIL") then empty
-          else "PASS\tonly Kubernetes itself and cluster administrators can act as \($applier) (\($verdicts | length) subjects of \($bindings | length) bindings checked)" end))'
+          else "PASS\tbeyond Kubernetes itself and the subjects noted above, nobody can act as \($applier) (\($verdicts | length) subjects of \($bindings | length) bindings checked)" end))'
 }
 
 # Report lines on the cluster-scoped policies of both tenants. $1: file with the
@@ -487,7 +508,7 @@ check_impostors() {
     fail "the Roles and bindings cannot be read"
     return
   fi
-  judge_applier_impostors "$WORK/own-rbac.json" "$WORK/cluster-rbac.json" "$UPDATER_NS" >"$WORK/report"
+  judge_applier_impostors "$WORK/own-rbac.json" "$WORK/cluster-rbac.json" "$UPDATER_NS" "${TRUSTED_SUBJECTS:-}" >"$WORK/report"
   report "$WORK/report"
 }
 
