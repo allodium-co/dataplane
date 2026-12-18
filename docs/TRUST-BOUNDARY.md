@@ -779,19 +779,23 @@ controller, the agent or a cluster administrator. It checks that:
   two audiences the platform uses.
 
 The verified digests are the ones signed releases list for a component, kept
-in the `ImageAllowList` resource under `spec.verified`. Digests captured from
-running pods (`spec.baseline`), or added by an operator (`spec.extra`), are in
-the same resource but don't count here, and a component with no verified digest
-is allowed none. The policy never reads a pod label, because whoever creates a
-pod chooses its labels.
+in the `ImageAllowList` resource under `spec.verified`. Digests added by an
+operator (`spec.extra`) are in the same resource but don't count here, and a
+component with no verified digest is allowed none. The policy never reads a pod
+label, because whoever creates a pod chooses its labels.
 
-`spec.components` is the list for pods in general: the baseline plus the
-verified digests, made again at every check. When a release is revoked, when a
-newer one is verified as installed, or when the install is pinned to another
-trusted root, the release's digests leave both `spec.verified` and
-`spec.components`. A digest stays in both when another listed release has it,
-and in `spec.components` when the baseline has it. The baseline is captured
-once, at the first check that could read the digest of every running image.
+The list holds nothing else: `spec.verified`, made again at every check from
+the signed releases that are promoted or verified as installed, and
+`spec.extra`. The verifier never adds a digest because a pod runs it, since
+whoever creates a pod chooses its image and its labels. The policy that checks
+pods in general reads both fields, for the pod's component. When a release is
+revoked, when a newer one is verified as installed, or when the install is
+pinned to another trusted root, the release's digests leave `spec.verified`,
+unless another listed release has them; its pods are refused at their next
+restart once the policies enforce. A release on hold that is installed stays
+listed. That policy checks a pod when it is created or its spec changes, not
+when only its labels or finalizers do, so a pod whose image has left the list
+can still be cleaned up.
 
 The release verifier doesn't take the applier's record of the installed release
 on trust. The record counts only when the platform's Deployments and
@@ -825,10 +829,13 @@ what someone who can create pods in the issuer namespace can do with the key,
 but doesn't rule out misuse: keep that permission to the administrators you
 would trust with the key.
 
-Today this policy only warns the requester and adds an audit annotation: it
-doesn't refuse a pod, so it shows a misuse rather than preventing it. The
-component that applies releases is held to the same rules by a second policy,
-which does refuse the workloads it writes.
+This policy refuses a pod that breaks these rules, as does the policy that
+admits only image digests promoted releases list, for every pod in the
+platform namespaces. An administrator can set both back to warning only,
+through the module's `updater_admission_enforcement`, to recover when they
+refuse pods the platform needs. The component that applies releases is held
+to the same rules by a second policy, which refuses the workloads it writes
+whatever that setting.
 
 Separately, Kubernetes' Pod Security Admission does refuse pods: the issuer
 namespace enforces the `restricted` level, and the storage and compute
@@ -855,8 +862,8 @@ Admission policies that refuse, not only warn, limit what the applier writes:
 
 - it changes and deletes only objects that belong to the platform, so not the
   network rules Terraform set up;
-- it runs only images, by digest, that a promoted release lists, that ran when
-  the install was first checked, or that you allowed yourself;
+- it runs only images, by digest, that a promoted release lists or that you
+  allowed yourself;
 - it gives the token-signing key, and the platform's ServiceAccounts, only to
   images that signed releases list for them, under the rules for pods above;
 - its Services are reachable only inside the cluster;

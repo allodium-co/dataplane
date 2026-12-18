@@ -1309,9 +1309,9 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 	}
 
 	key := AllowListKey("tenant-compute", "trino-coordinator")
-	allowed := allowStore.spec.Components[key]
-	if !slices.Contains(allowed, d142) || !slices.Contains(allowed, d143) {
-		t.Errorf("allowlist[%s] = %v, want baseline %s and promoted %s", key, allowed, d142, d143)
+	allowed := allowStore.spec.Verified[key]
+	if slices.Contains(allowed, d142) || !slices.Contains(allowed, d143) {
+		t.Errorf("allowlist[%s] = %v, want promoted %s and not the running %s", key, allowed, d143, d142)
 	}
 	if slices.Contains(allowed, d151) {
 		t.Errorf("allowlist[%s] = %v must not contain unpromoted 1.5.1 digest %s", key, allowed, d151)
@@ -1624,13 +1624,13 @@ func TestVerifier_UnmappedNamespaceRefusedBeforeChartFetchOrPromotion(t *testing
 	if !exists || refused.Status.Phase != PhaseRefused || refused.Status.Verified || refused.Status.Reason != string(releasetrust.ReasonUnmappedNamespace) {
 		t.Errorf("release-1.0.0 = (%+v, %v), want Refused/unmapped_namespace", refused.Status, exists)
 	}
-	for k, digests := range allowStore.spec.Components {
+	for k, digests := range allowStore.spec.Verified {
 		if slices.Contains(digests, dEvil) {
 			t.Errorf("allowlist[%s] unexpectedly contains refused digest %s", k, dEvil)
 		}
 	}
-	if !slices.Equal(allowStore.spec.Components["tenant-compute__agent"], []string{dBase}) {
-		t.Errorf("allowlist[tenant-compute__agent] = %v, want baseline [%s]", allowStore.spec.Components["tenant-compute__agent"], dBase)
+	if len(allowStore.spec.Verified) != 0 {
+		t.Errorf("allowlist = %v, want nothing: no release was promoted and the running %s is not listed", allowStore.spec.Verified, dBase)
 	}
 }
 
@@ -1698,8 +1698,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 				t.Errorf("check %s unexpectedly failed while waiting on soak: %+v", chk.Name, chk)
 			}
 		}
-		if !slices.Equal(allowStore.spec.Components[key], []string{dInstalled}) {
-			t.Fatalf("allowlist before soak = %v, want [%s]", allowStore.spec.Components[key], dInstalled)
+		if len(allowStore.spec.Verified[key]) != 0 {
+			t.Fatalf("allowlist before soak = %v, want nothing, not even the running %s", allowStore.spec.Verified[key], dInstalled)
 		}
 
 		currentTime = t0.Add(71*time.Hour + 59*time.Minute)
@@ -1738,8 +1738,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		if rel3.Status.Message != "release 1.4.3 verified and promoted" {
 			t.Errorf("poll 3 message = %q", rel3.Status.Message)
 		}
-		if !slices.Equal(allowStore.spec.Components[key], []string{dInstalled, dPatch}) {
-			t.Fatalf("allowlist after soak = %v, want [%s %s]", allowStore.spec.Components[key], dInstalled, dPatch)
+		if !slices.Equal(allowStore.spec.Verified[key], []string{dPatch}) {
+			t.Fatalf("allowlist after soak = %v, want [%s]", allowStore.spec.Verified[key], dPatch)
 		}
 	})
 
@@ -1919,8 +1919,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		if relPin.Metadata.Name != "release-1.5.0" || !relPin.Status.Gate.Promoted {
 			t.Fatalf("pinned manual release = %+v, want promoted release-1.5.0", relPin)
 		}
-		if !slices.Equal(allowStore.spec.Components[key], []string{d142, d150}) {
-			t.Fatalf("allowlist after manual promote = %v, want [%s %s]", allowStore.spec.Components[key], d142, d150)
+		if !slices.Equal(allowStore.spec.Verified[key], []string{d150}) {
+			t.Fatalf("allowlist after manual promote = %v, want [%s] and not the running %s", allowStore.spec.Verified[key], d150, d142)
 		}
 
 		feed.writeHold(tgt150.Digest(), "post-promotion hold")
@@ -1931,8 +1931,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		if heldRel.Status.Phase != PhaseRefused || heldRel.Status.Reason != string(releasetrust.ReasonHeld) {
 			t.Fatalf("held poll = %+v, want Refused/held", heldRel.Status)
 		}
-		if !slices.Equal(allowStore.spec.Components[key], []string{d142, d150}) {
-			t.Fatalf("hold after promotion must keep promoted digests in allowlist: got %v", allowStore.spec.Components[key])
+		if !slices.Equal(allowStore.spec.Verified[key], []string{d150}) {
+			t.Fatalf("hold after promotion must keep promoted digests in allowlist: got %v", allowStore.spec.Verified[key])
 		}
 
 		vRollback, err := NewVerifier(Config{

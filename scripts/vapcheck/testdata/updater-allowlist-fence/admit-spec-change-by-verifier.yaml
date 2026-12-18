@@ -1,0 +1,34 @@
+apiGroup: lakehouse.allodium.dev
+apiVersion: v1alpha1
+resource: imageallowlists
+operation: UPDATE
+namespace: tenant-a-updater
+username: system:serviceaccount:tenant-a-updater:release-verifier
+expect:
+  admitted: true
+namespaceObject:
+  metadata:
+    name: tenant-a-updater
+  status:
+    phase: Active
+object:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
+  metadata:
+    name: image-digest-allowlist
+    namespace: tenant-a-updater
+  spec:
+    verified:
+      tenant-a-compute__gateway:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+        - sha256:2222222222222222222222222222222222222222222222222222222222222222
+oldObject:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
+  metadata:
+    name: image-digest-allowlist
+    namespace: tenant-a-updater
+  spec:
+    verified:
+      tenant-a-compute__gateway:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111

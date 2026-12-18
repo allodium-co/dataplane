@@ -195,7 +195,9 @@ func TestPodsWithImagesNoReleaseListsBlockTheAdoption(t *testing.T) {
 	asIs := func(map[string]any) {}
 	unlisted := "container proxy runs " + sidecarDigest + ", which no signed release lists for it; updater_extra_allowed_digests can allow it"
 	forComponent := func(component string) map[string]any {
-		return map[string]any{computeNamespace + "__" + component: []any{appImage, sidecarDigest}, computeNamespace + "__migrate": []any{appImage}}
+		listed := map[string]any{computeNamespace + "__web": []any{appImage}, computeNamespace + "__migrate": []any{appImage}}
+		listed[computeNamespace+"__"+component] = []any{appImage, sidecarDigest}
+		return listed
 	}
 	for name, tc := range map[string]struct {
 		pod     func(pod map[string]any)
@@ -207,7 +209,7 @@ func TestPodsWithImagesNoReleaseListsBlockTheAdoption(t *testing.T) {
 			"container proxy runs proxy:1, which is not pinned by a digest; pin it and allow the digest in updater_extra_allowed_digests"},
 		"an init container":        {moveProxyTo("initContainers"), nil, unlisted},
 		"a debug container":        {moveProxyTo("ephemeralContainers"), nil, unlisted},
-		"captured from pods":       {asIs, map[string]any{"components": forComponent("web")}, unlisted},
+		"a field it does not read": {asIs, map[string]any{"components": forComponent("web")}, unlisted},
 		"verified elsewhere":       {asIs, map[string]any{"verified": forComponent("other")}, unlisted},
 		"verified":                 {asIs, map[string]any{"verified": forComponent("web")}, ""},
 		"extra":                    {asIs, map[string]any{"extra": []any{sidecarDigest}}, ""},

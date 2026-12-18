@@ -50,21 +50,21 @@ func TestPatchInstallsItselfAndMinorWaitsForApproval(t *testing.T) {
 
 	h.pollAt(versionRuleStart)
 	h.pollAt(versionRuleStart.Add(72*time.Hour - time.Second))
-	h.assertAllowList(img125)
+	h.assertAllowList()
 	assertGate(t, h.release("release-1.2.6"), false, releaseverifier.WaitReasonSoak)
 
 	h.pollAt(versionRuleStart.Add(72 * time.Hour))
-	h.assertAllowList(img125, img126)
+	h.assertAllowList(img126)
 	assertGate(t, h.release("release-1.2.6"), true)
 
 	minorSoaked := versionRuleStart.Add((72 + 168) * time.Hour)
 	h.pollAt(minorSoaked)
-	h.assertAllowList(img125, img126)
+	h.assertAllowList(img126)
 	assertGate(t, h.release("release-1.3.1"), false, releaseverifier.WaitReasonApproval)
 
 	h.approve("approval-1.3.1", releaseverifier.ReleaseApprovalSpec{Version: "1.3.1", Digest: string(digests["1.3.1"])})
 	h.pollAt(minorSoaked)
-	h.assertAllowList(img125, img126, img131)
+	h.assertAllowList(img126, img131)
 	assertGate(t, h.release("release-1.3.1"), true)
 }
 
@@ -93,12 +93,12 @@ func TestOnlyMigrationsTheInstallLacksNeedApproval(t *testing.T) {
 				h.pollAt(soaked)
 				if tc.wantApproval {
 					assertGate(t, h.release("release-1.2.6"), false, releaseverifier.WaitReasonApproval)
-					h.assertAllowList(img125)
+					h.assertAllowList()
 					h.approve("approval-1.2.6", releaseverifier.ReleaseApprovalSpec{Version: "1.2.6", Digest: string(digests["1.2.6"])})
 					h.pollAt(soaked)
 				}
 				assertGate(t, h.release("release-1.2.6"), true)
-				h.assertAllowList(img125, img126)
+				h.assertAllowList(img126)
 			})
 		}
 	}
@@ -127,5 +127,5 @@ func TestUpdaterFromBeforeTheVersionRuleRefusesOnlyTheNewRelease(t *testing.T) {
 	}
 	items := listEnvtestReleases(t, releaseverifier.NewK8sReleaseStore(h.saClient, h.updaterNS))
 	assertEnvtestReleaseAbsent(t, "one refused release", items, "feed-stable")
-	h.assertAllowList(img125)
+	h.assertAllowList()
 }

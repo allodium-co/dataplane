@@ -284,7 +284,7 @@ func (p imagePolicy) allowListProblem(obj releaseverifier.RenderedObject) string
 	key := releaseverifier.AllowListKey(template.Namespace, template.Component)
 	for _, image := range template.Images {
 		digest, _ := releaseverifier.ExtractImageDigest(image)
-		if !slices.Contains(p.allow.Components[key], digest) && !slices.Contains(p.allow.Extra, digest) {
+		if !slices.Contains(p.allow.Verified[key], digest) && !slices.Contains(p.allow.Extra, digest) {
 			return fmt.Sprintf("image %s is not in the allow-list for %s", image, key)
 		}
 	}

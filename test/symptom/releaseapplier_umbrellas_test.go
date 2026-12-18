@@ -143,10 +143,12 @@ func (h *applierHarness) installFences() {
 		"compute_release_name": "allodium-dataplane-compute",
 	})
 	library := renderModuleTemplate(h.t, "pod-spec-fence-cel.yaml.tftpl", map[string]string{
-		"issuer_namespace":            h.issuerNS,
-		"signing_key_secrets_cel":     celJSON(h.t, []string{"issuer-signing-keys", "issuer-signing-key"}),
-		"privileged_sa_cel_map":       celJSON(h.t, h.privilegedServiceAccounts()),
-		"allowed_token_audiences_cel": celJSON(h.t, []string{"allodium-issuer-machine", "allodium-rule-bundle"}),
+		"issuer_namespace":                 h.issuerNS,
+		"signing_key_secrets_cel":          celJSON(h.t, []string{"issuer-signing-keys", "issuer-signing-key"}),
+		"privileged_sa_cel_map":            celJSON(h.t, h.privilegedServiceAccounts()),
+		"allowed_token_audiences_cel":      celJSON(h.t, []string{"allodium-issuer-machine", "allodium-rule-bundle"}),
+		"spark_driver_service_account_key": h.computeNS + "/" + h.facts.ServiceAccounts.SparkDriver,
+		"spark_allowed_digests_cel":        "[]",
 	})
 	appendSpec(h.t, policy, library, "variables")
 	appendSpec(h.t, policy, library, "validations")

@@ -8,7 +8,7 @@ params:
   metadata:
     name: image-digest-allowlist
   spec:
-    components:
+    verified:
       tenant-acme-compute__gateway:
         - "sha256:1111111111111111111111111111111111111111111111111111111111111111"
         - "sha256:3333333333333333333333333333333333333333333333333333333333333333"
@@ -27,5 +27,17 @@ object:
     ephemeralContainers:
       - name: debug
         image: ghcr.io/allodium-co/dataplane/debug@sha256:3333333333333333333333333333333333333333333333333333333333333333
+oldObject:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: gateway-0
+    namespace: tenant-acme-compute
+    labels:
+      app.kubernetes.io/component: gateway
+  spec:
+    containers:
+      - name: envoy
+        image: ghcr.io/allodium-co/dataplane/gateway@sha256:1111111111111111111111111111111111111111111111111111111111111111
 expect:
   admitted: true

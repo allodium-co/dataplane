@@ -840,7 +840,7 @@ func (h *applierHarness) forgeAllowList(digests ...string) {
 			components[releaseverifier.AllowListKey(ns, component)] = digests
 		}
 	}
-	raw, err := json.Marshal(map[string]any{"spec": map[string]any{"components": components}})
+	raw, err := json.Marshal(map[string]any{"spec": map[string]any{"verified": components}})
 	if err != nil {
 		h.t.Fatalf("marshal allow-list: %v", err)
 	}

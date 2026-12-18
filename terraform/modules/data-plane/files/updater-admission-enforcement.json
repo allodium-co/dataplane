@@ -1,0 +1,10 @@
+{
+  "Deny": {
+    "validationActions": ["Deny"],
+    "parameterNotFoundAction": "Deny"
+  },
+  "Warn": {
+    "validationActions": ["Audit", "Warn"],
+    "parameterNotFoundAction": "Allow"
+  }
+}

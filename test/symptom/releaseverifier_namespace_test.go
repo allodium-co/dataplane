@@ -203,9 +203,9 @@ func TestReleaseVerifierRefusesUnmappedComponentNamespacesBeforeRenderOrPromotio
 	computeNS := k8stest.Namespace(t)
 	saClient, _, _, _ := setupMultiNamespaceVerifierRBAC(t, updaterNS, issuerNS, storageNS, computeNS)
 
-	baselineDigest := "sha256:" + strings.Repeat("a", 64)
+	runningDigest := "sha256:" + strings.Repeat("a", 64)
 	createAllowList(t, updaterNS)
-	createEnvtestPod(t, computeNS, "agent-baseline-0", "agent", "agent", "ghcr.io/allodium/agent@"+baselineDigest)
+	createEnvtestPod(t, computeNS, "agent-running-0", "agent", "agent", "ghcr.io/allodium/agent@"+runningDigest)
 
 	now := time.Now().UTC().Truncate(time.Second)
 	repo := newTestReleaseRepo(t, now)
@@ -251,7 +251,7 @@ func TestReleaseVerifierRefusesUnmappedComponentNamespacesBeforeRenderOrPromotio
 		{"1.2.3", 13, updaterNS, "sha256:" + strings.Repeat("d", 64)},
 	}
 
-	baselineKey := releaseverifier.AllowListKey(computeNS, "agent")
+	runningKey := releaseverifier.AllowListKey(computeNS, "agent")
 	for _, tc := range refusedCases {
 		chartRaw, chartMeta := buildSimpleConfigMapChartTGZ(t, "rogue-chart", tc.version, "rogue-cm")
 		m := verifierManifest(tc.version, tc.seq, chartMeta)
@@ -296,10 +296,10 @@ func TestReleaseVerifierRefusesUnmappedComponentNamespacesBeforeRenderOrPromotio
 		}
 
 		allowSpec := getAllowListSpec(t, updaterNS)
-		if !slices.Equal(allowSpec.Components[baselineKey], []string{baselineDigest}) {
-			t.Errorf("target %q: allowlist[%s] = %v, want ONLY baseline [%s]", tc.target, baselineKey, allowSpec.Components[baselineKey], baselineDigest)
+		if listed := allowSpec.Verified[runningKey]; len(listed) != 0 {
+			t.Errorf("target %q: allowlist[%s] = %v, want nothing, not even the running %s", tc.target, runningKey, listed, runningDigest)
 		}
-		for k, digests := range allowSpec.Components {
+		for k, digests := range allowSpec.Verified {
 			for _, rc := range refusedCases {
 				if slices.Contains(digests, rc.digest) {
 					t.Errorf("target %q: allowlist[%s] contains refused digest %s", tc.target, k, rc.digest)
@@ -398,15 +398,15 @@ func TestReleaseVerifierRefusesUnmappedComponentNamespacesBeforeRenderOrPromotio
 
 	allowSpec := getAllowListSpec(t, updaterNS)
 	warehouseKey := releaseverifier.AllowListKey(computeNS, "trino-coordinator")
-	if !slices.Equal(allowSpec.Components[warehouseKey], []string{computeDigest}) {
-		t.Errorf("allowlist[%s] = %v, want [%s]", warehouseKey, allowSpec.Components[warehouseKey], computeDigest)
+	if !slices.Equal(allowSpec.Verified[warehouseKey], []string{computeDigest}) {
+		t.Errorf("allowlist[%s] = %v, want [%s]", warehouseKey, allowSpec.Verified[warehouseKey], computeDigest)
 	}
-	if !slices.Equal(allowSpec.Components[baselineKey], []string{baselineDigest}) {
-		t.Errorf("allowlist[%s] = %v, want baseline [%s]", baselineKey, allowSpec.Components[baselineKey], baselineDigest)
+	if listed := allowSpec.Verified[runningKey]; len(listed) != 0 {
+		t.Errorf("allowlist[%s] = %v, want nothing, not even the running %s", runningKey, listed, runningDigest)
 	}
-	for key := range allowSpec.Components {
+	for key := range allowSpec.Verified {
 		if !strings.HasPrefix(key, computeNS+"__") {
-			t.Errorf("allowlist[%s] = %v, want promoted digests only in %s", key, allowSpec.Components[key], computeNS)
+			t.Errorf("allowlist[%s] = %v, want promoted digests only in %s", key, allowSpec.Verified[key], computeNS)
 		}
 	}
 }

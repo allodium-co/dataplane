@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "3"
+    lakehouse.allodium.dev/schema-revision: "4"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -23,9 +23,6 @@ spec:
       served: true
       storage: true
       additionalPrinterColumns:
-        - name: Baseline
-          type: string
-          jsonPath: .spec.baselineVersion
         - name: Age
           type: date
           jsonPath: .metadata.creationTimestamp
@@ -38,30 +35,11 @@ spec:
           properties:
             spec:
               type: object
-              description: Allowed container image digests maintained by the release verifier for admission validation and pod drift detection.
+              description: Allowed container image digests maintained by the release verifier for admission validation and pod drift detection. Every digest comes from a signed release or from spec.extra; none is taken from a running pod.
               properties:
-                baselineVersion:
-                  type: string
-                  description: Installed platform release version for which the baseline image digests were captured.
-                baseline:
-                  type: object
-                  description: Lowercase sha256 image digests captured from the running pods at baselineVersion, keyed by <namespace>__<component>. An empty object means that no pod ran then; an absent one, that no baseline is recorded. Admission does not read this field.
-                  additionalProperties:
-                    type: array
-                    items:
-                      type: string
-                      pattern: '^sha256:[0-9a-f]{64}$'
-                components:
-                  type: object
-                  description: Allowed lowercase sha256 image digests keyed by <namespace>__<component>. This is spec.baseline plus spec.verified, and what admission reads.
-                  additionalProperties:
-                    type: array
-                    items:
-                      type: string
-                      pattern: '^sha256:[0-9a-f]{64}$'
                 verified:
                   type: object
-                  description: Lowercase sha256 image digests that promoted or installed signed releases list for a component, keyed by <namespace>__<component>. The only digests a pod taking the issuer signing key or running under a privileged ServiceAccount may use.
+                  description: Lowercase sha256 image digests that promoted or installed signed releases list for a component, keyed by <namespace>__<component>, and nothing else. Admission reads it, with spec.extra, to decide which digests a pod in a platform namespace may run; it is the only list a pod taking the issuer signing key or running under a privileged ServiceAccount may use.
                   additionalProperties:
                     type: array
                     items:
@@ -92,7 +70,7 @@ spec:
                             pattern: '^sha256:[0-9a-f]{64}$'
                 extra:
                   type: array
-                  description: Operator-configured extra allowed lowercase sha256 image digests permitted across components.
+                  description: Operator-configured extra allowed lowercase sha256 image digests permitted across components, for images no signed release lists, such as a customer's sidecar.
                   items:
                     type: string
                     pattern: '^sha256:[0-9a-f]{64}$'

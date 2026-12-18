@@ -7,7 +7,7 @@ params:
   metadata:
     name: image-digest-allowlist
   spec:
-    components:
+    verified:
       tenant-acme-storage__postgres:
         - "sha256:4444444444444444444444444444444444444444444444444444444444444444"
 object:

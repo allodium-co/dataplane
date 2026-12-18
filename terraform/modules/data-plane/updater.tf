@@ -80,7 +80,11 @@ locals {
     ]
   ])
 
-  updater_image_digests_policy_base    = yamldecode(file("${path.module}/files/updater-image-digests-policy.yaml"))
+  updater_image_digests_policy_base = yamldecode(templatefile("${path.module}/files/updater-image-digests-policy.yaml.tftpl", {
+    compute_namespace          = kubernetes_namespace.pl_compute.metadata[0].name
+    spark_service_accounts_cel = jsonencode(local.spark_service_account_names)
+    spark_allowed_digests_cel  = jsonencode(var.updater_spark_allowed_digests)
+  }))
   updater_image_digests_policy_name    = "allodium-updater-image-digests.${kubernetes_namespace.pl_updater.metadata[0].name}"
   updater_self_digest_policy_name      = "allodium-updater-self-digest.${kubernetes_namespace.pl_updater.metadata[0].name}"
   updater_allowlist_name               = "image-digest-allowlist"
@@ -449,15 +453,15 @@ resource "kubernetes_manifest" "updater_image_digests_policy_binding" {
       name = local.updater_image_digests_policy_name
     }
     spec = {
-      policyName        = local.updater_image_digests_policy_name
-      validationActions = ["Audit", "Warn"]
-      # Audit mode must never block pods if the ImageAllowList resource is absent
-      # or the API server's parameter informer is still syncing; Deny arrives
-      # with enforcing admission in U2.
+      policyName = local.updater_image_digests_policy_name
+      # updater_admission_enforcement decides. Under Deny a missing list
+      # refuses every pod rather than switching the policy off; under Warn,
+      # the recovery setting, nothing is refused, not even with a broken list.
+      validationActions = local.updater_admission_binding.validationActions
       paramRef = {
         name                    = local.updater_allowlist_name
         namespace               = kubernetes_namespace.pl_updater.metadata[0].name
-        parameterNotFoundAction = "Allow"
+        parameterNotFoundAction = local.updater_admission_binding.parameterNotFoundAction
       }
       matchResources = {
         namespaceSelector = {
@@ -478,6 +482,7 @@ resource "kubernetes_manifest" "updater_image_digests_policy_binding" {
   depends_on = [
     kubernetes_manifest.updater_image_digests_policy,
     kubernetes_manifest.updater_allowlist,
+    terraform_data.updater_admission_checks,
   ]
 }
 
@@ -619,6 +624,7 @@ resource "terraform_data" "updater_prerequisites" {
     kubernetes_manifest.updater_networkpolicy_fence_policy_binding,
     kubernetes_manifest.updater_pod_fence_policy_binding,
     kubernetes_manifest.updater_state_fence_policy_binding,
+    kubernetes_manifest.updater_allowlist_fence_policy_binding,
   ]
 }
 

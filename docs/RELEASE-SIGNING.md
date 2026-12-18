@@ -731,14 +731,18 @@ the updater namespace, and makes the list again at every check of the feed:
 
 | Field | What it holds |
 |---|---|
-| `spec.baseline` | What the pods ran at the first check that could read the digest of every running image. On a new install no pod runs yet, so it is usually empty. It is captured once. |
-| `spec.verified` | The images of the releases in `spec.verifiedReleases`: those promoted, and the one that is installed. |
-| `spec.components` | The baseline and the verified images together. Admission reads this field. |
+| `spec.verified` | The images of the releases in `spec.verifiedReleases`: those promoted, and the one that is installed. Admission reads this field. |
+| `spec.extra` | The digests set in `updater_extra_allowed_digests`, for images no release lists, such as a sidecar. Admission reads them for every component, but never for a pod that takes the token-signing key or runs under a platform ServiceAccount. |
+
+Nothing on the list comes from a running pod: an image that no signed release
+lists and that isn't in `spec.extra` is reported, and refused once the policies
+enforce, however it got there.
 
 **When images leave.** A release leaves the list when it is revoked or when a
-newer release is installed. Its images then leave `spec.verified` and
-`spec.components`, except an image that another listed release has. An image that
-the baseline has stays in `spec.components`.
+newer release is installed. Its images then leave `spec.verified`, except an
+image that another listed release has, and its pods are refused at their next
+restart once the policies enforce. A release on hold that is installed stays
+on the list.
 
 **Which release counts as installed.** The release in `status.applied` of the
 `PlatformState` counts only when the platform's Deployments and StatefulSets
@@ -772,10 +776,6 @@ pinned root.
   new one: the verifier promotes `release_version`, without a soak. The marks on
   the workloads still hold. Starting over without a backup, described below,
   relies on this.
-- An `ImageAllowList` CRD without `spec.baseline` can't store the baseline. The
-  verifier then uses the listed images that no signed release on the list has,
-  never takes in new pods, and logs a warning. An image that a running pod and a
-  release share then leaves with the release. Upgrade the CRD.
 
 **Checking that a migration ran.** Do this when somebody may have edited the
 record during an update. List the Jobs in the platform namespaces and look for the

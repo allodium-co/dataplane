@@ -93,11 +93,8 @@ type ImageAllowList struct {
 }
 
 type ImageAllowListSpec struct {
-	BaselineVersion string              `json:"baselineVersion,omitempty"`
-	Baseline        map[string][]string `json:"baseline,omitzero"`
-	Components      map[string][]string `json:"components,omitempty"`
-	Verified        map[string][]string `json:"verified,omitempty"`
-	Extra           []string            `json:"extra,omitempty"`
+	Verified map[string][]string `json:"verified,omitempty"`
+	Extra    []string            `json:"extra,omitempty"`
 
 	VerifiedReleases map[string]VerifiedRelease `json:"verifiedReleases,omitempty"`
 }

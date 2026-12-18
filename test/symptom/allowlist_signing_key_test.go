@@ -89,7 +89,7 @@ func TestPromotedReleaseNeverTrustsValkeyWithTheIssuerSigningKey(t *testing.T) {
 		t.Fatalf("release-1.2.0 = %+v, want promoted", rel.Status)
 	}
 
-	components := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName).Components
+	components := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName).Verified
 	signingKeyHolders := releaseverifier.AllowListKey(issuerNS, "issuer")
 	if slices.Contains(components[signingKeyHolders], valkey) {
 		t.Errorf("allowlist[%s] = %v trusts the Valkey digest %s with the signing key", signingKeyHolders, components[signingKeyHolders], valkey)
@@ -99,8 +99,8 @@ func TestPromotedReleaseNeverTrustsValkeyWithTheIssuerSigningKey(t *testing.T) {
 			t.Errorf("allowlist[%s] = %v lists the Valkey digest, though no Valkey pod ran", key, digests)
 		}
 	}
-	if !slices.Contains(components[signingKeyHolders], runningIssuer) {
-		t.Errorf("allowlist[%s] = %v, want the running issuer %s", signingKeyHolders, components[signingKeyHolders], runningIssuer)
+	if slices.Contains(components[signingKeyHolders], runningIssuer) {
+		t.Errorf("allowlist[%s] = %v lists the running issuer %s, which no signed release lists", signingKeyHolders, components[signingKeyHolders], runningIssuer)
 	}
 	for podComponent, want := range map[string][]string{
 		"trino-coordinator": {trino, opa},

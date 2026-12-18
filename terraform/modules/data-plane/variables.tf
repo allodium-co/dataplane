@@ -1304,3 +1304,27 @@ variable "updater_extra_allowed_digests" {
     error_message = "Each updater_extra_allowed_digests entry must have the form sha256:<64 lowercase hex>."
   }
 }
+
+variable "updater_spark_allowed_digests" {
+  description = "Optional list of sha256 image digests (sha256:<64 lowercase hex>) of your own Spark image, which no release lists. Admission allows them only for pods running under the Spark driver or Spark executor ServiceAccount in compute_namespace, never by pod label and never for another platform ServiceAccount. This only admits the digest: nothing in the module points the agent at another Spark image, which comes from the signed release."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = alltrue([for d in var.updater_spark_allowed_digests : can(regex("^sha256:[0-9a-f]{64}$", d))])
+    error_message = "Each updater_spark_allowed_digests entry must have the form sha256:<64 lowercase hex>."
+  }
+}
+
+variable "updater_admission_enforcement" {
+  description = "\"Deny\" (default): admission refuses every pod in the platform namespaces whose image digest no promoted release lists, whoever creates it. \"Warn\": admission only warns and audits, even when the image allow-list is missing or broken. Set \"Warn\" and apply to recover when admission refuses pods the platform needs."
+  type        = string
+  default     = "Deny"
+  nullable    = false
+
+  validation {
+    condition     = contains(["Deny", "Warn"], var.updater_admission_enforcement)
+    error_message = "updater_admission_enforcement must be \"Deny\" or \"Warn\"."
+  }
+}

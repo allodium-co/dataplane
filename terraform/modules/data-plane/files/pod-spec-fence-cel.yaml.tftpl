@@ -11,10 +11,11 @@
 #
 # The library never reads a pod label: whoever creates a pod chooses its labels.
 # For the same reason it takes digests only from the parameter's spec.verified,
-# which holds what signed releases list. spec.components is partly captured from
-# running pods under the labels their creators chose, and spec.extra is not tied
-# to a component, so neither may decide who gets the signing key or a privileged
-# ServiceAccount. A component missing from spec.verified has no allowed digest.
+# which holds what signed releases list, keyed by the component each release
+# names, and, for the Spark driver's ServiceAccount alone, from the customer's
+# Spark digests the module passes in. spec.extra is not tied to a component, so
+# it may not decide who gets the signing key or a privileged ServiceAccount. A
+# component missing from spec.verified has no allowed digest.
 variables:
   - name: allContainers
     expression: >-
@@ -75,6 +76,14 @@ variables:
     expression: >-
       variables.isPrivilegedSA && has(params.spec) && has(params.spec.verified) && variables.privilegedSAAllowKey in params.spec.verified
         ? params.spec.verified[variables.privilegedSAAllowKey]
+        : []
+  # The digests of a customer's own Spark image, which no release lists, for
+  # the Spark driver's ServiceAccount only. spark_allowed_digests_cel never
+  # counts for any other privileged ServiceAccount.
+  - name: sparkDriverAllowList
+    expression: >-
+      variables.podServiceAccountKey == '${spark_driver_service_account_key}'
+        ? ${spark_allowed_digests_cel}
         : []
   # Some privileged ServiceAccounts in the issuer namespace, the key rotator's
   # among them, can read the signing key through the Kubernetes API without
@@ -170,7 +179,8 @@ validations:
        variables.allContainers.all(c,
          has(c.image) &&
          c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
-         c.image.split('@')[1] in variables.privilegedSAAllowList))
+         (c.image.split('@')[1] in variables.privilegedSAAllowList ||
+          c.image.split('@')[1] in variables.sparkDriverAllowList)))
     message: Pods running under a privileged platform ServiceAccount must run only image digests verified for that ServiceAccount's component.
   - expression: >-
       !variables.checkPodSpec ||

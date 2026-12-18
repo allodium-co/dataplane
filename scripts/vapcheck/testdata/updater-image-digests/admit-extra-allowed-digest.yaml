@@ -7,7 +7,7 @@ params:
   metadata:
     name: image-digest-allowlist
   spec:
-    components:
+    verified:
       tenant-acme-compute__gateway:
         - "sha256:1111111111111111111111111111111111111111111111111111111111111111"
     extra:

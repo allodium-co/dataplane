@@ -367,12 +367,12 @@ func TestPromotedReleaseImagesAreListedWhereAdmissionLooks(t *testing.T) {
 	if rel := getReleaseFromEnvtest(t, h.updaterNS, applierInputsRelease); !rel.Status.Verified || rel.Status.Gate.Promoted {
 		t.Fatalf("control needs a verified, unpromoted release, got %+v", rel.Status)
 	}
-	if listed := getAllowListSpec(t, h.updaterNS).Components; len(listed) != 0 {
+	if listed := getAllowListSpec(t, h.updaterNS).Verified; len(listed) != 0 {
 		t.Errorf("unpromoted release added digests: %v", listed)
 	}
 
 	h.poll(h.verifier("1.2.0", "", alwaysPromoteGate{}))
-	listed := getAllowListSpec(t, h.updaterNS).Components
+	listed := getAllowListSpec(t, h.updaterNS).Verified
 	for key, digests := range lookups {
 		for _, digest := range digests {
 			if !slices.Contains(listed[key], digest) {

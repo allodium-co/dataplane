@@ -33,16 +33,16 @@ resource "kubernetes_manifest" "updater_pod_fence_policy_binding" {
       name = local.updater_pod_fence_policy_name
     }
     spec = {
-      policyName        = local.updater_pod_fence_policy_name
-      validationActions = ["Audit", "Warn"]
-      # Audit mode must never block pods if the ImageAllowList resource is absent
-      # or the API server's parameter informer is still syncing: a missing
-      # parameter is a failure under failurePolicy Fail, not a violation that
-      # validationActions could soften.
+      policyName = local.updater_pod_fence_policy_name
+      # Follows updater_admission_enforcement, like the image-digests binding.
+      # A missing parameter is a failure under failurePolicy Fail, not a
+      # violation that validationActions could soften, so Warn has to allow
+      # it too for a broken list not to block the recovery.
+      validationActions = local.updater_admission_binding.validationActions
       paramRef = {
         name                    = local.updater_allowlist_name
         namespace               = kubernetes_namespace.pl_updater.metadata[0].name
-        parameterNotFoundAction = "Allow"
+        parameterNotFoundAction = local.updater_admission_binding.parameterNotFoundAction
       }
       matchResources = {
         namespaceSelector = {
@@ -70,5 +70,6 @@ resource "kubernetes_manifest" "updater_pod_fence_policy_binding" {
   depends_on = [
     kubernetes_manifest.updater_pod_fence_policy,
     kubernetes_manifest.updater_allowlist,
+    terraform_data.updater_admission_checks,
   ]
 }

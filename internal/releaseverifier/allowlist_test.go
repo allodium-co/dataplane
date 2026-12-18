@@ -23,19 +23,10 @@ func testDigest(ch string) string {
 }
 
 func cloneAllowListSpec(spec ImageAllowListSpec) ImageAllowListSpec {
-	out := ImageAllowListSpec{
-		BaselineVersion: spec.BaselineVersion,
-	}
-	if spec.Components != nil {
-		out.Components = make(map[string][]string, len(spec.Components))
-		for k, v := range spec.Components {
-			out.Components[k] = append([]string(nil), v...)
-		}
-	}
+	out := ImageAllowListSpec{}
 	if spec.Extra != nil {
 		out.Extra = append([]string(nil), spec.Extra...)
 	}
-	out.Baseline = maps.Clone(spec.Baseline)
 	out.Verified = maps.Clone(spec.Verified)
 	out.VerifiedReleases = maps.Clone(spec.VerifiedReleases)
 	return out
@@ -346,15 +337,15 @@ func TestK8sAllowListStore(t *testing.T) {
 
 		store := NewK8sAllowListStore(newTestK8sClient(srv), "allodium-updater", "")
 
-		status, body = http.StatusOK, `{"apiVersion":"lakehouse.allodium.dev/v1alpha1","kind":"ImageAllowList","spec":{"baselineVersion":"1.0.0","components":{"compute__agent":["`+dA+`"]},"extra":["`+dB+`"]}}`
+		status, body = http.StatusOK, `{"apiVersion":"lakehouse.allodium.dev/v1alpha1","kind":"ImageAllowList","spec":{"verified":{"compute__agent":["`+dA+`"]},"extra":["`+dB+`"]}}`
 		got, found, err := store.Get(context.Background())
-		if err != nil || !found || got.BaselineVersion != "1.0.0" || !slices.Equal(got.Components["compute__agent"], []string{dA}) || !slices.Equal(got.Extra, []string{dB}) {
+		if err != nil || !found || !slices.Equal(got.Verified["compute__agent"], []string{dA}) || !slices.Equal(got.Extra, []string{dB}) {
 			t.Fatalf("Get found = (%+v, %v, %v)", got, found, err)
 		}
 
 		status, body = http.StatusOK, `{"apiVersion":"lakehouse.allodium.dev/v1alpha1","kind":"ImageAllowList","spec":{}}`
 		got, found, err = store.Get(context.Background())
-		if err != nil || !found || got.BaselineVersion != "" || len(got.Components) != 0 || len(got.Extra) != 0 {
+		if err != nil || !found || len(got.Verified) != 0 || len(got.Extra) != 0 {
 			t.Fatalf("Get empty spec = (%+v, %v, %v)", got, found, err)
 		}
 
@@ -385,7 +376,7 @@ func TestK8sAllowListStore(t *testing.T) {
 			"apiVersion": APIVersion,
 			"kind":       ImageAllowListKind,
 			"metadata":   map[string]any{"name": AllowListObjectName, "namespace": "allodium-updater", "resourceVersion": "9"},
-			"spec":       map[string]any{"baselineVersion": "0.9.0", "components": map[string]any{"stale__comp": []string{dB}}},
+			"spec":       map[string]any{"verified": map[string]any{"stale__comp": []string{dB}}},
 		}
 		var putPayload ImageAllowList
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -404,9 +395,8 @@ func TestK8sAllowListStore(t *testing.T) {
 
 		store := NewK8sAllowListStore(newTestK8sClient(srv), "allodium-updater", AllowListObjectName)
 		wantSpec := ImageAllowListSpec{
-			BaselineVersion: "1.0.0",
-			Components:      map[string][]string{"compute__agent": {dA}},
-			Extra:           []string{dB},
+			Verified: map[string][]string{"compute__agent": {dA}},
+			Extra:    []string{dB},
 		}
 		if err := store.Update(context.Background(), wantSpec); err != nil {
 			t.Fatalf("Update: %v", err)
@@ -569,7 +559,7 @@ func TestK8sPodReader(t *testing.T) {
 	})
 }
 
-func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testing.T) {
+func TestAllowListDriftExtraAndComponentIsolation(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
@@ -577,7 +567,6 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	dIssuer := testDigest("2")
 	dRogue := testDigest("3")
 	dExtra := testDigest("4")
-	dNext := testDigest("5")
 
 	allowStore := newMemAllowListStore(ImageAllowListSpec{})
 	podReader := &memPodReader{
@@ -650,13 +639,26 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	if err != nil {
 		t.Fatalf("PollOnce 1: %v", err)
 	}
-	if rel1.Metadata.Name != CurrentReleaseObjectName || rel1.Status.Phase != PhaseCurrent || rel1.Status.Verified || rel1.Status.Drift == nil || rel1.Status.Drift.Drifted {
+	if rel1.Metadata.Name != CurrentReleaseObjectName || rel1.Status.Phase != PhaseCurrent || rel1.Status.Verified || rel1.Status.Drift == nil || rel1.Status.Drift.DriftedCount != 2 {
 		t.Fatalf("poll 1 release = %+v", rel1)
 	}
-	if allowStore.spec.BaselineVersion != "1.0.0" ||
-		!slices.Equal(allowStore.spec.Components["issuer__valkey"], []string{dValkey}) ||
-		!slices.Equal(allowStore.spec.Components["issuer__allodium-issuer"], []string{dIssuer}) {
-		t.Fatalf("baseline allowlist = %+v", allowStore.spec)
+	if len(allowStore.spec.Verified) != 0 {
+		t.Fatalf("running pods were listed: %+v", allowStore.spec)
+	}
+
+	allowStore.spec.VerifiedReleases = map[string]VerifiedRelease{testDigest("e"): {
+		PinnedRootFingerprint: pinnedRootFingerprint(nil),
+		Sequence:              1,
+		Images:                map[string][]string{"issuer__valkey": {dValkey}, "issuer__allodium-issuer": {dIssuer}},
+	}}
+	relListed, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce listed: %v", err)
+	}
+	if relListed.Status.Drift.Drifted ||
+		!slices.Equal(allowStore.spec.Verified["issuer__valkey"], []string{dValkey}) ||
+		!slices.Equal(allowStore.spec.Verified["issuer__allodium-issuer"], []string{dIssuer}) {
+		t.Fatalf("listed release: drift=%+v spec=%+v", relListed.Status.Drift, allowStore.spec)
 	}
 
 	podReader.pods["issuer"] = append(podReader.pods["issuer"],
@@ -691,10 +693,10 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	if rel2.Status.Drift == nil || !rel2.Status.Drift.Drifted || rel2.Status.Drift.DriftedCount != 2 {
 		t.Fatalf("poll 2 drift = %+v, want 2 drifted pods (component isolation + unlisted)", rel2.Status.Drift)
 	}
-	if slices.Contains(allowStore.spec.Components["issuer__valkey"], dRogue) {
+	if slices.Contains(allowStore.spec.Verified["issuer__valkey"], dRogue) {
 		t.Fatalf("rogue digest must never be absorbed into allowlist: %+v", allowStore.spec)
 	}
-	if len(events.events) != 1 || events.events[0].reason != "ReleaseDrifted" || events.events[0].releaseName != CurrentReleaseObjectName {
+	if len(events.events) == 0 || events.events[len(events.events)-1].reason != "ReleaseDrifted" || events.events[0].releaseName != CurrentReleaseObjectName {
 		t.Errorf("events = %+v, want ReleaseDrifted on current", events.events)
 	}
 
@@ -739,31 +741,9 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 		t.Errorf("extra should be empty when ExtraAllowedDigests is empty: %+v", allowStore.spec)
 	}
 
-	podReader.pods["issuer"] = []PodSummary{{
-		Namespace: "issuer",
-		Name:      "valkey-0",
-		Labels:    map[string]string{"app.kubernetes.io/component": "valkey"},
-		Phase:     "Running",
-		Containers: []PodContainerSummary{{
-			Kind:  "containers",
-			Name:  "valkey",
-			Image: "ghcr.io/allodium/valkey@" + dNext,
-		}},
-	}}
-	v.cfg.RunningVersion = "1.1.0"
-	rel6, err := v.PollOnce(context.Background())
-	if err != nil {
-		t.Fatalf("PollOnce 6: %v", err)
-	}
-	if rel6.Status.Drift.Drifted || allowStore.spec.BaselineVersion != "1.1.0" || !slices.Equal(allowStore.spec.Components["issuer__valkey"], []string{dNext}) {
-		t.Fatalf("version change should refresh baseline: drift=%+v spec=%+v", rel6.Status.Drift, allowStore.spec)
-	}
-	if _, hasOldIssuer := allowStore.spec.Components["issuer__allodium-issuer"]; hasOldIssuer {
-		t.Errorf("old baseline entry should be replaced on RunningVersion change: %+v", allowStore.spec)
-	}
 }
 
-func TestBaselineCaptureNeverTurnsAnExtraDigestIntoAComponentDigest(t *testing.T) {
+func TestExtraDigestNeverBecomesAComponentDigest(t *testing.T) {
 	t.Parallel()
 
 	dGateway := testDigest("a")
@@ -801,17 +781,12 @@ func TestBaselineCaptureNeverTurnsAnExtraDigestIntoAComponentDigest(t *testing.T
 	if err != nil {
 		t.Fatalf("PollOnce: %v", err)
 	}
-	want := ImageAllowListSpec{
-		BaselineVersion: "1.0.0",
-		Baseline:        map[string][]string{"tenant-compute__gateway": {dGateway}},
-		Components:      map[string][]string{"tenant-compute__gateway": {dGateway}},
-		Extra:           []string{dExtra},
-	}
+	want := ImageAllowListSpec{Extra: []string{dExtra}}
 	if !equalAllowListSpec(allowStore.spec, want) {
 		t.Errorf("allowlist = %+v, want %+v", allowStore.spec, want)
 	}
-	if rel.Status.Drift == nil || rel.Status.Drift.Drifted {
-		t.Errorf("drift = %+v, want none: the extra digest stays admitted through spec.extra", rel.Status.Drift)
+	if rel.Status.Drift == nil || rel.Status.Drift.DriftedCount != 1 || rel.Status.Drift.Objects[0].Name != "gateway-0" {
+		t.Errorf("drift = %+v, want only the unlisted gateway: the extra digest stays admitted through spec.extra", rel.Status.Drift)
 	}
 }
 
@@ -866,8 +841,8 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		if err != nil || rel.Status.Phase != PhaseAvailable {
 			t.Fatalf("PollOnce = %+v, %v", rel, err)
 		}
-		if !maps.EqualFunc(allowStore.spec.Components, map[string][]string{"tenant-platform__agent": {dBase}}, slices.Equal) {
-			t.Errorf("allowlist = %+v, want only baseline %s (no verified feed digest %s)", allowStore.spec, dBase, dNew)
+		if len(allowStore.spec.Verified) != 0 {
+			t.Errorf("allowlist = %+v, want neither the running %s nor the unpromoted %s", allowStore.spec, dBase, dNew)
 		}
 	})
 
@@ -914,17 +889,17 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		if gate.calls != 1 {
 			t.Errorf("gate calls = %d, want 1", gate.calls)
 		}
-		if got := allowStore.spec.Components["tenant-platform__agent"]; !slices.Equal(got, []string{dBase}) {
-			t.Errorf("running agent allowlist = %v, want baseline [%s]", got, dBase)
+		if got := allowStore.spec.Verified["tenant-platform__agent"]; len(got) != 0 {
+			t.Errorf("running agent allowlist = %v, want nothing taken from the pod", got)
 		}
-		if got := allowStore.spec.Components["tenant-platform__trino-coordinator"]; !slices.Equal(got, []string{dNew}) {
+		if got := allowStore.spec.Verified["tenant-platform__trino-coordinator"]; !slices.Equal(got, []string{dNew}) {
 			t.Errorf("promoted allowlist = %v, want [%s]", got, dNew)
 		}
 	})
 
-	t.Run("unresolved pod defers baseline version stamp and empty cluster stamps immediately", func(t *testing.T) {
+	t.Run("unresolved pod drifts until its digest resolves and an empty cluster has no drift", func(t *testing.T) {
 		t.Parallel()
-		allowStore := newMemAllowListStore(ImageAllowListSpec{BaselineVersion: "0.9.0"})
+		allowStore := newMemAllowListStore(ImageAllowListSpec{})
 		podReader := &memPodReader{
 			pods: map[string][]PodSummary{
 				"compute": {{
@@ -941,8 +916,9 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			},
 		}
 		v, err := NewVerifier(Config{
-			RunningVersion:     "1.0.0",
-			PlatformNamespaces: []string{"compute"},
+			RunningVersion:      "1.0.0",
+			ExtraAllowedDigests: []string{dBase},
+			PlatformNamespaces:  []string{"compute"},
 			Render: RenderOptions{NamespaceMap: map[string]string{
 				NamespaceRoleIssuer:  "issuer",
 				NamespaceRoleStorage: "storage",
@@ -959,9 +935,6 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if allowStore.spec.BaselineVersion != "0.9.0" {
-			t.Errorf("expected previous baseline version preserved while unresolved, got %q", allowStore.spec.BaselineVersion)
-		}
 		if !rel1.Status.Drift.Drifted {
 			t.Error("unresolved pod should be reported as drift until digest resolves")
 		}
@@ -971,8 +944,8 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if allowStore.spec.BaselineVersion != "1.0.0" || rel2.Status.Drift.Drifted {
-			t.Fatalf("once resolved, baseline should lock and clear drift: spec=%+v drift=%+v", allowStore.spec, rel2.Status.Drift)
+		if len(allowStore.spec.Verified) != 0 || rel2.Status.Drift.Drifted {
+			t.Fatalf("once resolved, the extra digest should clear drift without listing the pod: spec=%+v drift=%+v", allowStore.spec, rel2.Status.Drift)
 		}
 
 		emptyStore := newMemAllowListStore(ImageAllowListSpec{})
@@ -987,14 +960,14 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		relEmpty, err := vEmpty.PollOnce(context.Background())
-		if err != nil || relEmpty.Status.Drift.Drifted || emptyStore.spec.BaselineVersion != "running" {
+		if err != nil || relEmpty.Status.Drift.Drifted || !equalAllowListSpec(emptyStore.spec, ImageAllowListSpec{}) {
 			t.Fatalf("empty cluster = (%+v, %v, %+v)", relEmpty.Status, err, emptyStore.spec)
 		}
 		if !equalAllowListSpec(
-			ImageAllowListSpec{BaselineVersion: "running"},
-			ImageAllowListSpec{BaselineVersion: "running", Components: map[string][]string{}, Extra: []string{}},
+			ImageAllowListSpec{},
+			ImageAllowListSpec{Verified: map[string][]string{}, Extra: []string{}},
 		) {
-			t.Error("expected nil and empty Components/Extra to compare equal")
+			t.Error("expected nil and empty Verified/Extra to compare equal")
 		}
 	})
 
@@ -1034,7 +1007,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		vUpdErr, _ := NewVerifier(Config{
 			PlatformNamespaces: []string{"ns"},
 			Render:             validRender,
-			AllowList:          &memAllowListStore{found: true, updateErr: errors.New("ial put fail")},
+			AllowList:          &memAllowListStore{found: true, spec: ImageAllowListSpec{Extra: []string{testDigest("9")}}, updateErr: errors.New("ial put fail")},
 			Pods:               &memPodReader{},
 		}, nil, nil, nil, nil, nil, nil)
 		if _, err := vUpdErr.PollOnce(context.Background()); err == nil {
@@ -1052,7 +1025,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			AllowList:          newMemAllowListStore(ImageAllowListSpec{}),
 			Pods:               &memPodReader{},
 		}, nil, nil, nil, nil, nil, nil)
-		if _, err := vBadPromo.computeDesiredAllowList(context.Background(), ImageAllowListSpec{BaselineVersion: "1.0.0"}, nil, []verifiedReleasePromotion{{
+		if _, err := vBadPromo.computeDesiredAllowList(context.Background(), ImageAllowListSpec{}, []verifiedReleasePromotion{{
 			manifest: badManifest,
 			now:      now,
 		}}); !errors.Is(err, ErrUnmappedNamespace) {
@@ -1094,9 +1067,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		delete(promoteRelStore.items, "release-2.0.0")
 		promoteErrStore.updateErr = errors.New("promote fail")
 		vPromoteErr.cfg.RunningVersion = "1.0.0"
-		promoteErrStore.spec = ImageAllowListSpec{
-			BaselineVersion: "1.0.0",
-		}
+		promoteErrStore.spec = ImageAllowListSpec{Verified: map[string][]string{"tenant-platform__planted": {testDigest("9")}}}
 		if _, err := vPromoteErr.PollOnce(context.Background()); err == nil {
 			t.Error("expected promote allowlist update error")
 		}
@@ -1126,7 +1097,7 @@ func TestAllowListIsRebuiltEachPollAndHoldsNoBlockedRelease(t *testing.T) {
 	promotedManifest := twoMinorTestManifest("1.1.1", 3, 0, "3")
 	blockedManifest := twoMinorTestManifest("1.2.0", 4, 9, "4")
 
-	t.Run("emptied components are rebuilt from the recorded baseline and the promoted release", func(t *testing.T) {
+	t.Run("emptied verified images are rebuilt from the promoted release alone", func(t *testing.T) {
 		t.Parallel()
 		feed := newTestFeedRepo(t, now)
 		feed.publish(promotedManifest, true, feed.targetKeys[:2])
@@ -1152,21 +1123,18 @@ func TestAllowListIsRebuiltEachPollAndHoldsNoBlockedRelease(t *testing.T) {
 			t.Fatalf("PollOnce 1: %v", err)
 		}
 		key := AllowListKey("tenant-compute", "trino-coordinator")
-		wantAll := []string{dPrev, dInstalled, dPromoted}
-		if !slices.Equal(allowStore.spec.Components[key], wantAll) {
-			t.Fatalf("allowlist after capture+promote = %v, want %v", allowStore.spec.Components[key], wantAll)
+		wantAll := []string{dPromoted}
+		if !slices.Equal(allowStore.spec.Verified[key], wantAll) {
+			t.Fatalf("allowlist after promote = %v, want %v and no running %s or %s", allowStore.spec.Verified[key], wantAll, dPrev, dInstalled)
 		}
 
-		allowStore.spec.Components = nil
+		allowStore.spec.Verified = nil
 		pods.runCoordinator(dBlocked)
 		if _, err := v.PollOnce(context.Background()); err != nil {
-			t.Fatalf("PollOnce 2 after emptied components: %v", err)
+			t.Fatalf("PollOnce 2 after emptied verified: %v", err)
 		}
-		if !slices.Equal(allowStore.spec.Components[key], wantAll) {
-			t.Fatalf("allowlist after emptied components = %v, want %v", allowStore.spec.Components[key], wantAll)
-		}
-		if baseline := allowStore.spec.Baseline[key]; !slices.Equal(baseline, []string{dPrev, dInstalled}) {
-			t.Fatalf("baseline = %v, want only what ran when it was captured", baseline)
+		if !slices.Equal(allowStore.spec.Verified[key], wantAll) {
+			t.Fatalf("allowlist after emptied verified = %v, want %v", allowStore.spec.Verified[key], wantAll)
 		}
 	})
 
@@ -1203,11 +1171,11 @@ func TestAllowListIsRebuiltEachPollAndHoldsNoBlockedRelease(t *testing.T) {
 			t.Errorf("gate waitingFor = %v, want %q", rel.Status.Gate.WaitingFor, WaitReasonRequirements)
 		}
 		key := AllowListKey("tenant-compute", "trino-coordinator")
-		if slices.Contains(allowStore.spec.Components[key], dBlocked) {
-			t.Errorf("blocked release digest %s must not be promoted: %v", dBlocked, allowStore.spec.Components[key])
+		if slices.Contains(allowStore.spec.Verified[key], dBlocked) {
+			t.Errorf("blocked release digest %s must not be promoted: %v", dBlocked, allowStore.spec.Verified[key])
 		}
-		if !slices.Equal(allowStore.spec.Components[key], []string{dInstalled}) {
-			t.Errorf("allowlist[%s] = %v, want [%s]", key, allowStore.spec.Components[key], dInstalled)
+		if len(allowStore.spec.Verified[key]) != 0 {
+			t.Errorf("allowlist[%s] = %v, want nothing: the running %s is in no listed release", key, allowStore.spec.Verified[key], dInstalled)
 		}
 	})
 }

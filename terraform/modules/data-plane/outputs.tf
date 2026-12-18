@@ -34,7 +34,7 @@ output "updater_install_config_name" {
 }
 
 output "updater_admission_policy_name" {
-  description = "Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking platform image digests for this install."
+  description = "Name of the cluster-scoped ValidatingAdmissionPolicy checking platform image digests for this install."
   value       = local.updater_image_digests_policy_name
 }
 
@@ -44,7 +44,7 @@ output "updater_applier_fence_policy_name" {
 }
 
 output "updater_pod_fence_policy_name" {
-  description = "Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install."
+  description = "Name of the cluster-scoped ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install."
   value       = local.updater_pod_fence_policy_name
 }
 
@@ -56,6 +56,11 @@ output "updater_networkpolicy_fence_policy_name" {
 output "updater_state_fence_policy_name" {
   description = "Name of the cluster-scoped enforcing ValidatingAdmissionPolicy that lets only the release applier write its PlatformState record, and lets nobody delete it while its namespace stays."
   value       = local.updater_state_fence_policy_name
+}
+
+output "updater_allowlist_fence_policy_name" {
+  description = "Name of the cluster-scoped enforcing ValidatingAdmissionPolicy that lets only the release verifier change the spec of the image allow-list, and lets nobody delete it while its namespace stays."
+  value       = local.updater_allowlist_fence_policy_name
 }
 
 output "privileged_service_accounts" {
