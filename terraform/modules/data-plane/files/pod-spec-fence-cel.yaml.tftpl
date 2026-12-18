@@ -1,8 +1,8 @@
 # Shared CEL variables and validations enforcing pod-spec security boundaries:
-# issuer signing-key Secret image, command and exec binding, the environment,
-# volumes and mounts of the pods that can reach the signing key, privileged
-# ServiceAccount image binding, ServiceAccount field consistency, and projected
-# token audience allow-listing.
+# issuer signing-key Secret image, repository, command and exec binding, the
+# environment, volumes and mounts of the pods that can reach the signing key,
+# privileged ServiceAccount image binding, ServiceAccount field consistency, and
+# projected token audience allow-listing.
 #
 # Host policies must define these variables before appending this library:
 #   - variables.checkPodSpec (bool)
@@ -16,6 +16,12 @@
 # Spark digests the module passes in. spec.extra is not tied to a component, so
 # it may not decide who gets the signing key or a privileged ServiceAccount. A
 # component missing from spec.verified has no allowed digest.
+#
+# A digest says nothing about where an image is pulled from: the same digest
+# can be pushed to any registry the nodes reach. So the pods that can reach the
+# signing key must also name the issuer repository, which Terraform renders in
+# as issuer_repository and neither updater pod can change. A release changes
+# only the digest, so updates still install by themselves.
 variables:
   - name: allContainers
     expression: >-
@@ -115,6 +121,17 @@ validations:
          c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
          c.image.split('@')[1] in variables.issuerAllowList))
     message: Pods taking the issuer signing-key Secret must run only verified issuer image digests in every container.
+  # Exact match: a prefix would also admit a repository such as issuer-evil
+  # beside it, or one under it.
+  - expression: >-
+      !variables.checkPodSpec ||
+      !variables.keepsEntrypoint ||
+      (size(variables.allContainers) > 0 &&
+       variables.allContainers.all(c,
+         has(c.image) &&
+         c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
+         c.image.split('@')[0] == '${issuer_repository}'))
+    message: Pods taking the issuer signing-key Secret, or running under a privileged ServiceAccount in the issuer namespace, must run only images from the issuer repository ${issuer_repository}.
   - expression: >-
       !variables.checkPodSpec ||
       !variables.keepsEntrypoint ||

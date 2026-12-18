@@ -66,3 +66,4 @@ expect:
   denied:
     - Pods taking the issuer signing-key Secret
     - privileged platform ServiceAccount
+    - from the issuer repository

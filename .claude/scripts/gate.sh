@@ -160,6 +160,7 @@ run_helm() {
       -e 's|[$]{allowed_token_audiences_cel}|["allodium-issuer-machine","allodium-rule-bundle"]|g' \
       -e 's|[$]{spark_driver_service_account_key}|tenant-a-compute/allodium-spark-driver|g' \
       -e 's|[$]{spark_allowed_digests_cel}|["sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]|g' \
+      -e 's|[$]{issuer_repository}|ghcr.io/allodium-co/dataplane/issuer|g' \
       terraform/modules/data-plane/files/pod-spec-fence-cel.yaml.tftpl \
       >"$vap/pod-spec-fence-cel.yaml" \
     && go run ./scripts/vapcheck \
@@ -334,12 +335,12 @@ run_helm() {
   { { helm template allodium-dataplane-issuer deployments/common/allodium-dataplane-issuer \
       -n tenant-a-issuer \
       -f deployments/common/allodium-dataplane-issuer/ci/render-values.yaml \
-      --set image=issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
+      --set image=ghcr.io/allodium-co/dataplane/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
       && printf '\n---\n' \
       && helm template allodium-dataplane-issuer deployments/common/allodium-dataplane-issuer \
           -n tenant-a-issuer \
           -f deployments/common/allodium-dataplane-issuer/ci/idp-values.yaml \
-          --set image=issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
+          --set image=ghcr.io/allodium-co/dataplane/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111 \
           "${issuer_idp[@]}"; } >"$vap/pods-issuer.yaml" \
     && go run ./scripts/vapcheck \
       -policy "$vap/pod-fence.yaml" \

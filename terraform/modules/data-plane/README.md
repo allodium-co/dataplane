@@ -772,7 +772,7 @@ missing when the module came from a git checkout rather than a release.
 | `updater_allow_unenforced_sigsum` | `false` | Accept an `updater_pinned_root` that doesn't require a proof that each release was logged publicly. Only development and staging roots lack the requirement. Leave it `false` for a data plane that holds real data. |
 | `updater_reset_floor_for_root` | `""` | Fingerprint of `updater_pinned_root` (`sha256:<64 hex>`), to let a newly pinned, unrelated root start at lower feed versions and release sequences than the updater accepted under other roots. The updater prints the value to set when it needs one. Set it back to `""` once a release is installed under that root. |
 | `updater_channel` | `stable` | Release channel the updater follows: `stable`, `beta`, or `dev`. |
-| `updater_image_registry` | `""` (`ghcr.io/allodium-co/dataplane`) | Registry and path that Allodium's own images are pulled from, with no scheme or trailing slash, e.g. `registry.example.com/allodium`. Third-party images are not affected. See "Using a private mirror" below. |
+| `updater_image_registry` | `""` (`ghcr.io/allodium-co/dataplane`) | Registry and path that Allodium's own images are pulled from, with no scheme or trailing slash, e.g. `registry.example.com/allodium`. Third-party images are not affected. The admission policy gives the issuer's signing key only to images from `<registry>/issuer`, so a mirror must serve the issuer under exactly that name. See "Using a private mirror" below. |
 | `updater_poll_interval` | `5m` | How often the release verifier reads the feed and looks for images that no release lists, as a positive Go duration of at most `15m`. |
 | `updater_extra_allowed_digests` | `[]` | Extra image digests (`sha256:<64 hex>`) to allow in the platform namespaces, such as the sidecar of a service mesh. They are kept in the `ImageAllowList` under `spec.extra`. They never count for a pod that takes the token-signing key or runs under a platform ServiceAccount. |
 | `updater_spark_allowed_digests` | `[]` | Image digests (`sha256:<64 hex>`) of your own Spark image, which no release lists. Admission allows them only for pods under the Spark driver or Spark executor ServiceAccount in `compute_namespace`, chosen by ServiceAccount and never by pod label, and never for another platform ServiceAccount. This only admits the digest: nothing in the module points the agent at another Spark image, which comes from the signed release. |
@@ -1738,7 +1738,11 @@ A signed release names each image by digest, so the copies must keep their
 published names and digests: the updater runs
 `registry.example.com/allodium/allodium-agent@sha256:<digest>`. Copy the whole
 image, every platform and the index over them included, for example with
-`skopeo copy --all --preserve-digests`. You find the digests here:
+`skopeo copy --all --preserve-digests`. The issuer in particular must be at
+exactly `<updater_image_registry>/issuer`, here
+`registry.example.com/allodium/issuer`: the admission policy lets only images
+from that repository reach the issuer's signing key, so an issuer pulled under
+any other name is refused. You find the digests here:
 
 - the release's images: in its manifest in the feed,
   `<updater_feed_url>/targets/releases/<channel>/<version>.json`, under

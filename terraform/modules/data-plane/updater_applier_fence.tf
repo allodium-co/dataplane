@@ -8,6 +8,12 @@ locals {
   privileged_sa_allow_keys          = { for k, v in local.privileged_service_accounts : k => "${v.namespace}__${v.component}" }
   allowed_projected_token_audiences = ["allodium-issuer-machine", "allodium-rule-bundle"]
 
+  # The release verifier renders first-party images as <registry>/<name>, with
+  # this default when updater_image_registry is empty, so the issuer's pods run
+  # from exactly this repository.
+  first_party_image_registry = var.updater_image_registry != "" ? var.updater_image_registry : "ghcr.io/allodium-co/dataplane"
+  issuer_image_repository    = "${local.first_party_image_registry}/issuer"
+
   pod_spec_fence_cel = yamldecode(templatefile("${path.module}/files/pod-spec-fence-cel.yaml.tftpl", {
     issuer_namespace                 = kubernetes_namespace.pl_issuer.metadata[0].name
     signing_key_secrets_cel          = jsonencode(local.issuer_signing_key_secret_names)
@@ -15,6 +21,7 @@ locals {
     allowed_token_audiences_cel      = jsonencode(local.allowed_projected_token_audiences)
     spark_driver_service_account_key = local.spark_driver_service_account_key
     spark_allowed_digests_cel        = jsonencode(var.updater_spark_allowed_digests)
+    issuer_repository                = local.issuer_image_repository
   }))
 
   updater_applier_fence_base = yamldecode(templatefile("${path.module}/files/updater-applier-fence-policy.yaml.tftpl", {
