@@ -92,20 +92,25 @@ Objects the release does have but that the attacker changed are reset in step 4.
    that was changed.
 3. The verifier makes the `ImageAllowList` again from the signed feed at its
    first check, so a digest that the attacker added drops out. Check it against
-   the feed yourself: the verifier writes this list, so don't take the list's
-   own `spec.verifiedReleases` as proof. For each release in it, fetch its
-   manifest from the feed and compare:
+   the feed yourself. The verifier writes this list, and the `Release` objects
+   too, so take the releases from the feed's signed index, not from either.
+   `<feed>` is `updater_feed_url` and `<channel>` is `updater_channel`:
 
    ```bash
    kubectl -n <updater-ns> get imageallowlist image-digest-allowlist \
      -o jsonpath='{range .spec.verified.*}{range @[*]}{@}{"\n"}{end}{end}' | sort -u > listed.txt
-   curl -fsS <feed>/targets/releases/<channel>/<version>.json \
-     | jq -r '.components[].images[].digest' | sort -u > signed.txt
+   curl -fsS <feed>/metadata/targets.json \
+     | jq -r '.signed.targets | keys[]' | grep '^releases/<channel>/[^/]*\.json$' > releases.txt
+   while read -r path; do
+     curl -fsS "<feed>/targets/$path" | jq -r '.components[].images[].digest'
+   done < releases.txt | sort -u > signed.txt
    comm -23 listed.txt signed.txt   # must print nothing
    ```
 
-   Repeat `curl` for every listed release, appending to `signed.txt`. A digest
-   that only `spec.extra` holds is one you set in `updater_extra_allowed_digests`.
+   This reads the feed as it is served. To check its signatures too, verify a
+   copy of it with `allodium-release verify` against your pinned root, as
+   [RELEASE-SIGNING.md](RELEASE-SIGNING.md) describes. A digest that only
+   `spec.extra` holds is one you set in `updater_extra_allowed_digests`.
 
 ## 5. Rotate the token-signing key
 

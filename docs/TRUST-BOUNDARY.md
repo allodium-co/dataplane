@@ -793,10 +793,12 @@ namespace, the policy also compares the image's repository. It must be exactly
 `updater_image_registry`, or `ghcr.io/allodium-co/dataplane` when that is empty.
 Terraform writes it into the policy, and neither updater pod can change it.
 Updates still install by themselves, because a release changes the issuer's
-digest, not its repository. A node that already holds the same digest under
-another repository's name doesn't let a pod get past this: the container
-runtime looks an image up by repository and digest, and pulls when it hasn't
-got that pair. We checked this on containerd, with `IfNotPresent`.
+digest, not its repository. On containerd, a node that already holds the same
+digest under another repository's name doesn't let a pod get past this:
+containerd looks an image up by repository and digest, and pulls when it
+hasn't got that pair, also with `IfNotPresent`. We checked this on containerd
+only. If your nodes run another container runtime, check that it does the
+same before you rely on this rule.
 
 The list holds nothing else: `spec.verified`, made again at every check from
 the signed releases that are promoted or verified as installed, and

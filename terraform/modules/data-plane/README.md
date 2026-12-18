@@ -772,7 +772,7 @@ missing when the module came from a git checkout rather than a release.
 | `updater_allow_unenforced_sigsum` | `false` | Accept an `updater_pinned_root` that doesn't require a proof that each release was logged publicly. Only development and staging roots lack the requirement. Leave it `false` for a data plane that holds real data. |
 | `updater_reset_floor_for_root` | `""` | Fingerprint of `updater_pinned_root` (`sha256:<64 hex>`), to let a newly pinned, unrelated root start at lower feed versions and release sequences than the updater accepted under other roots. The updater prints the value to set when it needs one. Set it back to `""` once a release is installed under that root. |
 | `updater_channel` | `stable` | Release channel the updater follows: `stable`, `beta`, or `dev`. |
-| `updater_image_registry` | `""` (`ghcr.io/allodium-co/dataplane`) | Registry and path that Allodium's own images are pulled from, with no scheme or trailing slash, e.g. `registry.example.com/allodium`. Third-party images are not affected. The admission policy gives the issuer's signing key only to images from `<registry>/issuer`, so a mirror must serve the issuer under exactly that name. See "Using a private mirror" below. |
+| `updater_image_registry` | `""` (`ghcr.io/allodium-co/dataplane`) | Registry and path that Allodium's own images are pulled from, with no scheme or trailing slash, e.g. `registry.example.com/allodium`. Third-party images are not affected. The admission policy gives the issuer's signing key only to images from `<registry>/issuer`, so a mirror must serve the issuer under exactly that name. To change it on an installed platform, see "Using a private mirror" below. |
 | `updater_poll_interval` | `5m` | How often the release verifier reads the feed and looks for images that no release lists, as a positive Go duration of at most `15m`. |
 | `updater_extra_allowed_digests` | `[]` | Extra image digests (`sha256:<64 hex>`) to allow in the platform namespaces, such as the sidecar of a service mesh. They are kept in the `ImageAllowList` under `spec.extra`. They never count for a pod that takes the token-signing key or runs under a platform ServiceAccount. |
 | `updater_spark_allowed_digests` | `[]` | Image digests (`sha256:<64 hex>`) of your own Spark image, which no release lists. Admission allows them only for pods under the Spark driver or Spark executor ServiceAccount in `compute_namespace`, chosen by ServiceAccount and never by pod label, and never for another platform ServiceAccount. This only admits the digest: nothing in the module points the agent at another Spark image, which comes from the signed release. |
@@ -1748,6 +1748,15 @@ any other name is refused. You find the digests here:
   `<updater_feed_url>/targets/releases/<channel>/<version>.json`, under
   `components[].images[]`, where `origin` is `first-party`;
 - the updater's image: in `files/release.json` in the module archive.
+
+**Switching an installed platform to a mirror**, or from one mirror to
+another, takes one extra step. The policy names the new issuer repository as
+soon as Terraform applies it, but the updater moves the running platform to the
+new registry only when it installs again. Until then the issuer's Deployment and
+its key rotation CronJob still name the old registry, and their new pods are
+refused. So in the same apply that changes `updater_image_registry`, also make
+the updater run its Jobs, as in "Making the updater run its Jobs" above: that
+installs the platform again from the new registry.
 
 Copy the images of a release before the updater installs it. Under `patch-auto`
 and `auto` that can be as soon as its soak ends. When an image isn't in the
