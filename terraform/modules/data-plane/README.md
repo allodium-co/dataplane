@@ -98,10 +98,10 @@ PodDisruptionBudgets. Each creates NetworkPolicies of its own.
   may mount only Secrets, ConfigMaps and projected volumes, under `/etc/issuer/`
   or at the ServiceAccount token path. A webhook that injects a sidecar or
   variables into these pods breaks those rules; exclude the issuer namespace
-  from it. The policy warns and writes audit annotations; it doesn't refuse pods
-  yet. `spec.verified` is empty until the verifier promotes the first release,
-  and until then the policy warns about any pod that should be listed, which is
-  not a sign of misuse.
+  from it. The policy refuses a pod that breaks these rules; see "Admission
+  enforcement" below. Under `spec.verified` it allows only the digests that
+  signed releases list for that ServiceAccount's component, plus, for the Spark
+  driver's ServiceAccount alone, `updater_spark_allowed_digests`.
 - A ValidatingAdmissionPolicy and binding
   `allodium-updater-state-fence.<updater_namespace>` (cluster-scoped) that
   protect the release applier's record, the `PlatformState` in
@@ -128,16 +128,16 @@ PodDisruptionBudgets. Each creates NetworkPolicies of its own.
   change only the platform's own objects and run only images that signed
   releases or `updater_extra_allowed_digests` list, and the NetworkPolicy
   fence, which lets it write only rules between pods, never one that names an
-  address. Another policy warns about a pod in those namespaces whose image is
-  in neither list, when the pod is created or its spec changes; an update that
-  changes only a pod's labels or finalizers isn't checked, so a pod whose image
-  has left the list can still be cleaned up. The list holds only the digests
-  signed releases list and `updater_extra_allowed_digests`; nothing in it is
-  taken from a running pod, so an image that no release lists, such as a
-  sidecar, must be in `updater_extra_allowed_digests`. When a release is
-  revoked, its digests leave the list, and its pods are reported, or refused
-  once the policies enforce, at their next restart. The outputs give their
-  names.
+  address. Another policy, `allodium-updater-image-digests.<updater_namespace>`,
+  refuses a pod in those namespaces whose image is in none of the lists, when
+  the pod is created or its spec changes; an update that changes only a pod's
+  labels or finalizers isn't checked, so a pod whose image has left the list
+  can still be cleaned up. The list holds only the digests signed releases list
+  and `updater_extra_allowed_digests`; nothing in it is taken from a running
+  pod, so an image that no release lists, such as a sidecar, must be in
+  `updater_extra_allowed_digests`, and your own Spark image in
+  `updater_spark_allowed_digests`. See "Admission enforcement" below. The
+  outputs give their names.
 - Three ServiceAccounts in `updater_namespace`, each with only the rights it
   needs. `files/updater-rbac.json` has the exact rules.
   - `release-verifier` reads the platform namespaces, and writes the releases
@@ -557,6 +557,43 @@ upgrade fails, the updater puts the previous release back, unless the failed one
 made a change that the previous one can't run with, or
 `updater_automatic_rollback` is `false`. It then waits for a newer release.
 
+### Admission enforcement
+
+Two admission policies check every pod created in the issuer, storage and
+compute namespaces, or whose spec changes, whoever asks: a controller, the
+agent or an administrator. They refuse a pod whose image is not pinned by
+digest, or whose digest no promoted release lists for it in the
+`ImageAllowList` in `updater_namespace`. Digests in
+`updater_extra_allowed_digests` count for any pod except one that takes the
+token-signing key or runs under a platform ServiceAccount; digests in
+`updater_spark_allowed_digests` count only under the Spark driver and executor
+ServiceAccounts. While the list is missing, they refuse every pod.
+
+- The platform's own pods, the warehouses, the Spark clusters and the tool
+  pods your users start are admitted, because the signed releases list their
+  images. On a fresh install the verifier lists the release in
+  `release_version` before the applier starts any of its pods.
+- When a release is revoked, its digests leave the list, and its pods are
+  refused at their next restart. A release with a bug gets a hold instead, and
+  the release that replaces a revoked one is published before the revocation,
+  so the applier has moved on by then.
+- A restart keeps working while the verifier is down: the list stays as the
+  verifier last wrote it.
+- A change to the list by hand is refused; only the verifier writes it.
+- The switch to `"Deny"` is guarded: while the policies only warn, a plan
+  that would make them refuse stops if a running pod in those namespaces uses
+  a digest the list doesn't hold for it, and names the pods, since admission
+  would refuse them at their next restart. Wait until the verifier lists the
+  installed release (`kubectl get imageallowlist -n <updater_namespace> -o yaml`
+  shows it under `spec.verified`), or keep `"Warn"`. Once the policies refuse,
+  later plans don't check: a revoked release's pods keep running until their
+  next restart.
+
+**Recovery.** When admission refuses pods the platform needs, set
+`updater_admission_enforcement = "Warn"` and apply. The two policies then
+only warn and write audit annotations, and admit pods even when the list is
+missing or broken. Set it back to `"Deny"` once the list holds what runs.
+
 ### Changing settings
 
 The same holds for an input that the platform is installed with, such as
@@ -738,6 +775,8 @@ missing when the module came from a git checkout rather than a release.
 | `updater_image_registry` | `""` (`ghcr.io/allodium-co/dataplane`) | Registry and path that Allodium's own images are pulled from, with no scheme or trailing slash, e.g. `registry.example.com/allodium`. Third-party images are not affected. See "Using a private mirror" below. |
 | `updater_poll_interval` | `5m` | How often the release verifier reads the feed and looks for images that no release lists, as a positive Go duration of at most `15m`. |
 | `updater_extra_allowed_digests` | `[]` | Extra image digests (`sha256:<64 hex>`) to allow in the platform namespaces, such as the sidecar of a service mesh. They are kept in the `ImageAllowList` under `spec.extra`. They never count for a pod that takes the token-signing key or runs under a platform ServiceAccount. |
+| `updater_spark_allowed_digests` | `[]` | Image digests (`sha256:<64 hex>`) of your own Spark image, which no release lists. Admission allows them only for pods under the Spark driver or Spark executor ServiceAccount in `compute_namespace`, chosen by ServiceAccount and never by pod label, and never for another platform ServiceAccount. This only admits the digest: nothing in the module points the agent at another Spark image, which comes from the signed release. |
+| `updater_admission_enforcement` | `"Deny"` | `"Deny"`: admission refuses every pod in the platform namespaces whose image no promoted release lists, and refuses all of them while the image allow-list is missing. `"Warn"`: admission only warns and audits, even with a missing or broken list. Set `"Warn"` and apply to recover; see "Admission enforcement". |
 
 None of these defaults embed a secret — every credential-shaped input has no
 default, or an empty one, and is marked sensitive.
@@ -753,9 +792,9 @@ default, or an empty one, and is marked sensitive.
 | `updater_namespace` | Namespace the updater (the release verifier and the release applier) runs in. |
 | `updater_allowlist_name` | Name of the `ImageAllowList` resource in `updater_namespace` holding the allowed image digests. |
 | `updater_install_config_name` | Name of the ConfigMap in `updater_namespace` holding the settings, without secrets, that the updater installs the platform with. |
-| `updater_admission_policy_name` | Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking platform image digests for this install. |
+| `updater_admission_policy_name` | Name of the cluster-scoped ValidatingAdmissionPolicy checking platform image digests for this install. |
 | `updater_applier_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy fencing mutations by the release applier for this install. |
-| `updater_pod_fence_policy_name` | Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install. |
+| `updater_pod_fence_policy_name` | Name of the cluster-scoped ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install. |
 | `updater_networkpolicy_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy restricting the release applier to pod-to-pod NetworkPolicies of an allowed shape. |
 | `updater_state_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy that lets only the release applier write its PlatformState record, and lets nobody delete it while its namespace stays. |
 | `updater_allowlist_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy that lets only the release verifier change the spec of the image allow-list, and lets nobody delete it while its namespace stays. |

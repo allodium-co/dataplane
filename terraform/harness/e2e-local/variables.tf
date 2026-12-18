@@ -218,6 +218,20 @@ variable "updater_extra_allowed_digests" {
   nullable    = false
 }
 
+variable "updater_spark_allowed_digests" {
+  description = "Optional sha256 digests of a Spark image no release lists, admitted for the Spark driver and executor ServiceAccounts only."
+  type        = list(string)
+  default     = []
+  nullable    = false
+}
+
+variable "updater_admission_enforcement" {
+  description = "\"Deny\" or \"Warn\": how admission treats a pod whose image no promoted release lists."
+  type        = string
+  default     = "Deny"
+  nullable    = false
+}
+
 # Wire contract — from the tfvars the control plane issues ----------------------
 
 variable "control_plane_endpoint" {

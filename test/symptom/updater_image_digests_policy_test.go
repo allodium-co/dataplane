@@ -50,8 +50,7 @@ func enforceImageList(t *testing.T, runningBefore ...map[string]any) enforcedIma
 	}
 
 	name := "allodium-updater-image-digests." + e.ns
-	policy := renderModuleTemplate(t, "updater-image-digests-policy.yaml", nil)
-	policy["metadata"] = map[string]any{"name": name}
+	policy := moduleImageDigestsPolicy(t, name, e.ns, nil)
 	binding := map[string]any{
 		"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicyBinding",
 		"metadata": map[string]any{"name": name},

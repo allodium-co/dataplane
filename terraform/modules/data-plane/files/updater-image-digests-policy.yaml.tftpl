@@ -26,8 +26,9 @@ spec:
         request.operation == 'CREATE' ||
         (request.operation == 'UPDATE' && object.spec != oldObject.spec)
     # Only digests that signed releases list for the pod's component, in
-    # spec.verified, and the operator's spec.extra are allowed. Nothing in the
-    # list is taken from a running pod.
+    # spec.verified, the operator's spec.extra and, for Spark pods, the
+    # module's Spark digests are allowed. Nothing in the list is taken from a
+    # running pod.
     - name: allContainers
       expression: >-
         object.spec.containers +
@@ -61,6 +62,24 @@ spec:
         has(params.spec) && has(params.spec.extra)
           ? params.spec.extra
           : []
+    # The digests of a customer's own Spark image, which no release lists. They
+    # count only for pods under the Spark driver or executor ServiceAccount in
+    # the compute namespace, the accounts the agent starts Spark pods under. A
+    # spark-role label alone never makes them count: whoever creates a pod
+    # writes its labels.
+    - name: podServiceAccountName
+      expression: >-
+        has(object.spec.serviceAccountName) && object.spec.serviceAccountName != ''
+          ? object.spec.serviceAccountName
+          : (has(object.spec.serviceAccount) && object.spec.serviceAccount != ''
+              ? object.spec.serviceAccount
+              : '')
+    - name: sparkAllowList
+      expression: >-
+        variables.podNamespace == '${compute_namespace}' &&
+        variables.podServiceAccountName in ${spark_service_accounts_cel}
+          ? ${spark_allowed_digests_cel}
+          : []
   validations:
     - expression: >-
         !variables.checkPodSpec ||
@@ -73,5 +92,6 @@ spec:
           has(c.image) &&
           c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
           (c.image.split('@')[1] in variables.componentAllowList ||
-           c.image.split('@')[1] in variables.extraAllowList))
+           c.image.split('@')[1] in variables.extraAllowList ||
+           c.image.split('@')[1] in variables.sparkAllowList))
       message: Container image digest is not in the release verifier allow-list for this namespace and component.

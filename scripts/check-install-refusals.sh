@@ -5,7 +5,10 @@
 #   - a required updater input missing, empty or malformed;
 #   - a rollback-protection reset for another root than the pinned one;
 #   - a cluster without the CRDs, or with older ones;
-#   - storage, Spark and tool inputs that contradict each other.
+#   - storage, Spark and tool inputs that contradict each other;
+#   - switching admission to enforce over running platform pods it would refuse
+#     at their next restart, and admission inputs that are malformed. A plan
+#     that keeps enforcement in force isn't checked.
 # Each refusal has a control: the same plan with valid inputs passes. No
 # message may show a secret input.
 #
@@ -39,6 +42,8 @@ tar -cf - --exclude=.terraform --exclude='.terraform.lock.hcl' --exclude='terraf
 PINNED_ROOT_SHA="$(printf '%s' '{"signed":{"_type":"root"}}' | shasum -a 256 | cut -d' ' -f1)"
 SECRET="SENTINEL_OBJECT_STORE_KEY_4411"
 ALL_CRDS="local.required_crd_revisions"
+# No pods and no image allow-list on the cluster, as on a fresh install.
+NO_LIST="{}"
 
 cat >"$root/valid.tfvars.txt" <<EOF
 s3_endpoint = "https://s3.example.com"
@@ -76,10 +81,14 @@ write_root() {
     inputs="$(grep -v "^$name =" <<<"$inputs")"
     [ "$line" = "!$name" ] || inputs+=$'\n'"$line"
   done
-  # The plan has no cluster to read the CRDs from.
+  # The plan has no cluster to read the CRDs, pods, image allow-list or live
+  # image-digests binding from.
   cat >"$module/cluster_override.tf" <<EOF
 locals {
-  installed_crd_revisions = $crds
+  installed_crd_revisions          = $crds
+  updater_admission_pod_objects    = ${ADMISSION_PODS:-[]}
+  updater_admission_allowlist_spec = ${ADMISSION_LIST:-$NO_LIST}
+  updater_admission_live_actions   = ${ADMISSION_LIVE:-[]}
 }
 EOF
   cat >"$root/main.tf" <<EOF
@@ -119,7 +128,8 @@ plan_case() {
   shift 2
   write_root "$@"
   out="$(terraform -chdir="$root" plan -refresh=false -input=false -no-color \
-    -target=module.data_plane.terraform_data.install_checks 2>&1)" || rc=$?
+    -target=module.data_plane.terraform_data.install_checks \
+    -target=module.data_plane.terraform_data.updater_admission_checks 2>&1)" || rc=$?
   # Terraform wraps its messages, and 1.7 draws a border beside them.
   flat="$(printf '%s' "$out" | sed 's/│//g' | tr '\n' ' ' | tr -s ' ')"
   if [ -n "$want" ]; then
@@ -187,6 +197,56 @@ plan_case "refuses Polaris's key as Spark's" "is the same key as s3_access_key" 
   "$ALL_CRDS" "spark_s3_access_key = \"$SECRET\"" "spark_s3_secret_key = \"${SECRET}_secret\""
 plan_case "refuses a tool gateway outside the ingress namespace" "tool_gateway_address names a Service in namespace \"edge\"" \
   "$ALL_CRDS" 'tool_gateway_address = "ingress.edge.svc.cluster.local:443"'
+
+# Running platform pods and the image allow-list, as the plan would read them.
+# The live image-digests binding is absent unless ADMISSION_LIVE names its
+# validationActions.
+# admission_case <name> <expected error substring, or empty> <pods> <allow-list spec> [input line...]
+admission_case() {
+  local name="$1" want="$2" pods="$3" list="$4"
+  shift 4
+  ADMISSION_PODS="$pods" ADMISSION_LIST="$list" plan_case "$name" "$want" "$ALL_CRDS" "$@"
+}
+
+DIGEST_A="sha256:$(printf 'a%.0s' {1..64})"
+DIGEST_B="sha256:$(printf 'b%.0s' {1..64})"
+COMPUTE="allodium-dataplane-compute"
+# pod <name> <ServiceAccount> <component label> <digest> [phase]
+pod() {
+  printf '{ metadata = { namespace = "%s", name = "%s", labels = { "app.kubernetes.io/component" = "%s" } }, spec = { serviceAccountName = "%s", containers = [{ name = "main", image = "example.com/image@%s" }] }, status = { phase = "%s" } }' \
+    "$COMPUTE" "$1" "$3" "$2" "$4" "${5:-Running}"
+}
+GATEWAY_A="[$(pod gateway-0 allodium-gateway gateway "$DIGEST_A")]"
+LISTED_A="{ verified = { \"${COMPUTE}__gateway\" = [\"$DIGEST_A\"] } }"
+REFUSED="running pods in the platform namespaces use image digests the image allow-list does not hold for them"
+
+admission_case "accepts enforcing admission on a fresh install" "" "[]" "{}"
+admission_case "refuses enforcing admission over a pod running an unlisted image" \
+  "$REFUSED, so admission would refuse them at their next restart: $COMPUTE/gateway-0. Wait until the release verifier lists the installed release" \
+  "$GATEWAY_A" "{}"
+admission_case "accepts enforcing admission over a pod running a listed image" "" "$GATEWAY_A" "$LISTED_A"
+admission_case "accepts warning admission over a pod running an unlisted image" "" \
+  "$GATEWAY_A" "{}" 'updater_admission_enforcement = "Warn"'
+admission_case "ignores a finished pod running an unlisted image" "" \
+  "[$(pod done-0 default web "$DIGEST_A" Succeeded)]" "{}"
+admission_case "refuses an image listed for another component" "$REFUSED" \
+  "[$(pod web-0 default web "$DIGEST_A")]" "$LISTED_A"
+admission_case "refuses an extra digest under a privileged ServiceAccount" "$REFUSED" \
+  "[$(pod gateway-0 allodium-gateway gateway "$DIGEST_B")]" "{ verified = { \"${COMPUTE}__gateway\" = [\"$DIGEST_A\"] }, extra = [\"$DIGEST_B\"] }"
+admission_case "accepts a Spark digest under the Spark driver ServiceAccount" "" \
+  "[$(pod sc-0 allodium-spark-driver sc-0 "$DIGEST_B")]" "{}" "updater_spark_allowed_digests = [\"$DIGEST_B\"]"
+admission_case "refuses a Spark digest under the gateway's ServiceAccount" "$REFUSED" \
+  "[$(pod gateway-0 allodium-gateway gateway "$DIGEST_B")]" "{}" "updater_spark_allowed_digests = [\"$DIGEST_B\"]"
+ADMISSION_LIVE='["Deny"]' admission_case "keeps enforcing admission over a pod running an unlisted image" "" \
+  "$GATEWAY_A" "{}"
+ADMISSION_LIVE='["Audit", "Warn"]' admission_case "refuses switching warning admission to enforce over a pod running an unlisted image" \
+  "$REFUSED" "$GATEWAY_A" "{}"
+admission_case "names at most five pods" "and 1 more." \
+  "[$(for i in 1 2 3 4 5 6; do pod "web-$i" default web "$DIGEST_A"; printf ','; done)]" "{}"
+plan_case "refuses an unknown admission enforcement" 'updater_admission_enforcement must be "Deny" or "Warn"' \
+  "$ALL_CRDS" 'updater_admission_enforcement = "Audit"'
+plan_case "refuses a malformed Spark digest" "Each updater_spark_allowed_digests entry must have the form" \
+  "$ALL_CRDS" "updater_spark_allowed_digests = [\"${DIGEST_B#sha256:}\"]"
 
 # The Job that waits for a release. The plans below need no cluster, so they
 # leave out what it waits for and state the value that makes it run again.

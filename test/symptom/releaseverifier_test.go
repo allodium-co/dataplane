@@ -27,7 +27,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
-	"go.yaml.in/yaml/v3"
 )
 
 func setupVerifierRBAC(t *testing.T, updaterNS, computeNS string) (*k8sclient.Client, string, string, string) {
@@ -1183,20 +1182,7 @@ func postPodWithWarnings(t *testing.T, client *http.Client, apiServer, token, ns
 
 func installUpdaterDigestVAP(t *testing.T, policyName, bindingName, updaterNS, computeNS string) {
 	t.Helper()
-	rawYAML, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "files", "updater-image-digests-policy.yaml"))
-	if err != nil {
-		t.Fatalf("read updater-image-digests-policy.yaml: %v", err)
-	}
-	var doc map[string]any
-	if err := yaml.Unmarshal(rawYAML, &doc); err != nil {
-		t.Fatalf("unmarshal policy YAML: %v", err)
-	}
-	meta, ok := doc["metadata"].(map[string]any)
-	if !ok {
-		t.Fatalf("policy metadata missing or wrong type: %T", doc["metadata"])
-	}
-	meta["name"] = policyName
-	policyBody, err := json.Marshal(doc)
+	policyBody, err := json.Marshal(moduleImageDigestsPolicy(t, policyName, computeNS, nil))
 	if err != nil {
 		t.Fatalf("marshal VAP JSON: %v", err)
 	}

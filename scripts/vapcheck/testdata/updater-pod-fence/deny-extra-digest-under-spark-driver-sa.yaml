@@ -1,18 +1,10 @@
 operation: CREATE
-namespace: tenant-a-issuer
-username: kubernetes-admin
+namespace: tenant-a-compute
+username: system:serviceaccount:kube-system:replicaset-controller
 params:
   apiVersion: lakehouse.allodium.dev/v1alpha1
   kind: ImageAllowList
   spec:
-    components:
-      tenant-a-issuer__issuer:
-        - sha256:1111111111111111111111111111111111111111111111111111111111111111
-      tenant-a-issuer__signing-key-rotate:
-        - sha256:1111111111111111111111111111111111111111111111111111111111111111
-        - sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-      tenant-a-issuer__signing-key-init:
-        - sha256:1111111111111111111111111111111111111111111111111111111111111111
     verified:
       tenant-a-issuer__issuer:
         - sha256:1111111111111111111111111111111111111111111111111111111111111111
@@ -34,16 +26,27 @@ object:
   apiVersion: v1
   kind: Pod
   metadata:
-    name: issuer-x
-    namespace: tenant-a-issuer
+    name: sc-1-0
+    namespace: tenant-a-compute
     labels:
-      app.kubernetes.io/component: signing-key-rotate
+      app: spark-cluster
+      cluster-id: sc-1
+      managed-by: platform-agent
   spec:
-    serviceAccountName: allodium-issuer-key-rotator
-    enableServiceLinks: false
+    serviceAccountName: allodium-spark-driver
+    automountServiceAccountToken: true
     containers:
-      - name: issuer
-        image: ghcr.io/allodium-co/dataplane/issuer@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      - name: sc-1
+        image: ghcr.io/allodium-co/dataplane/spark-connect@sha256:5555555555555555555555555555555555555555555555555555555555555555
+        command:
+          - /bin/bash
+          - -c
+        args:
+          - start-connect-server.sh
+      - name: auth-proxy
+        image: envoyproxy/envoy@sha256:9999999999999999999999999999999999999999999999999999999999999999
+        command:
+          - envoy
 expect:
   denied:
     - privileged platform ServiceAccount

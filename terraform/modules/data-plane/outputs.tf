@@ -34,7 +34,7 @@ output "updater_install_config_name" {
 }
 
 output "updater_admission_policy_name" {
-  description = "Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking platform image digests for this install."
+  description = "Name of the cluster-scoped ValidatingAdmissionPolicy checking platform image digests for this install."
   value       = local.updater_image_digests_policy_name
 }
 
@@ -44,7 +44,7 @@ output "updater_applier_fence_policy_name" {
 }
 
 output "updater_pod_fence_policy_name" {
-  description = "Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install."
+  description = "Name of the cluster-scoped ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install."
   value       = local.updater_pod_fence_policy_name
 }
 

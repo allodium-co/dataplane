@@ -1,0 +1,27 @@
+operation: CREATE
+namespace: tenant-acme-compute
+username: system:serviceaccount:tenant-acme-compute:allodium-agent
+params:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
+  metadata:
+    name: image-digest-allowlist
+  spec:
+    verified:
+      tenant-acme-compute__gateway:
+        - "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: admit-spark-digest-under-driver-sa
+    namespace: tenant-acme-compute
+    labels:
+      spark-role: driver
+  spec:
+    serviceAccountName: allodium-spark-driver
+    containers:
+      - name: main
+        image: example.com/my-spark@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+expect:
+  admitted: true

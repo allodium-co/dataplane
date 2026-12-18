@@ -123,9 +123,14 @@ run_helm() {
       -cases scripts/vapcheck/testdata/default; } \
     || fail "vapcheck spark-admission (default)"
   step "vapcheck updater-image-digests"
-  go run ./scripts/vapcheck \
-    -policy terraform/modules/data-plane/files/updater-image-digests-policy.yaml \
-    -cases scripts/vapcheck/testdata/updater-image-digests \
+  { sed \
+      -e 's|[$]{compute_namespace}|tenant-acme-compute|g' \
+      -e 's|[$]{spark_service_accounts_cel}|["allodium-spark-driver","allodium-spark-executor"]|g' \
+      -e 's|[$]{spark_allowed_digests_cel}|["sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]|g' \
+      terraform/modules/data-plane/files/updater-image-digests-policy.yaml.tftpl \
+      >"$vap/image-digests.yaml" \
+    && go run ./scripts/vapcheck -policy "$vap/image-digests.yaml" \
+      -cases scripts/vapcheck/testdata/updater-image-digests; } \
     || fail "vapcheck updater-image-digests"
   step "vapcheck updater-self-digest"
   { sed \
@@ -153,6 +158,8 @@ run_helm() {
       -e 's|[$]{signing_key_secrets_cel}|["issuer-signing-keys","issuer-signing-key"]|g' \
       -e "s|[$]{privileged_sa_cel_map}|$privileged_accounts|g" \
       -e 's|[$]{allowed_token_audiences_cel}|["allodium-issuer-machine","allodium-rule-bundle"]|g' \
+      -e 's|[$]{spark_driver_service_account_key}|tenant-a-compute/allodium-spark-driver|g' \
+      -e 's|[$]{spark_allowed_digests_cel}|["sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]|g' \
       terraform/modules/data-plane/files/pod-spec-fence-cel.yaml.tftpl \
       >"$vap/pod-spec-fence-cel.yaml" \
     && go run ./scripts/vapcheck \
@@ -191,6 +198,16 @@ run_helm() {
       -policy "$vap/state-fence.yaml" \
       -cases scripts/vapcheck/testdata/updater-state-fence; } \
     || fail "vapcheck updater-state-fence"
+  step "vapcheck updater-allowlist-fence"
+  { sed \
+      -e 's|[$]{policy_name}|allodium-updater-allowlist-fence.tenant-a-updater|g' \
+      -e 's|[$]{verifier_username}|system:serviceaccount:tenant-a-updater:release-verifier|g' \
+      terraform/modules/data-plane/files/updater-allowlist-fence-policy.yaml.tftpl \
+      >"$vap/allowlist-fence.yaml" \
+    && go run ./scripts/vapcheck \
+      -policy "$vap/allowlist-fence.yaml" \
+      -cases scripts/vapcheck/testdata/updater-allowlist-fence; } \
+    || fail "vapcheck updater-allowlist-fence"
 
   # The release's anonymous-pull job reads the published chart list from this
   # flag. It only runs on a tag, so a script change that breaks the flag would

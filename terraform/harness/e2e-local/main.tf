@@ -87,6 +87,8 @@ module "data_plane" {
   updater_minor_soak            = var.updater_minor_soak
   updater_image_registry        = var.updater_image_registry
   updater_extra_allowed_digests = var.updater_extra_allowed_digests
+  updater_spark_allowed_digests = var.updater_spark_allowed_digests
+  updater_admission_enforcement = var.updater_admission_enforcement
 
   # The local feed is signed under a throwaway dev root, and nothing it signs is
   # logged publicly.

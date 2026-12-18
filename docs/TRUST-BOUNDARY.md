@@ -829,10 +829,13 @@ what someone who can create pods in the issuer namespace can do with the key,
 but doesn't rule out misuse: keep that permission to the administrators you
 would trust with the key.
 
-Today this policy only warns the requester and adds an audit annotation: it
-doesn't refuse a pod, so it shows a misuse rather than preventing it. The
-component that applies releases is held to the same rules by a second policy,
-which does refuse the workloads it writes.
+This policy refuses a pod that breaks these rules, as does the policy that
+admits only image digests promoted releases list, for every pod in the
+platform namespaces. An administrator can set both back to warning only,
+through the module's `updater_admission_enforcement`, to recover when they
+refuse pods the platform needs. The component that applies releases is held
+to the same rules by a second policy, which refuses the workloads it writes
+whatever that setting.
 
 Separately, Kubernetes' Pod Security Admission does refuse pods: the issuer
 namespace enforces the `restricted` level, and the storage and compute
@@ -859,8 +862,8 @@ Admission policies that refuse, not only warn, limit what the applier writes:
 
 - it changes and deletes only objects that belong to the platform, so not the
   network rules Terraform set up;
-- it runs only images, by digest, that a promoted release lists, that ran when
-  the install was first checked, or that you allowed yourself;
+- it runs only images, by digest, that a promoted release lists or that you
+  allowed yourself;
 - it gives the token-signing key, and the platform's ServiceAccounts, only to
   images that signed releases list for them, under the rules for pods above;
 - its Services are reachable only inside the cluster;

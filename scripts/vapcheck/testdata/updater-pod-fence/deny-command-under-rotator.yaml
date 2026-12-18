@@ -5,13 +5,6 @@ params:
   apiVersion: lakehouse.allodium.dev/v1alpha1
   kind: ImageAllowList
   spec:
-    components:
-      tenant-a-issuer__issuer:
-        - sha256:1111111111111111111111111111111111111111111111111111111111111111
-      tenant-a-issuer__signing-key-rotate:
-        - sha256:1111111111111111111111111111111111111111111111111111111111111111
-      tenant-a-issuer__signing-key-init:
-        - sha256:1111111111111111111111111111111111111111111111111111111111111111
     verified:
       tenant-a-issuer__issuer:
         - sha256:1111111111111111111111111111111111111111111111111111111111111111
