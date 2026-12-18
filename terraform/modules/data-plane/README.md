@@ -110,6 +110,14 @@ PodDisruptionBudgets. Each creates NetworkPolicies of its own.
   "Repairing the applier's record" in `docs/RELEASE-SIGNING.md` in the
   dataplane repository.
 - A ValidatingAdmissionPolicy and binding
+  `allodium-updater-allowlist-fence.<updater_namespace>` (cluster-scoped) that
+  protect the list of allowed images, the `ImageAllowList` in
+  `updater_namespace`, from a change by hand. Only the release verifier's
+  ServiceAccount may change its spec; anyone may still change its labels and
+  annotations. It is created only with an empty spec, and nobody may delete it
+  except together with its namespace. This guards against mistakes, not
+  against an administrator who removes the policy or a compromised verifier.
+- A ValidatingAdmissionPolicy and binding
   `allodium-updater-self-digest.<updater_namespace>` (cluster-scoped) that
   refuse every pod in `updater_namespace` that runs anything but the module's
   pinned updater image, whoever creates it. Init and debug containers count
@@ -750,6 +758,7 @@ default, or an empty one, and is marked sensitive.
 | `updater_pod_fence_policy_name` | Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking every pod in the platform namespaces of this install. |
 | `updater_networkpolicy_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy restricting the release applier to pod-to-pod NetworkPolicies of an allowed shape. |
 | `updater_state_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy that lets only the release applier write its PlatformState record, and lets nobody delete it while its namespace stays. |
+| `updater_allowlist_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy that lets only the release verifier change the spec of the image allow-list, and lets nobody delete it while its namespace stays. |
 | `privileged_service_accounts` | Map of the platform's privileged ServiceAccounts, keyed by `<namespace>/<service_account>`, with `namespace`, `service_account` and `component`. |
 | `issuer_idp_mapping_configmap` | Name of the ConfigMap in `issuer_namespace` holding `idp_mapping`. |
 

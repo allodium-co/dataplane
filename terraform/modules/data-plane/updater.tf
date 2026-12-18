@@ -619,6 +619,7 @@ resource "terraform_data" "updater_prerequisites" {
     kubernetes_manifest.updater_networkpolicy_fence_policy_binding,
     kubernetes_manifest.updater_pod_fence_policy_binding,
     kubernetes_manifest.updater_state_fence_policy_binding,
+    kubernetes_manifest.updater_allowlist_fence_policy_binding,
   ]
 }
 

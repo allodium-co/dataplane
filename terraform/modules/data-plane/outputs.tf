@@ -58,6 +58,11 @@ output "updater_state_fence_policy_name" {
   value       = local.updater_state_fence_policy_name
 }
 
+output "updater_allowlist_fence_policy_name" {
+  description = "Name of the cluster-scoped enforcing ValidatingAdmissionPolicy that lets only the release verifier change the spec of the image allow-list, and lets nobody delete it while its namespace stays."
+  value       = local.updater_allowlist_fence_policy_name
+}
+
 output "privileged_service_accounts" {
   description = "Map of privileged ServiceAccounts created for this install, keyed by <namespace>/<service_account>, with namespace, service_account, and component."
   value       = local.privileged_service_accounts

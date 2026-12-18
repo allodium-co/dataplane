@@ -1,0 +1,40 @@
+# Enforcing admission fence for the image allow-list, the ImageAllowList in
+# this install's updater namespace, which the admission policies on image
+# digests read as their parameter.
+# - Only the release verifier's ServiceAccount changes its spec. Anyone may
+#   still change its metadata, such as labels and annotations.
+# - It is created only with an empty spec, which is how Terraform creates it;
+#   the verifier fills it in.
+# - Nobody deletes it, unless its namespace is being deleted, so that
+#   uninstalling keeps working.
+# - This guards against a hand edit by mistake. It is not a security boundary:
+#   an administrator can remove this policy, and it does not stop a verifier
+#   that is itself compromised.
+# - apiVersions is "*" so that every served version of the list is covered.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ${policy_name}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["lakehouse.allodium.dev"]
+        apiVersions: ["*"]
+        resources: ["imageallowlists"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !has(object.spec) || size(object.spec) == 0
+      message: An ImageAllowList is created with an empty spec. The release verifier fills it in.
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        request.userInfo.username == '${verifier_username}' ||
+        (has(object.spec) == has(oldObject.spec) &&
+        (!has(object.spec) || object.spec == oldObject.spec))
+      message: Only the release verifier may change an ImageAllowList's spec. To stop the admission policies that read it from refusing pods, set them back to Warn through Terraform.
+    - expression: >-
+        request.operation != 'DELETE' ||
+        has(namespaceObject.metadata.deletionTimestamp)
+      message: An ImageAllowList holds the image digests that admission allows. It is deleted only together with its namespace.
