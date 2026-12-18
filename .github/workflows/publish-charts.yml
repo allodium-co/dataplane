@@ -946,8 +946,11 @@ jobs:
           "${GITHUB_WORKSPACE}/scripts/check-digest-pins.sh" rendered-render-values.yaml
 
           # The setup Job, retention CronJob and query-log reader must all run
-          # the query-log digest this tag pushed.
-          for workload in Job/postgres-setup CronJob/query-history-retention Deployment/query-log-reader; do
+          # the query-log digest this tag pushed. The setup Job is named after
+          # the chart version, the way the postgres chart's versionedJobName
+          # helper names it on a first install.
+          job_suffix="$(printf '%s' "$VERSION" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
+          for workload in "Job/postgres-setup-${job_suffix}" CronJob/query-history-retention Deployment/query-log-reader; do
             kind="${workload%%/*}" name="${workload#*/}"
             images="$(KIND="$kind" NAME="$name" yq 'select(.kind == strenv(KIND) and .metadata.name == strenv(NAME)) | (.spec.template.spec, .spec.jobTemplate.spec.template.spec) | select(. != null) | (.initContainers // [], .containers // []) | .[].image' rendered-render-values.yaml)"
             if [ -z "$images" ]; then
