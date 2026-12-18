@@ -28,7 +28,6 @@ func TestRecordNamingAReleaseThatDoesNotRunListsNothing(t *testing.T) {
 	h.writeRecord(claimed)
 	for range 2 {
 		h.pollAt(versionRuleStart)
-		h.assertAllowList(h.images["1.2.5"])
 		h.assertVerified()
 		assertGate(t, h.release("release-1.3.1"), false, releaseverifier.WaitReasonInstalledUnknown)
 		for name, rel := range listEnvtestReleases(t, releaseverifier.NewK8sReleaseStore(h.saClient, h.updaterNS)) {
@@ -42,7 +41,6 @@ func TestRecordNamingAReleaseThatDoesNotRunListsNothing(t *testing.T) {
 	h.pollAt(versionRuleStart)
 	assertGate(t, h.release("release-1.2.6"), true)
 	assertGate(t, h.release("release-1.3.1"), false, releaseverifier.WaitReasonApproval)
-	h.assertAllowList(h.images["1.2.5"], h.images["1.2.6"])
 	h.assertVerified(h.images["1.2.5"], h.images["1.2.6"])
 }
 
@@ -50,12 +48,11 @@ func TestImagesOfARevokedReleaseAreNoLongerAllowed(t *testing.T) {
 	const runs, bad, next = "1", "2", "3"
 	cases := map[string]struct {
 		bad, next string
-		allowed   []string
 		verified  []string
 	}{
-		"nothing else has them":                {bad, next, []string{runs, next}, []string{next}},
-		"another listed release has them":      {bad, bad, []string{runs, bad}, []string{bad}},
-		"a pod ran them at the first snapshot": {runs, next, []string{runs, next}, []string{next}},
+		"nothing else has them":           {bad, next, []string{next}},
+		"another listed release has them": {bad, bad, []string{bad}},
+		"a running pod has them":          {runs, next, []string{next}},
 	}
 	imagesOf := func(digits []string) []string {
 		var images []string
@@ -76,7 +73,6 @@ func TestImagesOfARevokedReleaseAreNoLongerAllowed(t *testing.T) {
 			h.revoke(revoked)
 			for range 2 {
 				h.pollAt(versionRuleStart)
-				h.assertAllowList(imagesOf(tc.allowed)...)
 				h.assertVerified(imagesOf(tc.verified)...)
 			}
 		})
@@ -86,12 +82,10 @@ func TestImagesOfARevokedReleaseAreNoLongerAllowed(t *testing.T) {
 func (h *applierHarness) wantAllowed(step string, images map[string]bool) {
 	h.t.Helper()
 	spec := getEnvtestImageAllowListSpec(h.t, h.updaterNS, releaseverifier.AllowListObjectName)
-	for list, listed := range map[string]map[string][]string{"components": spec.Components, "verified": spec.Verified} {
-		for image, want := range images {
-			for _, workload := range []string{"web", "migrate"} {
-				if got := slices.Contains(listed[releaseverifier.AllowListKey(h.computeNS, workload)], image); got != want {
-					h.t.Errorf("%s: %s of %s has %s: %t, want %t", step, list, workload, image[:8], got, want)
-				}
+	for image, want := range images {
+		for _, workload := range []string{"web", "migrate"} {
+			if got := slices.Contains(spec.Verified[releaseverifier.AllowListKey(h.computeNS, workload)], image); got != want {
+				h.t.Errorf("%s: verified of %s has %s: %t, want %t", step, workload, image[:8], got, want)
 			}
 		}
 	}

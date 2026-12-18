@@ -261,7 +261,7 @@ func forgetting(factKey string, require func(r *release.Requirements)) func(h *h
 func (h *harness) allowImages(digests ...string) {
 	h.t.Helper()
 	spec := h.allowList()
-	spec["components"] = map[string][]string{
+	spec["verified"] = map[string][]string{
 		computeNamespace + "__web":     digests,
 		computeNamespace + "__migrate": digests,
 	}

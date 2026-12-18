@@ -40,7 +40,7 @@ func newPolicyGateHarness(
 	repo *testReleaseRepo,
 	httpRepo releasetrust.Repository,
 	initialNow time.Time,
-	baselineDigest string,
+	runningDigest string,
 	cfg releaseverifier.Config,
 ) *policyGateHarness {
 	t.Helper()
@@ -49,8 +49,8 @@ func newPolicyGateHarness(
 	saClient, _, _, _ := setupVerifierRBAC(t, updaterNS, computeNS)
 	waitApprovalCRDReady(t, saClient, updaterNS)
 	createEnvtestImageAllowList(t, updaterNS, releaseverifier.AllowListObjectName, releaseverifier.ImageAllowListSpec{})
-	if baselineDigest != "" {
-		createEnvtestPod(t, computeNS, "warehouse-running-0", "trino-coordinator", "trino", "trinodb/trino@"+baselineDigest)
+	if runningDigest != "" {
+		createEnvtestPod(t, computeNS, "warehouse-running-0", "trino-coordinator", "trino", "trinodb/trino@"+runningDigest)
 	}
 
 	h := &policyGateHarness{
@@ -134,7 +134,7 @@ func (h *policyGateHarness) approve(name string, spec releaseverifier.ReleaseApp
 func (h *policyGateHarness) assertAllowList(want ...string) {
 	h.t.Helper()
 	spec := getEnvtestImageAllowListSpec(h.t, h.updaterNS, releaseverifier.AllowListObjectName)
-	got := spec.Components[h.allowKey]
+	got := spec.Verified[h.allowKey]
 	expected := append([]string(nil), want...)
 	slices.Sort(expected)
 	if !slices.Equal(got, expected) {
@@ -142,7 +142,7 @@ func (h *policyGateHarness) assertAllowList(want ...string) {
 	}
 }
 
-func (h *policyGateHarness) clearAllowListComponents() {
+func (h *policyGateHarness) clearAllowListVerified() {
 	h.t.Helper()
 	admin := k8stest.Client(h.t)
 	path := "/apis/" + releaseverifier.APIVersion + "/namespaces/" + h.updaterNS + "/" + releaseverifier.ImageAllowListResource + "/" + releaseverifier.AllowListObjectName
@@ -158,7 +158,7 @@ func (h *policyGateHarness) clearAllowListComponents() {
 	if specMap == nil {
 		specMap = make(map[string]any)
 	}
-	delete(specMap, "components")
+	delete(specMap, "verified")
 	obj["spec"] = specMap
 	updated, err := json.Marshal(obj)
 	if err != nil {
@@ -257,17 +257,17 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 		})
 
 		h.pollAt(t0)
-		h.assertAllowList(img142)
+		h.assertAllowList()
 		assertGate(t, h.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
 		assertGate(t, h.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak, releaseverifier.WaitReasonApproval)
 
 		h.pollAt(t0.Add(71 * time.Hour))
-		h.assertAllowList(img142)
+		h.assertAllowList()
 		assertGate(t, h.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
 		assertGate(t, h.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak, releaseverifier.WaitReasonApproval)
 
 		h.pollAt(t0.Add(72 * time.Hour))
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 		assertGate(t, h.release("release-1.4.3"), true)
 		assertGate(t, h.release("release-1.5.1"), false, releaseverifier.WaitReasonApproval)
 
@@ -278,7 +278,7 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 			Reason:  "wrong digest must not match",
 		})
 		h.pollAt(t0.Add(72 * time.Hour))
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 		assertGate(t, h.release("release-1.5.1"), false, releaseverifier.WaitReasonApproval)
 
 		h.approve("approval-1.5.1", releaseverifier.ReleaseApprovalSpec{
@@ -287,7 +287,7 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 			Reason:  "approved after soak",
 		})
 		h.pollAt(t0.Add(72 * time.Hour))
-		h.assertAllowList(img142, img143, img151)
+		h.assertAllowList(img143, img151)
 		assertGate(t, h.release("release-1.5.1"), true)
 	})
 
@@ -298,24 +298,24 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 		})
 
 		h.pollAt(t0)
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		h.pollAt(t0.Add(71 * time.Hour))
-		h.assertAllowList(img142)
+		h.assertAllowList()
 		assertGate(t, h.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
 		assertGate(t, h.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak)
 
 		h.pollAt(t0.Add(72 * time.Hour))
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 		assertGate(t, h.release("release-1.4.3"), true)
 		assertGate(t, h.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak)
 
 		h.pollAt(t0.Add(167 * time.Hour))
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 		assertGate(t, h.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak)
 
 		h.pollAt(t0.Add(168 * time.Hour))
-		h.assertAllowList(img142, img143, img151)
+		h.assertAllowList(img143, img151)
 		assertGate(t, h.release("release-1.5.1"), true)
 	})
 
@@ -327,7 +327,7 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 
 		h.pollAt(t0)
 		h.pollAt(t0.Add(200 * time.Hour))
-		h.assertAllowList(img142)
+		h.assertAllowList()
 		assertGate(t, h.release("release-1.4.3"), false, releaseverifier.WaitReasonApproval)
 		assertGate(t, h.release("release-1.5.1"), false, releaseverifier.WaitReasonApproval)
 
@@ -336,7 +336,7 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 			Digest:  string(tgt143.Digest()),
 		})
 		h.pollAt(t0.Add(200 * time.Hour))
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 		assertGate(t, h.release("release-1.4.3"), true)
 		assertGate(t, h.release("release-1.5.1"), false, releaseverifier.WaitReasonApproval)
 
@@ -345,7 +345,7 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 			Digest:  string(tgt151.Digest()),
 		})
 		h.pollAt(t0.Add(200 * time.Hour))
-		h.assertAllowList(img142, img143, img151)
+		h.assertAllowList(img143, img151)
 		assertGate(t, h.release("release-1.5.1"), true)
 	})
 
@@ -356,7 +356,7 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 			RunningVersion: "1.4.2",
 		})
 		hPromote.pollAt(t0)
-		hPromote.assertAllowList(img142, img151)
+		hPromote.assertAllowList(img151)
 		assertGate(t, hPromote.release("release-1.5.1"), true)
 		items := listEnvtestReleases(t, releaseverifier.NewK8sReleaseStore(hPromote.saClient, hPromote.updaterNS))
 		assertEnvtestReleaseAbsent(t, "manual 1.5.1", items, "release-1.4.3")
@@ -370,7 +370,7 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 		if refusedVer.Status.Phase != releaseverifier.PhaseRefused || refusedVer.Status.Reason != string(releasetrust.ReasonRollback) {
 			t.Fatalf("manual version rollback = %+v, want Refused/rollback", refusedVer.Status)
 		}
-		hRollbackVer.assertAllowList(img142)
+		hRollbackVer.assertAllowList()
 
 		hRollbackSeq := newPolicyGateHarness(t, repo, httpRepo, t0, img143, releaseverifier.Config{
 			UpdatePolicy:   releaseverifier.UpdatePolicyManual,
@@ -381,7 +381,7 @@ func TestPolicyGateModesPatchAutoAutoApproveAndManual(t *testing.T) {
 		if refusedSeq.Status.Phase != releaseverifier.PhaseRefused || refusedSeq.Status.Reason != string(releasetrust.ReasonRollback) {
 			t.Fatalf("manual sequence rollback = %+v, want Refused/rollback", refusedSeq.Status)
 		}
-		hRollbackSeq.assertAllowList(img143)
+		hRollbackSeq.assertAllowList()
 	})
 }
 
@@ -418,15 +418,15 @@ func TestPolicyGateBackdatedReleaseAndExpandMigrationWaitFullSoak(t *testing.T) 
 			t.Fatalf("firstVerifiedAt = %q, want %q", rel0.Status.FirstVerifiedAt, t0.Format(time.RFC3339))
 		}
 		assertGate(t, rel0, false, releaseverifier.WaitReasonSoak)
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		h.pollAt(t0.Add(71 * time.Hour))
 		assertGate(t, h.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		h.pollAt(t0.Add(72 * time.Hour))
 		assertGate(t, h.release("release-1.4.3"), true)
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 	})
 
 	t.Run("patch-with-expand-migration-waits-for-the-patch-soak-and-minor-for-its-own", func(t *testing.T) {
@@ -454,7 +454,7 @@ func TestPolicyGateBackdatedReleaseAndExpandMigrationWaitFullSoak(t *testing.T) 
 		})
 		hPatchAuto.pollAt(t0)
 		hPatchAuto.pollAt(t0.Add(72 * time.Hour))
-		hPatchAuto.assertAllowList(img142, img143)
+		hPatchAuto.assertAllowList(img143)
 		rel152PatchAuto := hPatchAuto.release("release-1.5.2")
 		assertGate(t, rel152PatchAuto, false, releaseverifier.WaitReasonApproval)
 		assertGate(t, hPatchAuto.release("release-1.4.3"), true)
@@ -465,13 +465,13 @@ func TestPolicyGateBackdatedReleaseAndExpandMigrationWaitFullSoak(t *testing.T) 
 		})
 		hAuto.pollAt(t0)
 		hAuto.pollAt(t0.Add(72 * time.Hour))
-		hAuto.assertAllowList(img142, img143)
+		hAuto.assertAllowList(img143)
 		rel152Auto := hAuto.release("release-1.5.2")
 		assertGate(t, rel152Auto, false, releaseverifier.WaitReasonSoak)
 		assertGate(t, hAuto.release("release-1.4.3"), true)
 
 		hAuto.pollAt(t0.Add(168 * time.Hour))
-		hAuto.assertAllowList(img142, img143, img152)
+		hAuto.assertAllowList(img143, img152)
 		assertGate(t, hAuto.release("release-1.5.2"), true)
 		assertGate(t, hAuto.release("release-1.4.3"), true)
 	})
@@ -515,11 +515,11 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 		if !rel71.Status.Gate.Approved || rel71.Status.Gate.SoakSatisfied {
 			t.Fatalf("at 71h gate = %+v, want approved=true soakSatisfied=false", rel71.Status.Gate)
 		}
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		h.pollAt(t0.Add(72 * time.Hour))
 		assertGate(t, h.release("release-1.4.3"), true)
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 	})
 
 	t.Run("skip-soak-promotes-immediately", func(t *testing.T) {
@@ -541,7 +541,7 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 		if !rel.Status.Gate.SkipSoak || !rel.Status.Gate.SoakSatisfied {
 			t.Fatalf("skipSoak gate = %+v, want skipSoak=true soakSatisfied=true", rel.Status.Gate)
 		}
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 	})
 
 	t.Run("hold-blocks-approved-release-with-or-without-skip-soak", func(t *testing.T) {
@@ -569,7 +569,7 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 		if held1.Status.Phase != releaseverifier.PhaseRefused || held1.Status.Reason != string(releasetrust.ReasonHeld) {
 			t.Fatalf("held without skipSoak status = %+v, want Refused/held", held1.Status)
 		}
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		h.approve("approval-1.4.3-skip", releaseverifier.ReleaseApprovalSpec{
 			Version:  "1.4.3",
@@ -584,7 +584,7 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 		if relHeld.Status.Phase != releaseverifier.PhaseRefused || relHeld.Status.Reason != string(releasetrust.ReasonHeld) {
 			t.Fatalf("release-1.4.3 status = %+v, want Refused/held", relHeld.Status)
 		}
-		h.assertAllowList(img142)
+		h.assertAllowList()
 	})
 
 	t.Run("hold-after-promotion-preserves-allowlist", func(t *testing.T) {
@@ -596,7 +596,7 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 
 		h.pollAt(t0)
 		h.pollAt(t0.Add(72 * time.Hour))
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 
 		writeHoldToLiveFeed(t, lfs, releasetrust.Hold{
 			Schema:   release.CurrentSchemaVersion,
@@ -609,7 +609,7 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 		if held.Status.Phase != releaseverifier.PhaseRefused || held.Status.Reason != string(releasetrust.ReasonHeld) {
 			t.Fatalf("post-promotion hold status = %+v, want Refused/held", held.Status)
 		}
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 	})
 
 	t.Run("hold-exceeding-7d-cap-and-future-skew-ignored", func(t *testing.T) {
@@ -629,7 +629,7 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 		assertGate(t, hCap.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
 		hCap.pollAt(t0.Add(72 * time.Hour))
 		assertGate(t, hCap.release("release-1.4.3"), true)
-		hCap.assertAllowList(img142, img143)
+		hCap.assertAllowList(img143)
 
 		repoSkew, lfsSkew, httpRepoSkew, d143Skew := newPairRepo(t)
 		writeHoldToLiveFeed(t, lfsSkew, releasetrust.Hold{
@@ -647,7 +647,7 @@ func TestPolicyGateApprovalDuringSoakSkipSoakAndHolds(t *testing.T) {
 		assertGate(t, hSkew.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
 		hSkew.pollAt(t0.Add(72 * time.Hour))
 		assertGate(t, hSkew.release("release-1.4.3"), true)
-		hSkew.assertAllowList(img142, img143)
+		hSkew.assertAllowList(img143)
 	})
 }
 
@@ -683,15 +683,15 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			t.Fatalf("ringDelayHours = %d, want 48", rel168.Status.Gate.RingDelayHours)
 		}
 		assertGate(t, rel168, false, releaseverifier.WaitReasonSoak)
-		h48.assertAllowList(img142)
+		h48.assertAllowList()
 
 		h48.pollAt(t0.Add(215 * time.Hour))
 		assertGate(t, h48.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak)
-		h48.assertAllowList(img142)
+		h48.assertAllowList()
 
 		h48.pollAt(t0.Add(216 * time.Hour))
 		assertGate(t, h48.release("release-1.5.1"), true)
-		h48.assertAllowList(img142, img151)
+		h48.assertAllowList(img151)
 
 		mDelay0 := twoMinorVerifierManifest("1.5.1", 10, 0, img151)
 		mDelay0.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 0}}
@@ -709,11 +709,11 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		h0.pollAt(t0)
 		h0.pollAt(t0.Add(167 * time.Hour))
 		assertGate(t, h0.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak)
-		h0.assertAllowList(img142)
+		h0.assertAllowList()
 
 		h0.pollAt(t0.Add(168 * time.Hour))
 		assertGate(t, h0.release("release-1.5.1"), true)
-		h0.assertAllowList(img142, img151)
+		h0.assertAllowList(img151)
 
 		mPatchDelay48 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 		mPatchDelay48.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
@@ -736,7 +736,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		assertGate(t, relPatch0, false, releaseverifier.WaitReasonSoak)
 		hPatch.pollAt(t0.Add(72 * time.Hour))
 		assertGate(t, hPatch.release("release-1.4.3"), true)
-		hPatch.assertAllowList(img142, img143)
+		hPatch.assertAllowList(img143)
 
 		mOverflow := twoMinorVerifierManifest("1.5.1", 10, 0, img151)
 		mOverflow.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 2562048}}
@@ -753,10 +753,10 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		})
 		hOv.pollAt(t0)
 		assertGate(t, hOv.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak)
-		hOv.assertAllowList(img142)
+		hOv.assertAllowList()
 		hOv.pollAt(t0.Add(168 * time.Hour))
 		assertGate(t, hOv.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak)
-		hOv.assertAllowList(img142)
+		hOv.assertAllowList()
 	})
 
 	t.Run("irreversible-migration-under-auto", func(t *testing.T) {
@@ -781,7 +781,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		h.pollAt(t0)
 		h.pollAt(t0.Add(168 * time.Hour))
 		assertGate(t, h.release("release-1.5.1"), false, releaseverifier.WaitReasonApproval)
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		h.approve("approval-1.5.1", releaseverifier.ReleaseApprovalSpec{
 			Version: "1.5.1",
@@ -789,7 +789,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		})
 		h.pollAt(t0.Add(168 * time.Hour))
 		assertGate(t, h.release("release-1.5.1"), true)
-		h.assertAllowList(img142, img151)
+		h.assertAllowList(img151)
 	})
 
 	t.Run("fresh-install-zero-soak-and-hold", func(t *testing.T) {
@@ -850,7 +850,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		if relNoCosig.Status.Gate.Cosigned {
 			t.Fatalf("expected cosigned=false without approval")
 		}
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		badKeySig, err := releaseverifier.SignCosignPayload(tgt143.Digest(), m143.Sequence, unknownPriv)
 		if err != nil {
@@ -883,7 +883,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		if relWrongSeq.Status.Gate.Cosigned {
 			t.Fatalf("expected cosigned=false for wrong sequence")
 		}
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		validSig, err := releaseverifier.SignCosignPayload(tgt143.Digest(), m143.Sequence, priv2)
 		if err != nil {
@@ -900,7 +900,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		if !relValid.Status.Gate.Cosigned {
 			t.Fatalf("expected cosigned=true for key2")
 		}
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 	})
 
 	t.Run("clock-skew-against-envtest-date-header", func(t *testing.T) {
@@ -958,8 +958,8 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			t.Fatalf("firstVerifiedAt must not be recorded while skewed, got %q", behindRel.Status.FirstVerifiedAt)
 		}
 		specBehind := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
-		if !slices.Equal(specBehind.Components[allowKey], []string{img142}) {
-			t.Fatalf("behind-skewed allowlist = %v, want only [%s]", specBehind.Components[allowKey], img142)
+		if listed := specBehind.Verified[allowKey]; len(listed) != 0 {
+			t.Fatalf("behind-skewed allowlist = %v, want nothing listed, not even the running %s", listed, img142)
 		}
 
 		currentNow = time.Now().UTC().Add(10 * time.Minute)
@@ -975,8 +975,8 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			t.Fatalf("firstVerifiedAt must remain empty while skewed, got %q", skewedRel.Status.FirstVerifiedAt)
 		}
 		specSkewed := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
-		if !slices.Equal(specSkewed.Components[allowKey], []string{img142}) {
-			t.Fatalf("skewed allowlist = %v, want only [%s]", specSkewed.Components[allowKey], img142)
+		if listed := specSkewed.Verified[allowKey]; len(listed) != 0 {
+			t.Fatalf("skewed allowlist = %v, want nothing listed, not even the running %s", listed, img142)
 		}
 
 		currentNow = time.Now().UTC()
@@ -999,8 +999,8 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			t.Fatalf("firstVerifiedAt = %s, want near aligned server time %s", recordedFirst, currentNow)
 		}
 		specAligned := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
-		if !slices.Equal(specAligned.Components[allowKey], []string{img142}) {
-			t.Fatalf("aligned allowlist must wait full soak before promoting, got %v", specAligned.Components[allowKey])
+		if listed := specAligned.Verified[allowKey]; len(listed) != 0 {
+			t.Fatalf("aligned allowlist must wait full soak before promoting, got %v", listed)
 		}
 	})
 
@@ -1026,7 +1026,7 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		if relSkew.Status.FirstVerifiedAt != "" {
 			t.Fatalf("skewed poll recorded firstVerifiedAt=%q", relSkew.Status.FirstVerifiedAt)
 		}
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		serverNow = t0
 		h.pollAt(t0)
@@ -1035,20 +1035,20 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		if relAlign.Status.FirstVerifiedAt != t0.Format(time.RFC3339) {
 			t.Fatalf("aligned firstVerifiedAt = %q, want %q", relAlign.Status.FirstVerifiedAt, t0.Format(time.RFC3339))
 		}
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		serverNow = t0.Add(71 * time.Hour)
 		h.pollAt(t0.Add(71 * time.Hour))
 		assertGate(t, h.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
-		h.assertAllowList(img142)
+		h.assertAllowList()
 
 		serverNow = t0.Add(72 * time.Hour)
 		h.pollAt(t0.Add(72 * time.Hour))
 		assertGate(t, h.release("release-1.4.3"), true)
-		h.assertAllowList(img142, img143)
+		h.assertAllowList(img143)
 	})
 
-	t.Run("emptied-allowlist-is-rebuilt-from-the-recorded-baseline", func(t *testing.T) {
+	t.Run("emptied-allowlist-is-rebuilt-from-the-verified-releases", func(t *testing.T) {
 		m143 := twoMinorVerifierManifest("1.4.3", 11, 0, img143)
 		repo := newTestReleaseRepo(t, t0)
 		repo.publishRelease(m141, repo.targetKeys[:2], true)
@@ -1063,14 +1063,14 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		})
 		createEnvtestPod(t, h.computeNS, "warehouse-previous-0", "trino-coordinator", "trino", "trinodb/trino@"+img141)
 		h.pollAt(t0)
-		h.assertAllowList(img141, img142)
+		h.assertAllowList()
 
 		h.pollAt(t0.Add(72 * time.Hour))
-		h.assertAllowList(img141, img142, img143)
+		h.assertAllowList(img143)
 
-		h.clearAllowListComponents()
+		h.clearAllowListVerified()
 		h.pollAt(t0.Add(72 * time.Hour))
-		h.assertAllowList(img141, img142, img143)
+		h.assertAllowList(img143)
 	})
 
 	t.Run("terraform-module-inputs-and-default-policy", func(t *testing.T) {

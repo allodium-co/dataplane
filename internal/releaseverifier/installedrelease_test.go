@@ -126,14 +126,14 @@ func TestInstalledReleaseStaysInTheAllowList(t *testing.T) {
 			_, _ = v.PollOnce(context.Background())
 			spec, _, _ := allowList.Get(context.Background())
 			listed := false
-			for _, digests := range spec.Components {
+			for _, digests := range spec.Verified {
 				listed = listed || slices.Contains(digests, testDigest("a"))
 				if slices.Contains(digests, testDigest("d")) {
-					t.Errorf("the unpromoted release is listed: %v", spec.Components)
+					t.Errorf("the unpromoted release is listed: %v", spec.Verified)
 				}
 			}
 			if listed != tc.want {
-				t.Errorf("components = %v, want the installed image listed: %v", spec.Components, tc.want)
+				t.Errorf("verified = %v, want the installed image listed: %v", spec.Verified, tc.want)
 			}
 		})
 	}

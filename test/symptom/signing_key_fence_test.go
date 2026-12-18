@@ -73,9 +73,8 @@ func TestPromotedReleaseOpensTheSigningKeyOnlyToTheIssuerImage(t *testing.T) {
 		},
 		"list that already trusts Valkey as the issuer": func(h *applierHarness) {
 			raw, err := json.Marshal(map[string]any{"spec": map[string]any{
-				"baselineVersion": versionBeforeUpdater,
-				"components":      map[string][]string{releaseverifier.AllowListKey(h.issuerNS, "issuer"): {valkey}},
-				"extra":           []string{valkey},
+				"verified": map[string][]string{releaseverifier.AllowListKey(h.issuerNS, "issuer"): {valkey}},
+				"extra":    []string{valkey},
 			}})
 			if err != nil {
 				h.t.Fatal(err)

@@ -198,7 +198,7 @@ func TestNothingIsPromotedWhileTheInstalledReleaseIsUnknown(t *testing.T) {
 			h.pollAt(versionRuleStart)
 			assertEnvtestReleaseAvailable(t, h.updaterNS, "release-1.2.6")
 			assertGate(t, h.release("release-1.2.6"), false, releaseverifier.WaitReasonInstalledUnknown)
-			h.assertAllowList(h.images["1.2.5"])
+			h.assertAllowList()
 		})
 		t.Run("status forbidden and no configured version/"+string(policy), func(t *testing.T) {
 			h := newInstalledReleaseHarness(t, "1.2.5", withoutSoaks(policy, "", "1.2.6"), feed...)
@@ -207,7 +207,7 @@ func TestNothingIsPromotedWhileTheInstalledReleaseIsUnknown(t *testing.T) {
 			h.pollAt(versionRuleStart)
 			assertEnvtestReleaseAvailable(t, h.updaterNS, "release-1.2.6")
 			assertGate(t, h.release("release-1.2.6"), false, releaseverifier.WaitReasonInstalledUnknown)
-			h.assertAllowList(h.images["1.2.5"])
+			h.assertAllowList()
 		})
 	}
 }
@@ -231,7 +231,7 @@ func TestConfiguredVersionIsInstalledUntilAStatusSaysOtherwise(t *testing.T) {
 			offered := releaseverifier.ReleaseObjectName(tc.offered)
 			assertEnvtestReleaseAvailable(t, h.updaterNS, offered)
 			assertGate(t, h.release(offered), true)
-			h.assertAllowList(h.images[tc.installed], h.images[tc.offered])
+			h.assertAllowList(h.images[tc.offered])
 		})
 	}
 }
@@ -243,7 +243,7 @@ func TestLowerVersionIsNotPromotedEvenWithAHigherSequence(t *testing.T) {
 				feedEntry{"1.3.1", 12}, feedEntry{"1.2.7", 14})
 			h.approveRelease("1.2.7")
 			h.pollAt(versionRuleStart)
-			h.assertAllowList(h.images["1.3.1"])
+			h.assertAllowList()
 			assertReleaseNotFound(t, h.updaterNS, "release-1.2.7")
 		})
 	}
@@ -262,7 +262,7 @@ func TestApprovedReleaseIsStillPromotedAfterALaterOneAppears(t *testing.T) {
 	h.pollAt(versionRuleStart.Add(72 * time.Hour))
 	assertGate(t, h.release("release-1.3.0"), true)
 	assertGate(t, h.release("release-1.3.1"), false, releaseverifier.WaitReasonSoak, releaseverifier.WaitReasonApproval)
-	h.assertAllowList(h.images["1.2.5"], h.images["1.3.0"])
+	h.assertAllowList(h.images["1.3.0"])
 }
 
 func TestManualPinBelowTheNewestSeenReleaseIsPromoted(t *testing.T) {
@@ -281,7 +281,7 @@ func TestManualPinBelowTheNewestSeenReleaseIsPromoted(t *testing.T) {
 	h.pollAt(versionRuleStart.Add(time.Hour))
 	assertReleaseNotFound(t, h.updaterNS, "feed-stable")
 	assertGate(t, h.release("release-1.2.6"), true)
-	h.assertAllowList(h.images["1.2.5"], h.images["1.2.6"])
+	h.assertAllowList(h.images["1.2.6"])
 }
 
 func TestRevokedReleaseThatNeverRanLeavesTheNextPatchOnOffer(t *testing.T) {
@@ -297,7 +297,7 @@ func TestRevokedReleaseThatNeverRanLeavesTheNextPatchOnOffer(t *testing.T) {
 	h.pollAt(versionRuleStart.Add(72 * time.Hour))
 	assertReleaseNotFound(t, h.updaterNS, "feed-stable")
 	assertGate(t, h.release("release-1.2.7"), true)
-	h.assertAllowList(h.images["1.2.5"], h.images["1.2.7"])
+	h.assertAllowList(h.images["1.2.7"])
 	refused := h.release("release-1.3.1").Status
 	if refused.Phase != releaseverifier.PhaseRefused || refused.Reason != string(releasetrust.ReasonRevoked) {
 		t.Fatalf("release-1.3.1 status = %+v, want Refused/%s", refused, releasetrust.ReasonRevoked)
@@ -350,7 +350,7 @@ func TestAppliedReleaseReplacesEarlierOnesWhileTheVerifierRuns(t *testing.T) {
 		t.Errorf("current release = %q, want the applied 1.2.7", current.Status.Version)
 	}
 	h.assertReplaced("release-1.3.1", "", "1.2.7", "no later release")
-	h.assertAllowList(h.images["1.2.5"], h.images["1.2.7"])
+	h.assertAllowList(h.images["1.2.7"])
 
 	h.publish(feedEntry{"1.3.2", 13})
 	h.pollAt(soaked)
@@ -369,7 +369,7 @@ func TestAppliedReleaseReplacesEarlierOnesWhileTheVerifierRuns(t *testing.T) {
 	h.pollAt(soaked.Add(time.Hour))
 	assertGate(t, h.release("release-1.3.2"), false, releaseverifier.WaitReasonInstalledUnknown)
 	h.assertReplaced("release-1.3.1", "1.3.2")
-	h.assertAllowList(h.images["1.2.5"], h.images["1.2.7"])
+	h.assertAllowList(h.images["1.2.7"])
 }
 
 func TestFreshInstallPromotesOnlyTheReleaseVersion(t *testing.T) {

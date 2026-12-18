@@ -192,8 +192,8 @@ func TestImageAllowListCRDByteIdenticalAndMetadata(t *testing.T) {
 	if doc.Metadata.Annotations["helm.sh/resource-policy"] != "keep" {
 		t.Errorf("helm.sh/resource-policy = %q, want keep", doc.Metadata.Annotations["helm.sh/resource-policy"])
 	}
-	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "3" {
-		t.Errorf("schema-revision = %q, want 3", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
+	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "4" {
+		t.Errorf("schema-revision = %q, want 4", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
 	}
 	if doc.Spec.Group != APIGroup || doc.Spec.Scope != "Namespaced" {
 		t.Errorf("group/scope = %s/%s, want %s/Namespaced", doc.Spec.Group, doc.Spec.Scope, APIGroup)
@@ -213,7 +213,6 @@ func TestImageAllowListCRDByteIdenticalAndMetadata(t *testing.T) {
 		t.Errorf("subresources = %v, want none", v.Subresources)
 	}
 	wantCols := []crdPrinterColumn{
-		{Name: "Baseline", Type: "string", JSONPath: ".spec.baselineVersion"},
 		{Name: "Age", Type: "date", JSONPath: ".metadata.creationTimestamp"},
 	}
 	if !slices.Equal(v.AdditionalPrinterColumns, wantCols) {
@@ -242,7 +241,7 @@ func TestImageAllowListCRDSchemaMatchesGoTypes(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{"baseline", "components", "verified"} {
+	for _, name := range []string{"verified"} {
 		images := specSchema.Properties[name]
 		if images == nil || images.Type != "object" || images.AdditionalProperties == nil ||
 			images.AdditionalProperties.Type != "array" || images.AdditionalProperties.Items == nil ||

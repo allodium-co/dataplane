@@ -779,19 +779,23 @@ controller, the agent or a cluster administrator. It checks that:
   two audiences the platform uses.
 
 The verified digests are the ones signed releases list for a component, kept
-in the `ImageAllowList` resource under `spec.verified`. Digests captured from
-running pods (`spec.baseline`), or added by an operator (`spec.extra`), are in
-the same resource but don't count here, and a component with no verified digest
-is allowed none. The policy never reads a pod label, because whoever creates a
-pod chooses its labels.
+in the `ImageAllowList` resource under `spec.verified`. Digests added by an
+operator (`spec.extra`) are in the same resource but don't count here, and a
+component with no verified digest is allowed none. The policy never reads a pod
+label, because whoever creates a pod chooses its labels.
 
-`spec.components` is the list for pods in general: the baseline plus the
-verified digests, made again at every check. When a release is revoked, when a
-newer one is verified as installed, or when the install is pinned to another
-trusted root, the release's digests leave both `spec.verified` and
-`spec.components`. A digest stays in both when another listed release has it,
-and in `spec.components` when the baseline has it. The baseline is captured
-once, at the first check that could read the digest of every running image.
+The list holds nothing else: `spec.verified`, made again at every check from
+the signed releases that are promoted or verified as installed, and
+`spec.extra`. The verifier never adds a digest because a pod runs it, since
+whoever creates a pod chooses its image and its labels. The policy that checks
+pods in general reads both fields, for the pod's component. When a release is
+revoked, when a newer one is verified as installed, or when the install is
+pinned to another trusted root, the release's digests leave `spec.verified`,
+unless another listed release has them; its pods are refused at their next
+restart once the policies enforce. A release on hold that is installed stays
+listed. That policy checks a pod when it is created or its spec changes, not
+when only its labels or finalizers do, so a pod whose image has left the list
+can still be cleaned up.
 
 The release verifier doesn't take the applier's record of the installed release
 on trust. The record counts only when the platform's Deployments and

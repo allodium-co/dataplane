@@ -18,6 +18,16 @@ spec:
         resources: ["pods/ephemeralcontainers"]
         operations: ["UPDATE"]
   variables:
+    # Controllers update the labels and finalizers of running pods. Checking
+    # those updates would leave a pod whose image digest has left the
+    # allow-list impossible to clean up, so only a changed spec is checked.
+    - name: checkPodSpec
+      expression: >-
+        request.operation == 'CREATE' ||
+        (request.operation == 'UPDATE' && object.spec != oldObject.spec)
+    # Only digests that signed releases list for the pod's component, in
+    # spec.verified, and the operator's spec.extra are allowed. Nothing in the
+    # list is taken from a running pod.
     - name: allContainers
       expression: >-
         object.spec.containers +
@@ -43,8 +53,8 @@ spec:
       expression: variables.podNamespace + '__' + variables.podComponent
     - name: componentAllowList
       expression: >-
-        has(params.spec) && has(params.spec.components) && variables.allowKey in params.spec.components
-          ? params.spec.components[variables.allowKey]
+        has(params.spec) && has(params.spec.verified) && variables.allowKey in params.spec.verified
+          ? params.spec.verified[variables.allowKey]
           : []
     - name: extraAllowList
       expression: >-
@@ -53,10 +63,12 @@ spec:
           : []
   validations:
     - expression: >-
+        !variables.checkPodSpec ||
         variables.allContainers.all(c,
           has(c.image) && c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$'))
       message: All container, initContainer, and ephemeralContainer images must be pinned by a lowercase sha256 digest (@sha256:<64 hex>).
     - expression: >-
+        !variables.checkPodSpec ||
         variables.allContainers.all(c,
           has(c.image) &&
           c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&

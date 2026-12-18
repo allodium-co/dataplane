@@ -8,7 +8,7 @@ params:
   metadata:
     name: image-digest-allowlist
   spec:
-    components:
+    verified:
       tenant-acme-compute__gateway:
         - "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 object:
@@ -26,6 +26,18 @@ object:
     ephemeralContainers:
       - name: debug
         image: busybox@sha256:9999999999999999999999999999999999999999999999999999999999999999
+oldObject:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: gateway-0
+    namespace: tenant-acme-compute
+    labels:
+      app.kubernetes.io/component: gateway
+  spec:
+    containers:
+      - name: envoy
+        image: ghcr.io/allodium-co/dataplane/gateway@sha256:1111111111111111111111111111111111111111111111111111111111111111
 expect:
   denied:
     - "not in the release verifier allow-list"

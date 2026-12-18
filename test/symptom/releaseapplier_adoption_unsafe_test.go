@@ -199,7 +199,7 @@ func (h *applierHarness) wantSidecarRefusedUntilAllowed() {
 	h.t.Helper()
 	problem := "Deployment " + h.computeNS + "/web (container proxy runs " + sidecarDigest + ", which no signed release lists for it; updater_extra_allowed_digests can allow it)"
 	h.wantNotAdoptable(problem)
-	h.editAllowList(map[string]any{"components": map[string]any{releaseverifier.AllowListKey(h.computeNS, "web"): []string{appDigest, sidecarDigest}}})
+	h.editAllowList(map[string]any{"verified": map[string]any{releaseverifier.AllowListKey(h.computeNS, "other"): []string{appDigest, sidecarDigest}}})
 	h.wantNotAdoptable(problem)
 	h.editAllowList(map[string]any{"extra": []string{sidecarDigest}})
 	h.wantAdoptedWithoutARestart()
@@ -315,9 +315,9 @@ func TestThePlatformsOwnPodsDoNotBlockTheAdoptionWhenNoReleaseIsRecordedAsVerifi
 	h := newApplierHarness(t)
 	h.installWithHelm(h.offer("1.0.0", 1, installable), installedRevision)
 	h.runPod(podOfWeb(map[string]string{"main": appImage(appDigest)}))
-	h.editAllowList(map[string]any{"verified": nil, "verifiedReleases": nil})
-	if spec := getEnvtestImageAllowListSpec(t, h.updaterNS, releaseverifier.AllowListObjectName); len(spec.Verified) != 0 || len(spec.Components) == 0 {
-		t.Fatalf("control: allow-list = %+v, want components but nothing verified", spec)
+	h.editAllowList(map[string]any{"verifiedReleases": nil})
+	if spec := getEnvtestImageAllowListSpec(t, h.updaterNS, releaseverifier.AllowListObjectName); len(spec.VerifiedReleases) != 0 || len(spec.Verified) == 0 {
+		t.Fatalf("control: allow-list = %+v, want the release's images listed but no release recorded", spec)
 	}
 	h.wantAdoptedWithoutARestart()
 }

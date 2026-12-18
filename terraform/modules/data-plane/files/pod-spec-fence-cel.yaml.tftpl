@@ -11,10 +11,10 @@
 #
 # The library never reads a pod label: whoever creates a pod chooses its labels.
 # For the same reason it takes digests only from the parameter's spec.verified,
-# which holds what signed releases list. spec.components is partly captured from
-# running pods under the labels their creators chose, and spec.extra is not tied
-# to a component, so neither may decide who gets the signing key or a privileged
-# ServiceAccount. A component missing from spec.verified has no allowed digest.
+# which holds what signed releases list, keyed by the component each release
+# names. spec.extra is not tied to a component, so it may not decide who gets
+# the signing key or a privileged ServiceAccount. A component missing from
+# spec.verified has no allowed digest.
 variables:
   - name: allContainers
     expression: >-

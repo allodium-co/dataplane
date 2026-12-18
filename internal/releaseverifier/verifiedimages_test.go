@@ -68,38 +68,31 @@ func TestVerifiedReleasesLeaveOnlyOnAPositiveAnswer(t *testing.T) {
 	}
 }
 
-func TestVerifiedImagesNeverComeFromPodsComponentsOrExtras(t *testing.T) {
+func TestVerifiedImagesNeverComeFromPodsOrExtras(t *testing.T) {
 	t.Parallel()
 	valkey, extra, issuer := testDigest("1"), testDigest("2"), testDigest("3")
 	key := "tenant-issuer__issuer"
 	v := &Verifier{cfg: Config{
-		RunningVersion:      "1.0.0",
 		ExtraAllowedDigests: []string{extra},
 		Render:              RenderOptions{NamespaceMap: testNamespaceMap()},
 	}}
-	mislabelled := []PodSummary{{
-		Namespace: "tenant-issuer", Labels: map[string]string{"app.kubernetes.io/component": "issuer"},
-		Containers: []PodContainerSummary{{Name: "valkey", Image: "r/valkey@" + valkey}},
-	}}
-	for name, baseline := range map[string]string{"captured now": "", "captured before": "1.0.0"} {
-		current := ImageAllowListSpec{BaselineVersion: baseline, Components: map[string][]string{key: {valkey}}}
-		spec, err := v.computeDesiredAllowList(context.Background(), current, mislabelled, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Contains(spec.Components[key], valkey) {
-			t.Errorf("%s: control: components = %v, want the mislabelled pod's image", name, spec.Components)
-		}
-		if len(spec.Verified) != 0 {
-			t.Errorf("%s: verified = %v before any release was promoted", name, spec.Verified)
-		}
-		spec, err = v.computeDesiredAllowList(context.Background(), current, mislabelled, []verifiedReleasePromotion{promotionOf(1, testDigest("a"), issuer, true)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !slices.Equal(spec.Verified[key], []string{issuer}) {
-			t.Errorf("%s: verified = %v, want only the promoted issuer", name, spec.Verified)
-		}
+	current := ImageAllowListSpec{Verified: map[string][]string{key: {valkey}}}
+	spec, err := v.computeDesiredAllowList(context.Background(), current, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Verified) != 0 {
+		t.Errorf("verified = %v before any release was promoted", spec.Verified)
+	}
+	if !slices.Equal(spec.Extra, []string{extra}) {
+		t.Errorf("control: extra = %v, want the configured digest", spec.Extra)
+	}
+	spec, err = v.computeDesiredAllowList(context.Background(), current, []verifiedReleasePromotion{promotionOf(1, testDigest("a"), issuer, true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(spec.Verified[key], []string{issuer}) {
+		t.Errorf("verified = %v, want only the promoted issuer", spec.Verified)
 	}
 }
 
@@ -285,7 +278,7 @@ func TestReleaseIsNotPromotedBeforeItsImagesAreListed(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
 	feed.publish(twoMinorTestManifest("1.5.0", 9, 0, "a"), true, feed.targetKeys[:2])
-	allowList := newMemAllowListStore(ImageAllowListSpec{BaselineVersion: "1.4.2"})
+	allowList := newMemAllowListStore(ImageAllowListSpec{})
 	releases := newMemReleaseStore()
 	poll := func() error {
 		v, err := NewVerifier(Config{

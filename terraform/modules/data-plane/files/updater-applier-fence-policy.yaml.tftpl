@@ -84,8 +84,8 @@ spec:
       expression: variables.objNamespace + '__' + variables.podComponent
     - name: componentAllowList
       expression: >-
-        has(params.spec) && has(params.spec.components) && variables.allowKey in params.spec.components
-          ? params.spec.components[variables.allowKey]
+        has(params.spec) && has(params.spec.verified) && variables.allowKey in params.spec.verified
+          ? params.spec.verified[variables.allowKey]
           : []
     - name: extraAllowList
       expression: >-

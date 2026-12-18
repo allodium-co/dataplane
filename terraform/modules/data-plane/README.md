@@ -90,8 +90,8 @@ PodDisruptionBudgets. Each creates NetworkPolicies of its own.
   pod may take the token-signing key, or run under a ServiceAccount that holds
   permissions or identifies a platform component, only with the image digests
   that signed releases list for it, which are in the `ImageAllowList` resource
-  under `spec.verified`; digests captured from running pods (`spec.baseline`) or
-  set in `updater_extra_allowed_digests` don't count. A pod that takes the
+  under `spec.verified`; digests set in `updater_extra_allowed_digests`
+  (`spec.extra`) don't count. A pod that takes the
   signing key, or runs under one of those ServiceAccounts in the issuer
   namespace, may not override its containers' command or use exec hooks or
   probes, may set only `ISSUER_` environment variables and no service links, and
@@ -121,7 +121,15 @@ PodDisruptionBudgets. Each creates NetworkPolicies of its own.
   releases or `updater_extra_allowed_digests` list, and the NetworkPolicy
   fence, which lets it write only rules between pods, never one that names an
   address. Another policy warns about a pod in those namespaces whose image is
-  in neither list. The outputs give their names.
+  in neither list, when the pod is created or its spec changes; an update that
+  changes only a pod's labels or finalizers isn't checked, so a pod whose image
+  has left the list can still be cleaned up. The list holds only the digests
+  signed releases list and `updater_extra_allowed_digests`; nothing in it is
+  taken from a running pod, so an image that no release lists, such as a
+  sidecar, must be in `updater_extra_allowed_digests`. When a release is
+  revoked, its digests leave the list, and its pods are reported, or refused
+  once the policies enforce, at their next restart. The outputs give their
+  names.
 - Three ServiceAccounts in `updater_namespace`, each with only the rights it
   needs. `files/updater-rbac.json` has the exact rules.
   - `release-verifier` reads the platform namespaces, and writes the releases

@@ -912,13 +912,13 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 	computeNS := k8stest.Namespace(t)
 	saClient, _, _, _ := setupVerifierRBAC(t, updaterNS, computeNS)
 
-	baselineDigest := "sha256:" + strings.Repeat("a", 64)
+	extraDigest := "sha256:" + strings.Repeat("a", 64)
 	newerDigest := "sha256:" + strings.Repeat("b", 64)
 	rogueDigest := "sha256:" + strings.Repeat("c", 64)
 
 	createEnvtestImageAllowList(t, updaterNS, releaseverifier.AllowListObjectName, releaseverifier.ImageAllowListSpec{})
 	createEnvtestConfigMap(t, updaterNS, "updater-pinned-root", map[string]string{"root.json": "{}"})
-	createEnvtestPod(t, computeNS, "agent-baseline-0", "agent", "agent", "ghcr.io/allodium/agent@"+baselineDigest)
+	createEnvtestPod(t, computeNS, "agent-extra-0", "agent", "agent", "ghcr.io/allodium/agent@"+extraDigest)
 
 	now := time.Now().UTC().Truncate(time.Second)
 	repo := newTestReleaseRepo(t, now)
@@ -935,14 +935,15 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 	_, httpRepo := newLiveFeedServer(t, repo)
 	v, err := releaseverifier.NewVerifier(
 		releaseverifier.Config{
-			PinnedRoot:         repo.pinnedRoot,
-			Channel:            release.ChannelStable,
-			RunningVersion:     "1.1.0",
-			PlatformNamespaces: []string{computeNS},
-			Render:             releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)},
-			AllowList:          releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListObjectName),
-			Pods:               releaseverifier.NewK8sPodReader(saClient),
-			Now:                func() time.Time { return now },
+			PinnedRoot:          repo.pinnedRoot,
+			Channel:             release.ChannelStable,
+			RunningVersion:      "1.1.0",
+			ExtraAllowedDigests: []string{extraDigest},
+			PlatformNamespaces:  []string{computeNS},
+			Render:              releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)},
+			AllowList:           releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListObjectName),
+			Pods:                releaseverifier.NewK8sPodReader(saClient),
+			Now:                 func() time.Time { return now },
 		},
 		httpRepo,
 		releaseverifier.NewRepoChartSource(httpRepo, "charts"),
@@ -962,14 +963,11 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 
 	key := releaseverifier.AllowListKey(computeNS, "agent")
 	spec1 := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
-	if !slices.Equal(spec1.Components[key], []string{baselineDigest}) {
-		t.Fatalf("allowlist.spec.components[%s] = %v, want ONLY baseline digest %q (newer feed digest %q must not be promoted in U1)", key, spec1.Components[key], baselineDigest, newerDigest)
+	if len(spec1.Verified) != 0 {
+		t.Fatalf("allowlist.spec.verified = %v, want nothing: neither the running %q nor the unpromoted %q", spec1.Verified, extraDigest, newerDigest)
 	}
-	if promoted, listed := spec1.Components[releaseverifier.AllowListKey(computeNS, "trino-coordinator")]; listed {
-		t.Fatalf("allowlist lists %v for warehouses, want nothing from an unpromoted release", promoted)
-	}
-	if spec1.BaselineVersion != "1.1.0" {
-		t.Fatalf("allowlist.spec.baselineVersion = %q, want 1.1.0", spec1.BaselineVersion)
+	if !slices.Equal(spec1.Extra, []string{extraDigest}) {
+		t.Fatalf("allowlist.spec.extra = %v, want the configured %q", spec1.Extra, extraDigest)
 	}
 
 	cur1 := getReleaseFromEnvtest(t, updaterNS, releaseverifier.CurrentReleaseObjectName)
@@ -987,8 +985,8 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 	}
 
 	spec2 := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
-	if !slices.Equal(spec2.Components[key], []string{baselineDigest}) {
-		t.Fatalf("allowlist.spec.components[%s] after rogue pod = %v, want ONLY baseline digest %q", key, spec2.Components[key], baselineDigest)
+	if listed := spec2.Verified[key]; len(listed) != 0 {
+		t.Fatalf("allowlist.spec.verified[%s] after rogue pod = %v, want nothing", key, listed)
 	}
 
 	cur2 := getReleaseFromEnvtest(t, updaterNS, releaseverifier.CurrentReleaseObjectName)
@@ -1301,11 +1299,17 @@ func TestUpdaterAdmissionPolicyWarnsOnUnlistedDigestAndAdmitsListed(t *testing.T
 	digestA := "sha256:" + strings.Repeat("a", 64)
 	digestB := "sha256:" + strings.Repeat("b", 64)
 
-	createEnvtestImageAllowList(t, updaterNS, releaseverifier.AllowListObjectName, releaseverifier.ImageAllowListSpec{})
-	createEnvtestPod(t, computeNS, "gateway-baseline-0", "gateway", "gateway", "ghcr.io/allodium/gateway@"+digestA)
-
 	now := time.Now().UTC().Truncate(time.Second)
 	repo := newTestReleaseRepo(t, now)
+	gatewayImages := map[string][]string{releaseverifier.AllowListKey(computeNS, "gateway"): {digestA}}
+	createEnvtestImageAllowList(t, updaterNS, releaseverifier.AllowListObjectName, releaseverifier.ImageAllowListSpec{
+		Verified: gatewayImages,
+		VerifiedReleases: map[string]releaseverifier.VerifiedRelease{"sha256:" + strings.Repeat("e", 64): {
+			PinnedRootFingerprint: string(release.DigestBytes(repo.pinnedRoot)), Sequence: 9, Images: gatewayImages,
+		}},
+	})
+	createEnvtestPod(t, computeNS, "gateway-running-0", "gateway", "gateway", "ghcr.io/allodium/gateway@"+digestA)
+
 	chartRaw, chartMeta := buildVerifierChartTGZ(t)
 	repo.files["charts/allodium-dataplane-compute-1.2.0.tgz"] = chartRaw
 	repo.publishRelease(verifierManifest("1.2.0", 10, chartMeta), repo.targetKeys[:2], true)
@@ -1642,11 +1646,11 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 
 	allowKey := releaseverifier.AllowListKey(comp142, "trino-coordinator")
 	ialSpec := getEnvtestImageAllowListSpec(t, ns142, releaseverifier.AllowListObjectName)
-	if !slices.Contains(ialSpec.Components[allowKey], img143) {
-		t.Fatalf("allowlist[%s] = %v, want promoted 1.4.3 digest %s", allowKey, ialSpec.Components[allowKey], img143)
+	if !slices.Contains(ialSpec.Verified[allowKey], img143) {
+		t.Fatalf("allowlist[%s] = %v, want promoted 1.4.3 digest %s", allowKey, ialSpec.Verified[allowKey], img143)
 	}
-	if slices.Contains(ialSpec.Components[allowKey], img151) {
-		t.Fatalf("allowlist[%s] = %v, must not contain withheld 1.5.1 digest %s", allowKey, ialSpec.Components[allowKey], img151)
+	if slices.Contains(ialSpec.Verified[allowKey], img151) {
+		t.Fatalf("allowlist[%s] = %v, must not contain withheld 1.5.1 digest %s", allowKey, ialSpec.Verified[allowKey], img151)
 	}
 
 	ns143 := k8stest.Namespace(t)
