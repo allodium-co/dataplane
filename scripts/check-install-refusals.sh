@@ -229,6 +229,8 @@ admission_case "accepts warning admission over a pod running an unlisted image" 
   "$GATEWAY_A" "{}" 'updater_admission_enforcement = "Warn"'
 admission_case "ignores a finished pod running an unlisted image" "" \
   "[$(pod done-0 default web "$DIGEST_A" Succeeded)]" "{}"
+admission_case "reads a list without extra digests as the provider returns it" "" \
+  "$GATEWAY_A" "{ verified = { \"${COMPUTE}__gateway\" = [\"$DIGEST_A\"] }, extra = tolist(null) }"
 admission_case "refuses an image listed for another component" "$REFUSED" \
   "[$(pod web-0 default web "$DIGEST_A")]" "$LISTED_A"
 admission_case "refuses an extra digest under a privileged ServiceAccount" "$REFUSED" \

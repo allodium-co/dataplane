@@ -19,6 +19,9 @@ locals {
     data.kubernetes_resources.updater_admission_pods[ns].objects
   ])
   updater_admission_allowlist_spec = try(data.kubernetes_resources.updater_admission_allowlist.objects[0].spec, {})
+  # A list without spec.extra reads as a null list, which compact and flatten
+  # refuse.
+  updater_admission_extra = try(local.updater_admission_allowlist_spec.extra, null) == null ? [] : try(local.updater_admission_allowlist_spec.extra, [])
   # The validationActions of the live image-digests binding; none before it
   # exists.
   updater_admission_live_actions = compact(flatten([try(data.kubernetes_resources.updater_admission_live_binding.objects[0].spec.validationActions, [])]))
@@ -56,7 +59,7 @@ locals {
     if anytrue([
       for d in p.digests : d == "" || !contains(concat(
         compact(flatten([try(local.updater_admission_allowlist_spec.verified["${p.namespace}__${p.component}"], [])])),
-        compact(flatten([try(local.updater_admission_allowlist_spec.extra, [])])),
+        local.updater_admission_extra,
         p.namespace == var.compute_namespace && contains(local.spark_service_account_names, p.service_account) ? var.updater_spark_allowed_digests : [],
       ), d)
       ]) || (
