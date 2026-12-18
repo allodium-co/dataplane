@@ -20,7 +20,11 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-const admissionPath = "/apis/admissionregistration.k8s.io/v1/"
+const (
+	admissionPath        = "/apis/admissionregistration.k8s.io/v1/"
+	issuerImageName      = "issuer"
+	issuerRepositoryRule = "must run only images from the issuer repository"
+)
 
 var jobVersionSuffix = regexp.MustCompile(`-[0-9]+-[0-9]+-[0-9]+.*$`)
 
@@ -52,6 +56,24 @@ func celJSON(t *testing.T, value any) string {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+func issuerRepositoryFor(t *testing.T, registry string) string {
+	t.Helper()
+	images := releaseverifier.BuildManifestImages(release.Manifest{Components: []release.Component{{
+		Images: []release.Image{{Name: issuerImageName, Origin: release.OriginFirstParty}},
+	}}}, registry)
+	issuer, _ := images[issuerImageName].(map[string]any)
+	repository, ok := issuer["repository"].(string)
+	if !ok {
+		t.Fatalf("the release render names no repository for the issuer image: %v", images)
+	}
+	return repository
+}
+
+func (h *applierHarness) issuerRepository() string {
+	h.t.Helper()
+	return issuerRepositoryFor(h.t, h.cfg.Render.ImageRegistry)
 }
 
 func (h *applierHarness) privilegedServiceAccounts() map[string]string {
@@ -149,6 +171,7 @@ func (h *applierHarness) installFences() {
 		"allowed_token_audiences_cel":      celJSON(h.t, []string{"allodium-issuer-machine", "allodium-rule-bundle"}),
 		"spark_driver_service_account_key": h.computeNS + "/" + h.facts.ServiceAccounts.SparkDriver,
 		"spark_allowed_digests_cel":        "[]",
+		"issuer_repository":                h.issuerRepository(),
 	})
 	appendSpec(h.t, policy, library, "variables")
 	appendSpec(h.t, policy, library, "validations")

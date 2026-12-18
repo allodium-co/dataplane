@@ -40,3 +40,4 @@ object:
 expect:
   denied:
     - "privileged platform ServiceAccount"
+    - "from the issuer repository"

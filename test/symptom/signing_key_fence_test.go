@@ -9,12 +9,18 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releaseapplier"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
 const signingKeySecret = "issuer-signing-keys"
 
-func (h *applierHarness) signingKeyDeployment(name, digest string) map[string]any {
+func (h *applierHarness) issuerImage(digest string) string {
+	h.t.Helper()
+	return h.issuerRepository() + "@" + digest
+}
+
+func (h *applierHarness) signingKeyDeployment(name, image string) map[string]any {
 	return map[string]any{
 		"apiVersion": "apps/v1", "kind": "Deployment",
 		"metadata": map[string]any{"name": name, "labels": map[string]string{releaseverifier.OwnerLabelKey: releaseverifier.OwnerLabelValue}},
@@ -24,7 +30,7 @@ func (h *applierHarness) signingKeyDeployment(name, digest string) map[string]an
 				"metadata": map[string]any{"labels": map[string]string{"app": name, "app.kubernetes.io/component": "issuer"}},
 				"spec": map[string]any{
 					"enableServiceLinks": false,
-					"containers":         []any{map[string]string{"name": "main", "image": "example.com/image@" + digest}},
+					"containers":         []any{map[string]string{"name": "main", "image": image}},
 					"volumes":            []any{map[string]any{"name": "key", "secret": map[string]string{"secretName": signingKeySecret}}},
 				},
 			},
@@ -32,9 +38,9 @@ func (h *applierHarness) signingKeyDeployment(name, digest string) map[string]an
 	}
 }
 
-func (h *applierHarness) askForSigningKey(digest string) (bool, string) {
+func (h *applierHarness) askForSigningKey(image string) (bool, string) {
 	h.t.Helper()
-	raw, err := json.Marshal(h.signingKeyDeployment("takes-the-key", digest))
+	raw, err := json.Marshal(h.signingKeyDeployment("takes-the-key", image))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -45,20 +51,20 @@ func (h *applierHarness) askForSigningKey(digest string) (bool, string) {
 	return st == http.StatusCreated, string(body)
 }
 
-func (h *applierHarness) wantSigningKey(digest string, want bool) {
+func (h *applierHarness) wantSigningKey(image string, want bool) {
 	h.t.Helper()
 	var admitted bool
 	var answer string
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		if admitted, answer = h.askForSigningKey(digest); admitted == want {
+		if admitted, answer = h.askForSigningKey(image); admitted == want {
 			break
 		}
 	}
 	if admitted != want {
-		h.t.Errorf("signing key for image %s: admitted = %t, want %t: %s", digest, admitted, want, answer)
+		h.t.Errorf("signing key for image %s: admitted = %t, want %t: %s", image, admitted, want, answer)
 	}
 	if !admitted && !strings.Contains(answer, "allodium-updater-applier-fence") {
-		h.t.Errorf("image %s was refused by something other than the applier fence: %s", digest, answer)
+		h.t.Errorf("image %s was refused by something other than the applier fence: %s", image, answer)
 	}
 }
 
@@ -92,18 +98,59 @@ func TestPromotedReleaseOpensTheSigningKeyOnlyToTheIssuerImage(t *testing.T) {
 
 			h.gate = releaseverifier.U1PolicyGate{}
 			h.verifierPoll()
-			h.wantSigningKey(issuer, false)
-			h.wantSigningKey(valkey, false)
+			h.wantSigningKey(h.issuerImage(issuer), false)
+			h.wantSigningKey(h.issuerImage(valkey), false)
 
 			h.gate = alwaysPromoteGate{}
 			h.verifierPoll()
 			if rel := getReleaseFromEnvtest(t, h.updaterNS, releaseverifier.ReleaseObjectName("1.3.0")); rel.Status.Gate == nil || !rel.Status.Gate.Promoted {
 				t.Fatalf("1.3.0 = %+v, want promoted", rel.Status)
 			}
-			h.wantSigningKey(issuer, true)
-			h.wantSigningKey(valkey, false)
+			h.wantSigningKey(h.issuerImage(issuer), true)
+			h.wantSigningKey(h.issuerImage(valkey), false)
 		})
 	}
+}
+
+func TestAListedIssuerDigestFromAnotherRepositoryDoesNotGetTheSigningKey(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.publishShippedUmbrellas("1.3.0", 20)
+	h.installFences()
+	h.wantFencesActive()
+	h.verifierPoll()
+
+	issuer := "sha256:" + strings.Repeat("1", 64)
+	h.wantSigningKey(h.issuerImage(issuer), true)
+	for _, repository := range []string{
+		"evil.example.com/" + issuerImageName,
+		h.issuerRepository() + "-evil",
+		h.issuerRepository() + "/evil",
+	} {
+		h.wantSigningKey(repository+"@"+issuer, false)
+	}
+}
+
+func TestAMirroredInstallGivesTheSigningKeyOnlyToTheIssuerFromTheMirror(t *testing.T) {
+	t.Parallel()
+	mirror := "mirror.example.com:5000/allodium"
+	h := newApplierHarness(t, func(cfg *releaseapplier.Config) { cfg.Render.ImageRegistry = mirror })
+	h.publishShippedUmbrellas("1.3.0", 20)
+	h.installFences()
+	h.wantFencesActive()
+	h.verifierPoll()
+
+	deployment := h.issuerDeploymentFromChart("1.3.0", 20)
+	issuer, ok := child[[]any](t, deployment, "spec", "template", "spec", "containers")[0].(map[string]any)
+	image, isString := issuer["image"].(string)
+	repository, digest, _ := strings.Cut(image, "@")
+	if !ok || !isString || repository != mirror+"/"+issuerImageName {
+		t.Fatalf("the issuer chart renders %v, want the issuer from %s", issuer, mirror)
+	}
+	h.wantDeployment(t, deployment)
+
+	issuer["image"] = issuerRepositoryFor(t, "") + "@" + digest
+	h.wantDeployment(t, deployment, "allodium-updater-applier-fence", issuerRepositoryRule)
 }
 
 func (h *applierHarness) issuerDeploymentFromChart(version string, sequence int64) map[string]any {
@@ -117,6 +164,7 @@ func (h *applierHarness) issuerDeploymentFromChart(version string, sequence int6
 	rendered, err := releaseverifier.RenderManifest(timeout(h.t, 30*time.Second), m, h.charts(), releaseverifier.RenderOptions{
 		InstallConfig: &h.facts,
 		NamespaceMap:  h.namespaceMap(),
+		ImageRegistry: h.cfg.Render.ImageRegistry,
 	})
 	if err != nil {
 		h.t.Fatal(err)

@@ -1,0 +1,44 @@
+apiGroup: batch
+resource: cronjobs
+operation: CREATE
+namespace: tenant-a-issuer
+username: system:serviceaccount:tenant-a-updater:release-applier
+params:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
+  spec:
+    verified:
+      tenant-a-issuer__issuer:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-rotate:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-init:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-compute__gateway:
+        - sha256:3333333333333333333333333333333333333333333333333333333333333333
+    extra:
+      - sha256:5555555555555555555555555555555555555555555555555555555555555555
+object:
+  apiVersion: batch/v1
+  kind: CronJob
+  metadata:
+    name: signing-key-rotate
+    namespace: tenant-a-issuer
+    labels:
+      allodium.io/owner: updater
+  spec:
+    jobTemplate:
+      spec:
+        template:
+          metadata:
+            labels:
+              app.kubernetes.io/component: signing-key-rotate
+          spec:
+            serviceAccountName: allodium-issuer-key-rotator
+            enableServiceLinks: false
+            containers:
+              - name: rotator
+                image: evil.example.com/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111
+expect:
+  denied:
+    - "from the issuer repository"

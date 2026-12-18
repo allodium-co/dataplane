@@ -761,7 +761,9 @@ controller, the agent or a cluster administrator. It checks that:
   rotator's, the agent's, the warehouses' or the Spark driver's, runs only
   the image digests verified for that component;
 - a pod that takes the signing key, or runs under a platform ServiceAccount
-  in the issuer namespace, doesn't override a container's command or use
+  in the issuer namespace, runs every container from the issuer's repository,
+  the one Terraform writes into the policy (see below);
+- those same pods don't override a container's command or use
   exec hooks or exec probes. The key rotator's ServiceAccount, for one, can
   read the key through the Kubernetes API without mounting it;
 - every container of those same pods, init and debug containers included,
@@ -783,6 +785,20 @@ in the `ImageAllowList` resource under `spec.verified`. Digests added by an
 operator (`spec.extra`) are in the same resource but don't count here, and a
 component with no verified digest is allowed none. The policy never reads a pod
 label, because whoever creates a pod chooses its labels.
+
+A digest says nothing about where an image comes from, so for the pods that
+take the signing key, or run under a platform ServiceAccount in the issuer
+namespace, the policy also compares the image's repository. It must be exactly
+`<registry>/issuer`, where `<registry>` is the module's
+`updater_image_registry`, or `ghcr.io/allodium-co/dataplane` when that is empty.
+Terraform writes it into the policy, and neither updater pod can change it.
+Updates still install by themselves, because a release changes the issuer's
+digest, not its repository. On containerd, a node that already holds the same
+digest under another repository's name doesn't let a pod get past this:
+containerd looks an image up by repository and digest, and pulls when it
+hasn't got that pair, also with `IfNotPresent`. We checked this on containerd
+only. If your nodes run another container runtime, check that it does the
+same before you rely on this rule.
 
 The list holds nothing else: `spec.verified`, made again at every check from
 the signed releases that are promoted or verified as installed, and
@@ -880,17 +896,30 @@ can run and change workloads there:
   shell. Such a workload can use the platform's other credentials, such as those
   of the object store and the databases.
 - The attacker can change the gateway, the catalog and the access rules, and so
-  open the data plane to themselves for as long as they are in control.
+  open the data plane to themselves.
+- What they leave behind outlasts their control of the updater. A workload they
+  planted keeps running after the updater is stopped or repaired, because
+  installing a release again doesn't remove objects the release doesn't have.
+  A credential they read keeps working until you rotate it.
+  [COMPROMISED-UPDATER.md](COMPROMISED-UPDATER.md) says what to do.
 - They can't read or copy the token-signing key. They can run the issuer's own
   image with it, with settings of their choice.
 
 That last limit rests on the list of verified images, which `release-verifier`
-writes. An attacker who controls the verifier's pod as well can put an image of
-their own on the list, and then take the key. Both pods run the same image, so a
-flaw in it can give them both. Protect the updater namespace like the issuer's.
+writes, and on the issuer's repository, which Terraform writes. An attacker who
+controls the verifier's pod as well can put a digest of their own on the list.
+To take the key with it, they also need an image with that digest in the
+issuer's repository, so they need to be able to push there. Both pods run the
+same image, so a flaw in it can give them both. Protect the updater namespace
+like the issuer's, and the issuer's repository like the release signing keys.
 
-The updater's pods can reach your cluster's DNS and API server, and the verifier
-and the applier also the release feed. They have no route to the control plane.
+The updater's egress is limited by address and port, not by host name,
+because a NetworkPolicy can't name a host. Its pods can reach your cluster's
+DNS, the addresses in `api_server_cidrs` on ports 443 and 6443, and the
+addresses in `updater_feed_cidrs` on the feed's port. Any host in those ranges
+is reachable, not only the API server and the release feed, so keep
+`updater_feed_cidrs` as narrow as the feed allows. They have no route to the
+control plane.
 
 **What you trust the release signers with.** The updater installs what the keys
 under your pinned root have signed. A release holds every part of the platform,

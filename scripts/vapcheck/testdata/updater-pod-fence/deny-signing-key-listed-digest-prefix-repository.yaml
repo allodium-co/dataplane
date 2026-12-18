@@ -1,0 +1,106 @@
+operation: CREATE
+namespace: tenant-a-issuer
+username: system:serviceaccount:kube-system:replicaset-controller
+params:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
+  spec:
+    verified:
+      tenant-a-issuer__issuer:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-rotate:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-init:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-compute__gateway:
+        - sha256:3333333333333333333333333333333333333333333333333333333333333333
+      tenant-a-compute__trino-coordinator:
+        - sha256:6666666666666666666666666666666666666666666666666666666666666666
+        - sha256:7777777777777777777777777777777777777777777777777777777777777777
+      tenant-a-compute__driver:
+        - sha256:8888888888888888888888888888888888888888888888888888888888888888
+        - sha256:9999999999999999999999999999999999999999999999999999999999999999
+    extra:
+      - sha256:5555555555555555555555555555555555555555555555555555555555555555
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: issuer-0
+    namespace: tenant-a-issuer
+    labels:
+      app.kubernetes.io/component: issuer
+  spec:
+    serviceAccountName: allodium-issuer
+    enableServiceLinks: false
+    volumes:
+      - name: signing-keys
+        secret:
+          secretName: issuer-signing-keys
+      - name: api-token
+        projected:
+          sources:
+            - serviceAccountToken:
+                expirationSeconds: 3600
+                path: token
+            - configMap:
+                name: kube-root-ca.crt
+                items:
+                  - key: ca.crt
+                    path: ca.crt
+      - name: machine-token
+        projected:
+          sources:
+            - serviceAccountToken:
+                audience: allodium-issuer-machine
+                expirationSeconds: 3600
+                path: token
+      - name: idp-mapping
+        configMap:
+          name: allodium-issuer-idp-mapping
+    automountServiceAccountToken: false
+    containers:
+      - name: issuer
+        image: ghcr.io/allodium-co/dataplane/issuer-evil@sha256:1111111111111111111111111111111111111111111111111111111111111111
+        args:
+          - serve
+        env:
+          - name: ISSUER_SIGNING_KEY_DIR
+            value: /etc/issuer/signing-key
+          - name: ISSUER_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
+          - name: ISSUER_VALKEY_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: issuer-valkey-password
+                key: password
+        volumeMounts:
+          - name: signing-keys
+            mountPath: /etc/issuer/signing-key
+            readOnly: true
+          - name: idp-mapping
+            mountPath: /etc/issuer/mapping
+            readOnly: true
+          - name: machine-token
+            mountPath: /etc/issuer/machine-token
+            readOnly: true
+          - name: api-token
+            mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+            readOnly: true
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 5
+expect:
+  denied:
+    - "from the issuer repository"

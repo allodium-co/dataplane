@@ -41,3 +41,4 @@ expect:
   denied:
     - "privileged platform ServiceAccount"
     - "not in the release verifier allow-list"
+    - "from the issuer repository"
